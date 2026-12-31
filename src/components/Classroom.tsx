@@ -79,6 +79,36 @@ interface ChatMessage {
 
 type VoiceMode = 'local' | 'tts' | 'live';
 
+function getStableArabicFemaleVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices() || [];
+  const arVoices = voices.filter(v => v.lang.startsWith('ar') || v.lang.includes('AR') || v.lang.includes('ar'));
+  if (arVoices.length === 0) return voices[0] || null;
+
+  const cachedName = localStorage.getItem('sonia_stable_voice');
+  if (cachedName) {
+    const found = arVoices.find(v => v.name === cachedName);
+    if (found) return found;
+  }
+
+  const female = arVoices.find(v =>
+    v.name.toLowerCase().includes('female') ||
+    v.name.toLowerCase().includes('zahra') ||
+    v.name.toLowerCase().includes('salma') ||
+    v.name.toLowerCase().includes('mariam') ||
+    v.name.toLowerCase().includes('leila') ||
+    v.lang.toLowerCase().includes('ar-eg') ||
+    v.lang.toLowerCase().includes('ar-sa')
+  ) || arVoices[0];
+
+  if (female) {
+    try {
+      localStorage.setItem('sonia_stable_voice', female.name);
+    } catch {}
+  }
+  return female;
+}
+
 function splitWords(line: string): string[] {
   return line.trim().split(/\s+/).filter(Boolean);
 }
@@ -384,7 +414,13 @@ export const Classroom: React.FC<ClassroomProps> = ({
       try {
         window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(clean);
-        utterance.lang = 'ar';
+        const voice = getStableArabicFemaleVoice();
+        if (voice) {
+          utterance.voice = voice;
+          utterance.lang = voice.lang || 'ar-EG';
+        } else {
+          utterance.lang = 'ar-EG';
+        }
         utterance.rate = 0.94;
         utterance.pitch = 1.04;
 
@@ -449,7 +485,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
         return;
       }
 
-      // Immediately pause continuous listening BEFORE Sonia speaks so she NEVER hears herself!
       controllerRef.current?.notifyTeacherSpeakingStart();
 
       if (backendTtsAvailableRef.current) {
@@ -508,6 +543,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
         setVoiceNotice('');
         setMicFailure(null);
         setHighlightInput(false);
+        stopSpeech();
         handleStudentTurnRef.current(finalText, 'voice');
       },
       onInterim: (text) => setInterimText(text),
@@ -1294,6 +1330,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       const cleaned = text.trim();
       if (!cleaned) return;
 
+      stopSpeech();
       void unlockAudioPlayback();
       setIsBreak(false);
       controllerRef.current?.setBreak(false);

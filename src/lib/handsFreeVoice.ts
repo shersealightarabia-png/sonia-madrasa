@@ -77,7 +77,7 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
 
   const scheduleRestart = (delayMs: number) => {
     clearRestartTimer();
-    if (!active || speaking || pausedForBreak || denied || !opts.createRecognition) return;
+    if (!active || pausedForBreak || denied || !opts.createRecognition) return;
     restartTimer = setTimer(() => {
       restartTimer = null;
       startRecInternal();
@@ -85,7 +85,7 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
   };
 
   const startRecInternal = () => {
-    if (!active || speaking || pausedForBreak || denied) return;
+    if (!active || pausedForBreak || denied) return;
     if (!opts.createRecognition) {
       opts.onStatusChange('unsupported');
       return;
@@ -102,7 +102,7 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
       instance.maxAlternatives = 1;
 
       instance.onstart = () => {
-        if (!active || speaking || pausedForBreak || denied) {
+        if (!active || pausedForBreak || denied) {
           destroyCurrentRec();
           return;
         }
@@ -111,7 +111,7 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
       };
 
       instance.onresult = (event: any) => {
-        if (!active || speaking || pausedForBreak) return;
+        if (!active || pausedForBreak) return;
         let interim = '';
         let finalChunk = '';
         const startIdx = typeof event?.resultIndex === 'number' ? event.resultIndex : 0;
@@ -160,7 +160,7 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
       instance.onend = () => {
         running = false;
         rec = null;
-        if (active && !speaking && !pausedForBreak && !denied) {
+        if (active && !pausedForBreak && !denied) {
           scheduleRestart(restartDelayMs);
         }
       };
@@ -187,18 +187,11 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
         opts.onStatusChange('break');
         return;
       }
-      if (speaking) {
-        opts.onStatusChange('speaking');
-        return;
-      }
       startRecInternal();
     },
 
     notifyTeacherSpeakingStart() {
       speaking = true;
-      clearRestartTimer();
-      destroyCurrentRec();
-      opts.onInterim?.('');
       opts.onStatusChange('speaking');
     },
 
@@ -213,11 +206,6 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
         opts.onStatusChange('denied');
         return;
       }
-      if (!opts.createRecognition) {
-        opts.onStatusChange('unsupported');
-        return;
-      }
-      scheduleRestart(afterSpeakDelayMs);
     },
 
     setBreak(isBreak: boolean) {
