@@ -2,6 +2,9 @@ export interface SoniaBackendHealth {
   available: boolean;
   geminiConfigured: boolean;
   liveConfigured: boolean;
+  httpStatus?: number;
+  errorReason?: string;
+  serverUrl?: string;
 }
 
 export const SHARED_BACKEND_ORIGIN =
@@ -11,11 +14,24 @@ export const SHARED_BACKEND_WSS =
 
 /**
  * Resolves the active backend server URL.
- * When running on Firebase Hosting (e.g. gen-lang-client-0290388268.web.app or firebaseapp.com)
- * or any client origin without server.ts, routes all voice and API requests to the shared backend server!
+ * Allows custom override via ?backend=... or localStorage 'sonia_custom_backend_url'.
+ * Default for Firebase Hosting is the shared backend Cloud Run URL.
  */
 export function resolveBackendBaseUrl(): string {
   if (typeof window === 'undefined') return SHARED_BACKEND_ORIGIN;
+  try {
+    const urlParam = new URLSearchParams(window.location.search).get('backend');
+    if (urlParam && urlParam.startsWith('http')) {
+      localStorage.setItem('sonia_custom_backend_url', urlParam.replace(/\/+$/, ''));
+      return urlParam.replace(/\/+$/, '');
+    }
+  } catch {}
+  try {
+    const custom = localStorage.getItem('sonia_custom_backend_url');
+    if (custom && custom.startsWith('http')) {
+      return custom.replace(/\/+$/, '');
+    }
+  } catch {}
   const host = window.location.hostname.toLowerCase();
   if (host.includes('web.app') || host.includes('firebaseapp.com') || host.includes('github.io')) {
     return SHARED_BACKEND_ORIGIN;
@@ -37,63 +53,104 @@ export function resolveLiveWsUrl(subjectId: string, studentName: string): string
 
 let cachedHealth: SoniaBackendHealth | null = null;
 let cachedAt = 0;
-const HEALTH_CACHE_MS = 60_000;
+const HEALTH_CACHE_MS = 30_000;
 
 /**
- * Safely probes GET /api/sonia-health with strict content-type checking.
- * On static Firebase Hosting, queries the shared backend server directly via CORS!
+ * Probes GET /api/sonia-health with retry loop to wake up sleeping Cloud Run server.
  */
 export async function probeSoniaBackend(
   baseUrl = resolveBackendBaseUrl(),
-  timeoutMs = 3500,
-  forceRefresh = false
+  timeoutMs = 6000,
+  maxRetries = 3,
+  onAttempt?: (attempt: number, maxRetries: number) => void
 ): Promise<SoniaBackendHealth> {
   const now = Date.now();
-  if (!forceRefresh && cachedHealth && now - cachedAt < HEALTH_CACHE_MS) {
+  if (cachedHealth && cachedHealth.available && now - cachedAt < HEALTH_CACHE_MS) {
     return cachedHealth;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(`${baseUrl}/api/sonia-health`, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (!res.ok || !ct.includes('application/json')) {
+  let lastStatus: number | undefined;
+  let lastReason = 'تعذر الاتصال بالخادم';
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    onAttempt?.(attempt, maxRetries);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${baseUrl}/api/sonia-health`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      lastStatus = res.status;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !ct.includes('application/json')) {
+        lastReason =
+          res.status === 404
+            ? 'HTTP 404 (سيرفر المشاركة غير منشور أو الرابط توقف)'
+            : res.status === 302
+              ? 'HTTP 302 (الرابط محمي بتسجيل دخول)'
+              : !ct.includes('application/json')
+                ? `HTTP ${res.status} (استجابة ليست JSON)`
+                : `HTTP ${res.status}`;
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        return {
+          available: false,
+          geminiConfigured: false,
+          liveConfigured: false,
+          httpStatus: lastStatus,
+          errorReason: lastReason,
+          serverUrl: baseUrl,
+        };
+      }
+
+      const data = await res.json();
       const result: SoniaBackendHealth = {
+        available: Boolean(data?.ok),
+        geminiConfigured: Boolean(data?.geminiConfigured),
+        liveConfigured: Boolean(data?.liveConfigured),
+        httpStatus: res.status,
+        serverUrl: baseUrl,
+      };
+      if (result.available) {
+        cachedHealth = result;
+        cachedAt = now;
+      }
+      return result;
+    } catch (e: any) {
+      const isTimeout = e?.name === 'AbortError';
+      lastReason = isTimeout
+        ? 'انتهت المهلة (الخادم نائم أو لا يستجيب)'
+        : e?.message || 'خطأ في الاتصال بالشبكة';
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      return {
         available: false,
         geminiConfigured: false,
         liveConfigured: false,
+        httpStatus: lastStatus,
+        errorReason: lastReason,
+        serverUrl: baseUrl,
       };
-      cachedHealth = result;
-      cachedAt = now;
-      return result;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const data = await res.json();
-    const result: SoniaBackendHealth = {
-      available: Boolean(data?.ok),
-      geminiConfigured: Boolean(data?.geminiConfigured),
-      liveConfigured: Boolean(data?.liveConfigured),
-    };
-    cachedHealth = result;
-    cachedAt = now;
-    return result;
-  } catch {
-    const result: SoniaBackendHealth = {
-      available: false,
-      geminiConfigured: false,
-      liveConfigured: false,
-    };
-    cachedHealth = result;
-    cachedAt = now;
-    return result;
-  } finally {
-    clearTimeout(timer);
   }
+
+  return {
+    available: false,
+    geminiConfigured: false,
+    liveConfigured: false,
+    httpStatus: lastStatus,
+    errorReason: lastReason,
+    serverUrl: baseUrl,
+  };
 }
 
 export function resetSoniaHealthCache(): void {
@@ -131,6 +188,47 @@ export async function requestKoreTts(
       audioBase64: String(data.audioBase64),
       mimeType: String(data.mimeType || 'audio/wav'),
     };
+  } catch {
+    return null;
+  }
+}
+
+export interface SoniaChatReply {
+  reply: string;
+  boardTitle: string;
+  boardBullets: string[];
+  boardTrickQuestion?: string;
+  inCurriculum: boolean;
+  sourceNote: string;
+}
+
+/**
+ * Sends message to Gemini via server.ts POST /api/sonia-chat when Live WS is reconnecting.
+ */
+export async function requestSoniaChat(params: {
+  message: string;
+  subjectId: string;
+  studentName: string;
+  curriculumContext?: string;
+  signal?: AbortSignal;
+  baseUrl?: string;
+}): Promise<SoniaChatReply | null> {
+  const baseUrl = params.baseUrl || resolveBackendBaseUrl();
+  try {
+    const res = await fetch(`${baseUrl}/api/sonia-chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        message: params.message,
+        subjectId: params.subjectId,
+        studentName: params.studentName,
+        curriculumContext: params.curriculumContext || '',
+      }),
+      signal: params.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data as SoniaChatReply;
   } catch {
     return null;
   }

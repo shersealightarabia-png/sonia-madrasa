@@ -134,10 +134,10 @@ export async function connectFirebaseLiveSonia(
   };
 
   const candidateModels = [
-    'gemini-2.0-flash-exp',
-    'gemini-2.0-flash',
+    'gemini-4-live',
+    'gemini-3.8-live',
     'gemini-live-2.5-flash-preview',
-    'gemini-2.5-flash',
+    'gemini-2.0-flash-live-001',
   ];
 
   let session: LiveSession | null = null;
