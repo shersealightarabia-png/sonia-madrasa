@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   ArrowRight,
   UserCircle2,
@@ -7,13 +7,15 @@ import {
   SlidersHorizontal,
   Volume2,
   VolumeX,
-  Mic,
-  MicOff,
   Send,
   Check,
   Search,
   WifiOff,
   FileCheck2,
+  Settings,
+  X,
+  Play,
+  AlertCircle,
 } from 'lucide-react';
 import {
   StudentProfile,
@@ -30,6 +32,13 @@ import {
   generateLocalTutorReply,
   splitPageIntoLines,
 } from '../lib/localTutorEngine';
+import {
+  EGYPTIAN_VOICE_INSTALL_STEPS,
+  PREFERRED_VOICE_STORAGE_KEY,
+  listArabicVoices,
+  pickBestArabicVoice,
+} from '../lib/egyptianVoice';
+import { CallStatus, createHandsFreeVoiceController } from '../lib/handsFreeVoice';
 
 interface ClassroomProps {
   student: StudentProfile;
@@ -76,17 +85,6 @@ const CornerFiligree: React.FC<{ pos: 'tl' | 'tr' | 'bl' | 'br'; light?: boolean
   );
 };
 
-function pickArabicVoice(): SpeechSynthesisVoice | null {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  const voices = window.speechSynthesis.getVoices() || [];
-  return (
-    voices.find((v) => /ar-EG/i.test(v.lang)) ||
-    voices.find((v) => /^ar\b/i.test(v.lang)) ||
-    voices.find((v) => /arabic|عربي/i.test(v.name)) ||
-    null
-  );
-}
-
 export const Classroom: React.FC<ClassroomProps> = ({
   student,
   subjectId,
@@ -110,24 +108,50 @@ export const Classroom: React.FC<ClassroomProps> = ({
     curriculumFiles,
   });
 
-  const recognitionCtor =
-    typeof window !== 'undefined'
-      ? (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
-      : null;
+  const recognitionCtor = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    return (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition || null;
+  }, []);
+
   const ttsSupported =
     typeof window !== 'undefined' &&
     'speechSynthesis' in window &&
     typeof SpeechSynthesisUtterance !== 'undefined';
 
+  // Available TTS voices (loaded via getVoices + onvoiceschanged)
+  const [allVoices, setAllVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [preferredVoiceURI, setPreferredVoiceURI] = useState<string>(() => {
+    try {
+      return localStorage.getItem(PREFERRED_VOICE_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+
+  const arabicVoices = useMemo(() => listArabicVoices(allVoices), [allVoices]);
+  const selectedVoiceInfo = useMemo(
+    () => pickBestArabicVoice(allVoices, preferredVoiceURI || null),
+    [allVoices, preferredVoiceURI]
+  );
+  const hasAnyEgyptianVoice = useMemo(
+    () => pickBestArabicVoice(allVoices, null).isEgyptian,
+    [allVoices]
+  );
+
+  // Hands-free call state (NO mic button!)
+  const [callStatus, setCallStatus] = useState<CallStatus>(
+    recognitionCtor ? 'starting' : 'unsupported'
+  );
+  const [interimText, setInterimText] = useState('');
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [isListening, setIsListening] = useState(false);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [isBreak, setIsBreak] = useState(false);
   const [showOfflineSearch, setShowOfflineSearch] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string>(
     recognitionCtor
       ? ''
-      : 'الميكروفون غير مدعوم على هذا المتصفح — مربع الكتابة جاهز فوراً بالأسفل.'
+      : 'المتصفح مش بيدعم السماع التلقائي — تقدر تكتب سؤالك مباشرة في المربع.'
   );
   const [highlightInput, setHighlightInput] = useState(!recognitionCtor);
   const [questionInput, setQuestionInput] = useState('');
@@ -153,9 +177,11 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const recognitionRef = useRef<any>(null);
+  const controllerRef = useRef<ReturnType<typeof createHandsFreeVoiceController> | null>(null);
   const isBreakRef = useRef(false);
   const voiceMutedRef = useRef(false);
+  const selectedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
+  const handleStudentTurnRef = useRef<(text: string, via?: 'voice' | 'text') => void>(() => {});
 
   // Real session tracking for automatic Parent Lesson Report
   const sessionStartRef = useRef<number>(Date.now());
@@ -172,6 +198,35 @@ export const Classroom: React.FC<ClassroomProps> = ({
   }, [voiceMuted]);
 
   useEffect(() => {
+    selectedVoiceRef.current = selectedVoiceInfo.voice;
+  }, [selectedVoiceInfo.voice]);
+
+  // Discover all installed voices via getVoices() + onvoiceschanged
+  useEffect(() => {
+    if (!ttsSupported) return;
+    const refreshVoices = () => {
+      try {
+        const list = window.speechSynthesis.getVoices() || [];
+        setAllVoices([...list]);
+      } catch {}
+    };
+    refreshVoices();
+    const synth = window.speechSynthesis;
+    if ('onvoiceschanged' in synth) {
+      synth.addEventListener('voiceschanged', refreshVoices);
+    }
+    const retry1 = window.setTimeout(refreshVoices, 400);
+    const retry2 = window.setTimeout(refreshVoices, 1400);
+    return () => {
+      if ('onvoiceschanged' in synth) {
+        synth.removeEventListener('voiceschanged', refreshVoices);
+      }
+      window.clearTimeout(retry1);
+      window.clearTimeout(retry2);
+    };
+  }, [ttsSupported]);
+
+  useEffect(() => {
     const onOnline = () => setIsOffline(false);
     const onOffline = () => setIsOffline(true);
     window.addEventListener('online', onOnline);
@@ -184,7 +239,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [chatLog]);
+  }, [chatLog, interimText]);
 
   const stopSpeech = useCallback(() => {
     try {
@@ -193,55 +248,111 @@ export const Classroom: React.FC<ClassroomProps> = ({
       }
     } catch {}
     setIsSpeaking(false);
-  }, []);
-
-  const stopListening = useCallback(() => {
-    try {
-      recognitionRef.current?.stop?.();
-    } catch {}
-    recognitionRef.current = null;
-    setIsListening(false);
+    controllerRef.current?.notifyTeacherSpeakingEnd();
   }, []);
 
   const speakArabic = useCallback(
-    (text: string) => {
-      if (isBreakRef.current || voiceMutedRef.current) return;
+    (text: string, overrideVoice?: SpeechSynthesisVoice | null) => {
+      if (isBreakRef.current || voiceMutedRef.current) {
+        controllerRef.current?.notifyTeacherSpeakingEnd();
+        return;
+      }
       if (!ttsSupported) {
-        setVoiceNotice('صوت المتصفح غير مدعوم على هذا الجهاز — الرد مكتوب في المحادثة.');
+        setVoiceNotice('صوت المتصفح غير مدعوم على الجهاز ده — الرد مكتوب قدامك.');
+        controllerRef.current?.notifyTeacherSpeakingEnd();
         return;
       }
 
+      const clean = text.replace(/\s+/g, ' ').trim();
+      if (!clean) {
+        controllerRef.current?.notifyTeacherSpeakingEnd();
+        return;
+      }
+
+      // Immediately pause continuous listening BEFORE Sonia speaks so she NEVER hears herself!
+      controllerRef.current?.notifyTeacherSpeakingStart();
+
       try {
         window.speechSynthesis.cancel();
-        const clean = text.replace(/\s+/g, ' ').trim();
-        if (!clean) return;
-
         const utterance = new SpeechSynthesisUtterance(clean);
-        utterance.lang = 'ar-EG';
-        utterance.rate = 0.94;
-        utterance.pitch = 1.04;
-        const arVoice = pickArabicVoice();
-        if (arVoice) {
-          utterance.voice = arVoice;
+        const chosen = overrideVoice !== undefined ? overrideVoice : selectedVoiceRef.current;
+        if (chosen) {
+          utterance.voice = chosen;
+          utterance.lang = chosen.lang || 'ar-EG';
+        } else {
+          utterance.lang = 'ar-EG';
         }
+        // Natural warm Egyptian teacher cadence
+        utterance.rate = 0.96;
+        utterance.pitch = 1.02;
 
-        utterance.onstart = () => setIsSpeaking(true);
-        utterance.onend = () => setIsSpeaking(false);
-        utterance.onerror = (ev) => {
+        let settled = false;
+        const finishSpeaking = () => {
+          if (settled) return;
+          settled = true;
           setIsSpeaking(false);
-          if (ev.error !== 'interrupted' && ev.error !== 'canceled') {
-            setVoiceNotice('تعذر تشغيل الصوت تلقائياً — اضغط أيقونة السماعة أو اقرأ الرد المكتوب.');
-          }
+          // Automatically resume continuous listening right after Sonia finishes!
+          controllerRef.current?.notifyTeacherSpeakingEnd();
         };
 
+        utterance.onstart = () => setIsSpeaking(true);
+        utterance.onend = finishSpeaking;
+        utterance.onerror = (ev) => {
+          if (ev.error !== 'interrupted' && ev.error !== 'canceled') {
+            setVoiceNotice('الصوت مشتغلش تلقائي — تقدر تضغط «اسمعي الصوت» من إعدادات الصوت أو تقرأ الرد.');
+          }
+          finishSpeaking();
+        };
+
+        setIsSpeaking(true);
         window.speechSynthesis.speak(utterance);
+
+        // Safety watchdog in case a mobile browser swallows onend
+        const estMs = Math.max(4000, Math.min(28000, clean.length * 105 + 2500));
+        window.setTimeout(() => {
+          if (!settled && !window.speechSynthesis.speaking) {
+            finishSpeaking();
+          }
+        }, estMs);
       } catch {
         setIsSpeaking(false);
-        setVoiceNotice('الصوت غير متاح الآن — الرد المكتوب ظاهر أمامك.');
+        setVoiceNotice('الصوت مش متاح دلوقتي — الرد المكتوب ظاهر قدامك.');
+        controllerRef.current?.notifyTeacherSpeakingEnd();
       }
     },
     [ttsSupported]
   );
+
+  // Start hands-free continuous listening automatically when Classroom opens (NO talk button!)
+  useEffect(() => {
+    const controller = createHandsFreeVoiceController({
+      createRecognition: recognitionCtor ? () => new recognitionCtor() : null,
+      onTranscript: (finalText) => {
+        setVoiceNotice('');
+        setHighlightInput(false);
+        handleStudentTurnRef.current(finalText, 'voice');
+      },
+      onInterim: (text) => setInterimText(text),
+      onStatusChange: (status) => setCallStatus(status),
+      onPermissionDenied: () => {
+        setVoiceNotice('إذن الميكروفون مرفوض — اسمح به من المتصفح أو اكتب سؤالك في المربع بالأسفل.');
+        setHighlightInput(true);
+        window.setTimeout(() => inputRef.current?.focus(), 100);
+      },
+      restartDelayMs: 450,
+      afterSpeakDelayMs: 380,
+    });
+    controllerRef.current = controller;
+    controller.start();
+
+    return () => {
+      controller.stop();
+      controllerRef.current = null;
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {}
+    };
+  }, [recognitionCtor]);
 
   // Build & save real Lesson Report into Firestore + localStorage for Parent
   const saveLessonReportNow = useCallback(
@@ -281,8 +392,11 @@ export const Classroom: React.FC<ClassroomProps> = ({
   );
 
   const handleLeaveClass = async () => {
-    stopSpeech();
-    stopListening();
+    controllerRef.current?.stop();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {}
+    setIsSpeaking(false);
     await saveLessonReportNow(false);
     onBack();
   };
@@ -299,8 +413,10 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
   // Reset board cleanly whenever subject changes
   useEffect(() => {
-    stopSpeech();
-    stopListening();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {}
+    setIsSpeaking(false);
     const fresh = buildInitialLocalLesson({
       studentName: student.name,
       subjectId,
@@ -316,6 +432,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
     setRevealedCount(fresh.board.bullets.length);
     setActiveLineIndex(0);
     setActiveWordIndex(0);
+    controllerRef.current?.notifyTeacherSpeakingEnd();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subjectId]);
 
@@ -347,13 +464,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
     lineRefs.current[activeLineIndex]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [activeLineIndex, revealedCount]);
 
-  useEffect(() => {
-    return () => {
-      stopSpeech();
-      stopListening();
-    };
-  }, [stopSpeech, stopListening]);
-
   // Load selected page from Offline In-Subject Search directly onto the Smart Whiteboard & speak it
   useEffect(() => {
     if (!initialLessonPage) return;
@@ -374,7 +484,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
     setActiveLineIndex(0);
     setActiveWordIndex(0);
 
-    const speech = `بنفتح الآن ${initialLessonPage.lesson}، ${initialLessonPage.pageLabel} من ${initialLessonPage.fileTitle}. ${safeBullets.slice(0, 3).join('. ')}`;
+    const speech = `يلا نفتح سوا ${initialLessonPage.lesson}، ${initialLessonPage.pageLabel} من ${initialLessonPage.fileTitle}. ${safeBullets.slice(0, 3).join('. ')}`;
     setChatLog((prev) => [
       ...prev.slice(-10),
       { id: `s_${Date.now()}`, sender: 'sonia', text: speech, via: 'text' },
@@ -388,8 +498,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
       const cleaned = text.trim();
       if (!cleaned) return;
 
-      stopSpeech();
       setIsBreak(false);
+      controllerRef.current?.setBreak(false);
       setQuestionInput('');
       setHighlightInput(false);
       questionsAskedRef.current.push(cleaned);
@@ -408,7 +518,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       }
 
       setChatLog((prev) => [
-        ...prev.slice(-10),
+        ...prev.slice(-12),
         { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
         { id: `so_${Date.now() + 1}`, sender: 'sonia', text: reply.spokenText, via: 'text' },
       ]);
@@ -421,64 +531,25 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       speakArabic(reply.spokenText);
     },
-    [board, curriculumFiles, pageCursor, speakArabic, stopSpeech, student.name, subjectId]
+    [board, curriculumFiles, pageCursor, speakArabic, student.name, subjectId]
   );
 
-  const handleToggleMic = () => {
-    if (isListening) {
-      stopListening();
-      return;
-    }
+  useEffect(() => {
+    handleStudentTurnRef.current = handleStudentTurn;
+  }, [handleStudentTurn]);
 
-    if (!recognitionCtor) {
-      setVoiceNotice('الميكروفون غير مدعوم على هذا المتصفح — اكتب سؤالك في المربع فوراً.');
-      setHighlightInput(true);
-      inputRef.current?.focus();
-      return;
-    }
-
-    stopSpeech();
-    setVoiceNotice('');
-
+  const handleSelectVoice = (voiceURI: string) => {
+    setPreferredVoiceURI(voiceURI);
     try {
-      const rec = new recognitionCtor();
-      rec.lang = 'ar-EG';
-      rec.continuous = false;
-      rec.interimResults = false;
-      rec.maxAlternatives = 1;
+      if (voiceURI) localStorage.setItem(PREFERRED_VOICE_STORAGE_KEY, voiceURI);
+      else localStorage.removeItem(PREFERRED_VOICE_STORAGE_KEY);
+    } catch {}
+  };
 
-      rec.onstart = () => setIsListening(true);
-      rec.onresult = (event: any) => {
-        const transcript = event?.results?.[0]?.[0]?.transcript || '';
-        setIsListening(false);
-        if (transcript.trim()) {
-          handleStudentTurn(transcript, 'voice');
-        }
-      };
-      rec.onerror = (ev: any) => {
-        setIsListening(false);
-        if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
-          setVoiceNotice('اسمح بإذن الميكروفون أو اكتب سؤالك مباشرة في المربع.');
-          setHighlightInput(true);
-          inputRef.current?.focus();
-        } else if (ev?.error !== 'aborted') {
-          setVoiceNotice('لم ألتقط الصوت بوضوح — جرّب مرة أخرى أو اكتب سؤالك.');
-          setHighlightInput(true);
-        }
-      };
-      rec.onend = () => {
-        setIsListening(false);
-        recognitionRef.current = null;
-      };
-
-      recognitionRef.current = rec;
-      rec.start();
-    } catch {
-      setIsListening(false);
-      setVoiceNotice('تعذر فتح الميكروفون — اكتب سؤالك في المربع بالأسفل.');
-      setHighlightInput(true);
-      inputRef.current?.focus();
-    }
+  const handleTestVoice = () => {
+    const sample = 'أهلاً بيك يا بطل! أنا الأستاذة سونيا، جاهزة أشرحلك المنهج ببساطة وبالعامية المصرية.';
+    const pick = pickBestArabicVoice(allVoices, preferredVoiceURI || null);
+    speakArabic(sample, pick.voice);
   };
 
   const toggleVoiceMute = () => {
@@ -497,13 +568,28 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const toggleBreak = () => {
     setIsBreak((prev) => {
       const next = !prev;
+      controllerRef.current?.setBreak(next);
       if (next) {
-        stopSpeech();
-        stopListening();
+        try {
+          window.speechSynthesis?.cancel();
+        } catch {}
+        setIsSpeaking(false);
       }
       return next;
     });
   };
+
+  const statusLabel = isBreak
+    ? 'استراحة'
+    : isSpeaking || callStatus === 'speaking'
+      ? 'بتكلم'
+      : callStatus === 'listening'
+        ? 'بسمعك'
+        : callStatus === 'denied'
+          ? 'اكتب سؤالك'
+          : isOffline
+            ? 'بدون نت'
+            : 'بسمعك...';
 
   const eqHeights = [0.35, 0.78, 1.0, 0.68, 0.45];
 
@@ -523,39 +609,41 @@ export const Classroom: React.FC<ClassroomProps> = ({
           <span>رجوع</span>
         </button>
 
+        {/* Minimal hands-free status indicator ONLY (no talk/mic button!) */}
         <div
-          className={`luxury-top-pill flex items-center gap-1.5 rounded-full px-2 sm:px-3 py-1.5 text-[10px] font-extrabold border shrink-0 ${
-            isBreak ? 'border-amber-300/80 text-amber-100' : 'border-[#e6c257]/70 text-white'
+          aria-live="polite"
+          className={`luxury-top-pill flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1.5 text-[10px] font-extrabold border shrink-0 ${
+            isBreak
+              ? 'border-amber-300/80 text-amber-100'
+              : isSpeaking || callStatus === 'speaking'
+                ? 'border-[#f3d77c] text-[#fbf0be]'
+                : callStatus === 'denied'
+                  ? 'border-rose-300/80 text-rose-100'
+                  : 'border-emerald-300/80 text-emerald-100'
           }`}
         >
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
               isBreak
                 ? 'bg-amber-300'
-                : isSpeaking
-                ? 'bg-[#f3d77c] shadow-[0_0_8px_rgba(243,215,124,0.95)]'
-                : 'bg-emerald-400'
+                : isSpeaking || callStatus === 'speaking'
+                  ? 'bg-[#f3d77c] shadow-[0_0_8px_rgba(243,215,124,0.95)]'
+                  : callStatus === 'denied'
+                    ? 'bg-rose-400'
+                    : 'bg-emerald-400 animate-pulse'
             }`}
           />
-          <span className="whitespace-nowrap">
-            {isBreak
-              ? 'استراحة'
-              : isSpeaking
-              ? 'تشرح الآن'
-              : isListening
-              ? 'تسمعك'
-              : isOffline
-              ? 'بدون نت'
-              : 'جاهز'}
-          </span>
+          <span className="whitespace-nowrap">{statusLabel}</span>
           <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
             {eqHeights.map((h, i) => (
               <span
                 key={i}
                 className={`w-[2px] rounded-full transition-all duration-150 ${
-                  isSpeaking ? 'bg-[#f3d77c]' : 'bg-white/35'
+                  isSpeaking ? 'bg-[#f3d77c]' : callStatus === 'listening' ? 'bg-emerald-300/80' : 'bg-white/35'
                 }`}
-                style={{ height: isSpeaking ? `${Math.round(h * 100)}%` : '30%' }}
+                style={{
+                  height: isSpeaking ? `${Math.round(h * 100)}%` : callStatus === 'listening' ? '55%' : '30%',
+                }}
               />
             ))}
           </span>
@@ -634,19 +722,13 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 الأستاذة سونيا
               </p>
               <p className="text-[8.5px] sm:text-[10px] font-bold text-[#e6c257]/90 mt-0.5 truncate">
-                {isSpeaking
-                  ? 'تشرح بصوتها'
-                  : isListening
-                  ? 'تسمعك الآن...'
-                  : isOffline
-                  ? 'جاهزة بدون نت'
-                  : 'جاهزة للشرح معاك'}
+                {statusLabel}
               </p>
             </div>
           </div>
         </section>
 
-        {/* LEFT: Smart Whiteboard + Live Arabic Voice/Text Conversation + Lesson Report */}
+        {/* LEFT: Smart Whiteboard + Hands-Free Voice Conversation + Optional Text Fallback */}
         <section className="flex-1 min-w-0 gold-frame-outer p-[3px] rounded-[26px] flex flex-col min-h-0">
           <div className="relative flex-1 rounded-[23px] ivory-parchment-board text-[#0c2246] px-3 py-2.5 sm:px-4 sm:py-3 flex flex-col min-h-0 overflow-hidden">
             <CornerFiligree pos="tl" />
@@ -677,6 +759,15 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setShowVoiceSettings(true)}
+                  title="إعدادات صوت المعلمة"
+                  aria-label="إعدادات صوت المعلمة"
+                  className="w-8 h-8 rounded-full border border-[#d4af37]/80 bg-white/85 text-[#0c2246] flex items-center justify-center cursor-pointer"
+                >
+                  <Settings className="w-4 h-4 text-[#0c2246]" />
+                </button>
+                <button
+                  type="button"
                   onClick={toggleVoiceMute}
                   aria-label={voiceMuted ? 'تشغيل صوت المعلمة' : 'كتم صوت المعلمة'}
                   className="w-8 h-8 rounded-full border border-[#d4af37]/80 bg-white/85 text-[#0c2246] flex items-center justify-center cursor-pointer"
@@ -690,6 +781,20 @@ export const Classroom: React.FC<ClassroomProps> = ({
               </div>
             </div>
             <div className="gold-divider mb-1.5 shrink-0" />
+
+            {/* Honest non-Egyptian voice hint bar if applicable */}
+            {!hasAnyEgyptianVoice && allVoices.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowVoiceSettings(true)}
+                className="shrink-0 mb-1.5 rounded-xl bg-amber-50 border border-amber-300 px-2.5 py-1 text-[9.5px] font-bold text-amber-950 flex items-center justify-between gap-2 text-right cursor-pointer"
+              >
+                <span className="truncate">
+                  الصوت الحالي: {selectedVoiceInfo.displayLabel} (ليس مصرياً)
+                </span>
+                <span className="shrink-0 underline font-black">تنزيل مصري</span>
+              </button>
+            )}
 
             {reportSavedBanner && (
               <div className="shrink-0 mb-1.5 rounded-xl bg-emerald-50 border border-emerald-300 px-2.5 py-1 text-[10px] font-bold text-emerald-900 flex items-center justify-between gap-2">
@@ -706,7 +811,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
               </div>
             )}
 
-            {/* Whiteboard Lines + Conversation Thread */}
+            {/* Whiteboard Lines + Live Hands-Free Conversation Thread */}
             <div className="flex-1 overflow-y-auto space-y-2 min-h-0 no-scrollbar pb-1.5">
               {/* Lesson Lines */}
               <div className="space-y-1.5">
@@ -725,8 +830,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
                         isActive
                           ? 'bg-[#fef3c7]/85 border-r-[3.5px] border-[#d4af37] shadow-sm'
                           : isDone
-                          ? 'opacity-60'
-                          : 'opacity-95'
+                            ? 'opacity-60'
+                            : 'opacity-95'
                       }`}
                     >
                       <span
@@ -759,7 +864,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 })}
               </div>
 
-              {/* Live Conversation Log (Student recognized speech/text + Sonia's replies) */}
+              {/* Live Conversation Log (Student voice/text + Sonia replies) */}
               <div className="pt-1.5 border-t border-[#d4af37]/35 space-y-1.5">
                 {chatLog.map((msg) => (
                   <div
@@ -772,24 +877,31 @@ export const Classroom: React.FC<ClassroomProps> = ({
                   >
                     <span className="text-[9.5px] font-extrabold opacity-70 block mb-0.5">
                       {msg.sender === 'student'
-                        ? `${student.name} ${msg.via === 'voice' ? '(بالصوت 🎙️)' : '(كتابة)'}`
+                        ? `${student.name} ${msg.via === 'voice' ? '(بالصوت)' : '(كتابة)'}`
                         : 'الأستاذة سونيا'}
                     </span>
                     {msg.text}
                   </div>
                 ))}
+                {interimText && (
+                  <div className="rounded-xl px-2.5 py-1 text-[10.5px] font-bold bg-emerald-50/70 border border-dashed border-emerald-300 text-emerald-900 mr-4">
+                    بسمعك: {interimText}...
+                  </div>
+                )}
                 <div ref={chatEndRef} />
               </div>
             </div>
 
-            {/* Footer inside Whiteboard: Mic + Immediate Text Fallback */}
+            {/* Footer inside Whiteboard: Optional Text Fallback ONLY (ZERO Mic Button!) */}
             <div className="shrink-0 pt-1.5 mt-1 border-t border-[#d4af37]/55 space-y-1 text-right">
               <div className="flex items-center justify-between gap-2 text-[9.5px] font-extrabold text-[#8f6314]">
                 <span className="truncate flex items-center gap-1">
                   {isOffline && <WifiOff className="w-3 h-3 text-amber-700 shrink-0" />}
                   <span>{board.sourceNote || `${subject.name} • من المتصفح`}</span>
                 </span>
-                <span className="shrink-0 text-[#057a55]">حكومي عربي</span>
+                <span className="shrink-0 text-[#057a55]">
+                  {selectedVoiceInfo.isEgyptian ? 'صوت مصري ✓' : selectedVoiceInfo.voice ? 'صوت بديل' : 'حكومي عربي'}
+                </span>
               </div>
 
               {voiceNotice && (
@@ -805,27 +917,13 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 }}
                 className="flex items-center gap-1.5 pt-0.5"
               >
-                <button
-                  type="button"
-                  onClick={handleToggleMic}
-                  aria-label={isListening ? 'إيقاف الميكروفون' : 'تحدث بالمايك بالعربي'}
-                  title={isListening ? 'إيقاف' : 'تحدث بالعربي'}
-                  className={`shrink-0 w-9 h-9 rounded-full border-[1.5px] flex items-center justify-center cursor-pointer transition ${
-                    isListening
-                      ? 'bg-red-600 border-red-300 text-white animate-pulse'
-                      : 'bg-[#0c2246] border-[#e6c257] text-[#fbf0be]'
-                  }`}
-                >
-                  {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                </button>
-
                 <input
                   ref={inputRef}
                   type="text"
                   value={questionInput}
                   onChange={(e) => setQuestionInput(e.target.value)}
-                  placeholder="اسأل بصوتك أو اكتب: النعت / المد / كملي..."
-                  aria-label="اكتب سؤالك للمعلمة سونيا"
+                  placeholder="اتكلم مباشرة أو اكتب سؤالك هنا اختيارياً..."
+                  aria-label="اكتب سؤالك للمعلمة سونيا اختيارياً"
                   className={`flex-1 min-w-0 rounded-full border-[1.8px] bg-white px-3 py-1.5 text-[11.5px] font-bold text-[#0c2246] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#d4af37] ${
                     highlightInput ? 'border-amber-500 ring-2 ring-amber-300' : 'border-[#d4af37]/80'
                   }`}
@@ -843,6 +941,103 @@ export const Classroom: React.FC<ClassroomProps> = ({
           </div>
         </section>
       </main>
+
+      {/* Classroom Voice Settings Dialog (Egyptian Voice Selector + Honest Label + Test + Mobile Install Guide) */}
+      {showVoiceSettings && (
+        <div
+          className="fixed inset-0 z-50 bg-[#051126]/85 backdrop-blur-sm flex items-center justify-center p-4"
+          dir="rtl"
+          role="dialog"
+          aria-modal="true"
+          aria-label="إعدادات صوت المعلمة"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-[#fdfaf0] border-2 border-[#e0b94b] text-[#0c2246] p-4 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-8 h-8 rounded-full bg-[#0c2246] text-[#f3d77c] flex items-center justify-center">
+                  <Volume2 className="w-4 h-4" />
+                </span>
+                <h3 className="text-sm font-black">إعدادات صوت الأستاذة سونيا</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowVoiceSettings(false)}
+                aria-label="إغلاق إعدادات الصوت"
+                className="p-1.5 rounded-full bg-slate-200 text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Honest Current Active Voice Box */}
+            <div
+              className={`rounded-2xl border p-3 text-xs space-y-1 ${
+                selectedVoiceInfo.isEgyptian
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                  : 'bg-amber-50 border-amber-300 text-amber-950'
+              }`}
+            >
+              <p className="font-black">
+                {selectedVoiceInfo.isEgyptian
+                  ? 'الصوت المختار فعلياً (مصري ✅):'
+                  : 'الصوت المختار فعلياً (مش مصري):'}
+              </p>
+              <p className="font-bold text-[11px] break-words">{selectedVoiceInfo.displayLabel}</p>
+              {selectedVoiceInfo.warningArabic && (
+                <p className="text-[10.5px] font-semibold flex items-start gap-1.5 pt-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{selectedVoiceInfo.warningArabic}</span>
+                </p>
+              )}
+            </div>
+
+            {/* Dropdown of ALL available Arabic voices on this device */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-black text-[#0c2246]">
+                اختر صوت المعلمة من الأصوات العربية المتاحة ({arabicVoices.length})
+                <select
+                  value={preferredVoiceURI || selectedVoiceInfo.voice?.voiceURI || ''}
+                  onChange={(e) => handleSelectVoice(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-[#d4af37] bg-white px-3 py-2 text-xs font-bold text-[#0c2246]"
+                >
+                  {arabicVoices.length === 0 ? (
+                    <option value="">لا توجد أصوات عربية متاحة على هذا الجهاز</option>
+                  ) : (
+                    arabicVoices.map((v) => (
+                      <option key={v.voiceURI} value={v.voiceURI}>
+                        {v.name} — {v.lang}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+
+              <button
+                type="button"
+                onClick={handleTestVoice}
+                className="w-full rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white py-2.5 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-white" />
+                <span>اسمعي الصوت للتجربة</span>
+              </button>
+            </div>
+
+            {/* Clear Egyptian Voice Installation Guide if missing */}
+            {!hasAnyEgyptianVoice && (
+              <div className="rounded-2xl bg-white border border-slate-200 p-3 space-y-1.5">
+                <p className="text-[11px] font-black text-[#0c2246]">
+                  خطوات تنزيل صوت عربي مصري (ar-EG) على الموبايل:
+                </p>
+                <ol className="list-decimal pr-4 text-[10.5px] font-semibold text-slate-700 space-y-1 leading-relaxed">
+                  {EGYPTIAN_VOICE_INSTALL_STEPS.map((step, i) => (
+                    <li key={i}>{step}</li>
+                  ))}
+                </ol>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {showOfflineSearch && (
         <div

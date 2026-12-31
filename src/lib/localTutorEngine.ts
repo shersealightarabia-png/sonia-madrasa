@@ -65,14 +65,14 @@ export function buildInitialLocalLesson(params: {
     const first = allPages[0];
     const previewLines = splitPageIntoLines(first.rawText, 4);
     return {
-      spokenText: `أهلاً بك يا ${studentName} في حصة ${subject.name}. فاتحين الآن ${first.lesson} (${first.pageLabel}) من ملفات المنهج المحملة على جهازك. اكتب أو اسأل أي كلمة زي اسم الدرس وهشرحلك من الملف مباشرة.`,
+      spokenText: `أهلاً بيك يا ${studentName} في حصة ${subject.name}! فاتحين سوا دلوقتي ${first.lesson}، ${first.pageLabel} من الملفات اللي عندك. اتكلم معايا على طول وقولّي اسم الدرس اللي عايز نشرحه.`,
       board: {
         title: first.lesson || `حصة ${subject.name}`,
         subtitle: `${subject.name} • ${first.fileTitle} • ${first.pageLabel}`,
         bullets: [
-          `أهلاً بك يا ${studentName} في حصة ${subject.name}.`,
+          `أهلاً بيك يا ${studentName} في حصة ${subject.name}.`,
           ...previewLines.slice(0, 3),
-          'اكتب أو اسأل بالمايك عن أي كلمة أو اكتب «كملي» للانتقال للصفحة التالية.',
+          'اتكلم بصوتك على طول أو قول «كمّلي» عشان نروح للصفحة اللي بعدها.',
         ].slice(0, 5),
         sourceNote: `المصدر: ${first.fileTitle} (${allPages.length} صفحة متاحة محلياً)`,
         inCurriculum: true,
@@ -83,12 +83,12 @@ export function buildInitialLocalLesson(params: {
 
   // No uploaded files yet — show the real verified 2nd Prep syllabus units honestly
   return {
-    spokenText: `أهلاً بك يا ${studentName} في حصة ${subject.name}. لسه مفيش ملفات مرفوعة أو محملة للمادة دي، لكن تقدر تبدأ معايا بخطة الوحدات الرسمية للترم الأول وتكتب اسم أي وحدة أو تطلب من المعلمة تحميل ملفات المادة.`,
+    spokenText: `أهلاً بيك يا ${studentName} في حصة ${subject.name}! لسه مفيش ملفات مرفوعة للمادة دي دلوقتي، بس نقدر نبدأ سوا من خطة الوحدات الرسمية بتاعة الترم الأول. قولّي اسم أي وحدة تحب نتكلم عنها.`,
     board: {
       title: `خطة منهج ${subject.name}`,
       subtitle: `${subject.name} • الصف الثاني الإعدادي — حكومي عربي`,
       bullets: [
-        `أهلاً بك يا ${studentName} في حصة ${subject.name}.`,
+        `أهلاً بيك يا ${studentName} في حصة ${subject.name}.`,
         ...subject.term1Units.slice(0, 3),
         'مفيش ملفات مرفوعة للمادة دي حالياً — تقدر تتصفح الوحدات الرسمية أو تطلب تحميلها.',
       ].slice(0, 5),
@@ -120,7 +120,7 @@ export function generateLocalTutorReply(params: {
 
   if (!norm) {
     return {
-      spokenText: `اكتب أو قول سؤالك يا ${studentName} في مادة ${subject.name} وأنا هرد عليك فوراً من المنهج.`,
+      spokenText: `قولّي سؤالك يا ${studentName} في مادة ${subject.name} وأنا معاك على طول.`,
       board: currentBoard,
       nextCursor: currentCursor,
     };
@@ -129,16 +129,16 @@ export function generateLocalTutorReply(params: {
   // Friendly greetings
   if (/^(اهلا|السلام|سلام|ازيك|مرحبا|صباح|مساء)/.test(norm)) {
     return {
-      spokenText: `أهلاً وسهلاً يا ${studentName}! منور حصة ${subject.name}. اكتبلي اسم الدرس أو الكلمة اللي عايز نشرحها، أو اكتب «كملي» عشان نبدأ أول صفحة محملة.`,
+      spokenText: `أهلاً وسهلاً يا ${studentName}! منوّر حصة ${subject.name}. قولّي اسم الدرس أو الكلمة اللي عايز نفهمها سوا، أو قول «كمّلي» ونبدأ على طول.`,
       board: {
         title: `أهلاً يا ${studentName}`,
-        subtitle: `${subject.name} • حصة تفاعلية بالمتصفح`,
+        subtitle: `${subject.name} • حصة مباشرة مع الأستاذة سونيا`,
         bullets: [
-          `منور حصة ${subject.name} يا بطل.`,
+          `منوّر حصة ${subject.name} يا بطل.`,
           allPages.length > 0
-            ? `متاح حالياً ${allPages.length} صفحة مفهرسة من ملفات ${subject.name}.`
-            : `لا توجد ملفات مرفوعة بعد لمادة ${subject.name} — متاح فهرس الوحدات الرسمية.`,
-          'اكتب أي كلمة للبحث والشرح، أو اكتب «كملي» أو «سؤال».',
+            ? `عندنا دلوقتي ${allPages.length} صفحة جاهزة من ملفات ${subject.name}.`
+            : `لسه مفيش ملفات مرفوعة لمادة ${subject.name} — بس متاح فهرس الوحدات الرسمية.`,
+          'قول أي كلمة عشان نشرحها سوا، أو قول «كمّلي» أو «سؤال».',
         ],
         sourceNote: currentBoard.sourceNote,
         inCurriculum: allPages.length > 0,
@@ -150,7 +150,7 @@ export function generateLocalTutorReply(params: {
   // Thanks
   if (/^(شكرا|متشكر|جزاك|تمام|ماشي|ممتاز)/.test(norm)) {
     return {
-      spokenText: `العفو يا ${studentName}! شاطر جداً. تحب نكمل الصفحة اللي بعدها ولا عندك سؤال تاني؟`,
+      spokenText: `العفو يا ${studentName}! شاطر أوي. تحب نكمّل الصفحة اللي بعدها ولا في نقطة تانية عايز تسأل فيها؟`,
       board: currentBoard,
       nextCursor: currentCursor,
     };
@@ -173,12 +173,12 @@ export function generateLocalTutorReply(params: {
       const page = allPages[nextIdx];
       const lines = splitPageIntoLines(page.rawText, 5);
       return {
-        spokenText: `نكمل يا ${studentName} من ${page.lesson}، ${page.pageLabel}: ${lines.slice(0, 3).join('. ')}`,
+        spokenText: `يلا نكمّل سوا يا ${studentName} من ${page.lesson}، ${page.pageLabel}: ${lines.slice(0, 3).join('. ')}`,
         board: {
           title: page.lesson || currentBoard.title,
           subtitle: `${subject.name} • ${page.fileTitle} • ${page.pageLabel}`,
           bullets: lines.length > 0 ? lines : [page.rawText.slice(0, 140)],
-          trickQuestion: `سؤال سريع: لخّص الفكرة الأساسية من ${page.pageLabel} بكلماتك؟`,
+          trickQuestion: `سؤال سريع: لخّص الفكرة الأساسية من ${page.pageLabel} بكلامك؟`,
           sourceNote: `${page.unit} — ${page.pageLabel} (${nextIdx + 1}/${allPages.length})`,
           inCurriculum: true,
         },
@@ -190,14 +190,14 @@ export function generateLocalTutorReply(params: {
     const nextIdx = (currentCursor + 1) % Math.max(1, fallbackUnits.length);
     const unit = fallbackUnits[nextIdx] || subject.name;
     return {
-      spokenText: `دي الوحدة التالية في منهج ${subject.name} الرسمي: ${unit}. لو عايز أشرحها صفحة بصفحة، اطلب من المعلمة رفع أو تحميل ملف المادة.`,
+      spokenText: `دي الوحدة اللي بعدها في منهج ${subject.name} الرسمي: ${unit}. ولو عايزني أشرحهالك صفحة بصفحة، خلّي المعلمة ترفع ملف المادة أو تحمّله على جهازك.`,
       board: {
         title: `الوحدة ${nextIdx + 1} — ${subject.name}`,
         subtitle: `${subject.name} • الخطة الرسمية 2026/2027`,
         bullets: [
           unit,
-          'مفيش ملف نصي/PDF مرفوع للوحدة دي حالياً.',
-          'بمجرد تحميل ملف المادة على جهازك هشرحه لك كلمة بكلمة بدون نت.',
+          'لسه مفيش ملف نصي أو PDF مرفوع للوحدة دي.',
+          'أول ما ملف المادة يتحمّل على جهازك هشرحهولك كلمة بكلمة حتى من غير نت.',
         ],
         sourceNote: 'فهرس الوحدات الرسمي فقط',
         inCurriculum: false,
@@ -212,16 +212,16 @@ export function generateLocalTutorReply(params: {
       const page = allPages[currentCursor % allPages.length];
       const firstLine = splitPageIntoLines(page.rawText, 2)[0] || page.lesson;
       return {
-        spokenText: `جاهز يا ${studentName}؟ سؤالي من ${page.lesson}، ${page.pageLabel}: إيه المعلومة المهمة اللي بتتكلم عنها الجملة دي: ${firstLine}؟`,
+        spokenText: `جاهز يا بطل؟ خد السؤال السهل ده من ${page.lesson}، ${page.pageLabel}: إيه الفكرة المهمة اللي بتتكلم عنها الجملة دي: ${firstLine}؟`,
         board: {
           title: `سؤال سريع — ${page.pageLabel}`,
           subtitle: `${subject.name} • ${page.fileTitle}`,
           bullets: [
             `من درس: ${page.lesson}`,
             `النقطة: ${firstLine}`,
-            'اكتب إجابتك هنا أو انطقها بالمايك.',
+            'قول إجابتك بصوتك على طول أو اكتبها هنا.',
           ],
-          trickQuestion: `اذكر أهم فكرة أو مثال من ${page.pageLabel}؟`,
+          trickQuestion: `قول أهم فكرة أو مثال من ${page.pageLabel}؟`,
           sourceNote: `${page.unit} — ${page.pageLabel}`,
           inCurriculum: true,
         },
@@ -229,7 +229,7 @@ export function generateLocalTutorReply(params: {
       };
     }
     return {
-      spokenText: `يا ${studentName}، لسه مفيش ملفات محملة لمادة ${subject.name} عشان أعملك سؤال دقيق منها بدون اختراع. حمّل المادة الأول أو افتح تبويب الامتحان بعد رفع الملف.`,
+      spokenText: `يا ${studentName}، لسه مفيش ملفات محمّلة لمادة ${subject.name} عشان أطلعلك سؤال منها من غير ما أخترع. حمّل المادة الأول وبعدين نسأل براحتنا.`,
       board: currentBoard,
       nextCursor: currentCursor,
     };
@@ -261,7 +261,7 @@ export function generateLocalTutorReply(params: {
         : '';
 
     return {
-      spokenText: `لقيت «${effectiveQuery}» في ${top.lesson}، ${top.pageLabel} من ${top.fileTitle}. ${lines.slice(0, 3).join('. ')}.${extraPages}`,
+      spokenText: `بص يا ${studentName}، لقيت «${effectiveQuery}» في درس ${top.lesson}، ${top.pageLabel} من ${top.fileTitle}. يعني باختصار: ${lines.slice(0, 3).join('. ')}.${extraPages}`,
       board: {
         title: top.lesson || effectiveQuery,
         subtitle: `${subject.name} • ${top.fileTitle} • ${top.pageLabel}`,
