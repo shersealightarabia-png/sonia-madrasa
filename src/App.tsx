@@ -18,6 +18,7 @@ import {
 import { createInitialProgress, getSubjectById } from './data/curriculumData';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { unlockAudioPlayback } from './lib/audioUnlock';
+import { wakeUpSoniaBackend } from './lib/koreVoiceClient';
 import { MicAcquireResult, requestMicStreamOnGesture } from './lib/micPermission';
 import { loadOfflineFiles, syncOfflineFiles } from './lib/offlineSearchDB';
 import {
@@ -166,9 +167,10 @@ export default function App() {
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const micAcquirePromiseRef = React.useRef<Promise<MicAcquireResult> | null>(null);
 
-  // Trigger getUserMedia + audio unlock synchronously inside the click gesture entering Classroom
+  // Trigger getUserMedia + audio unlock + Render pre-wake inside click gesture entering Classroom
   const prepareMicForClassroom = useCallback(() => {
     void unlockAudioPlayback();
+    wakeUpSoniaBackend();
     micAcquirePromiseRef.current = requestMicStreamOnGesture();
   }, []);
 
@@ -220,9 +222,10 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.reports, JSON.stringify(reports));
   }, [reports]);
 
-  // Startup connection check & Auth state listener
+  // Startup connection check, Render Free pre-wake & Auth state listener
   useEffect(() => {
     testConnection();
+    wakeUpSoniaBackend();
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthReady(true);

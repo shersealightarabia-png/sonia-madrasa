@@ -964,8 +964,18 @@ async function startServer() {
       }
     });
 
+    // Keep WebSocket alive across Render/proxy idle timeouts
+    const wsHeartbeat = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.ping();
+        } catch {}
+      }
+    }, 20000);
+
     clientWs.on('close', () => {
       closed = true;
+      clearInterval(wsHeartbeat);
       clearTimeout(initTimer);
       try {
         session?.close?.();
@@ -976,12 +986,16 @@ async function startServer() {
   });
 
   const distPath = path.resolve(process.cwd(), 'dist');
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distPath);
+  const isProd = process.env.NODE_ENV === 'production';
 
-  if (isProd) {
+  if (isProd && fs.existsSync(distPath)) {
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
+    });
+  } else if (isProd) {
+    app.get('/', (_req, res) => {
+      res.json({ ok: true, service: 'sonia-madrasa-voice', health: '/api/sonia-health' });
     });
   } else {
     const vite = await createViteServer({

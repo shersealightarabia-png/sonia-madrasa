@@ -887,8 +887,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       try {
         const backendUrl = resolveBackendBaseUrl();
-        setVoiceDiagnostic('نسخة Kore رقم 2 | جاري إيقاظ خادم الصوت الطبيعي...');
-        const health = await probeSoniaBackend(backendUrl, 6000, 3, (attempt, max) => {
+        setVoiceDiagnostic('نسخة Kore رقم 2 | جاري إيقاظ خادم الصوت المجاني...');
+        const health = await probeSoniaBackend(backendUrl, 8000, 8, (attempt, max) => {
           if (!cancelled && mountedRef.current) {
             setVoiceDiagnostic(`نسخة Kore رقم 2 | جاري إيقاظ خادم الصوت (${attempt}/${max})...`);
           }

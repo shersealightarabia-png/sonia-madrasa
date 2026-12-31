@@ -7,15 +7,13 @@ export interface SoniaBackendHealth {
   serverUrl?: string;
 }
 
-export const SHARED_BACKEND_ORIGIN =
-  'https://ais-pre-m3znfhs3i2gyf4fj756vny-1014985027099.europe-west2.run.app';
-export const SHARED_BACKEND_WSS =
-  'wss://ais-pre-m3znfhs3i2gyf4fj756vny-1014985027099.europe-west2.run.app';
+export const SHARED_BACKEND_ORIGIN = 'https://sonia-madrasa-voice.onrender.com';
+export const SHARED_BACKEND_WSS = 'wss://sonia-madrasa-voice.onrender.com';
 
 /**
  * Resolves the active backend server URL.
  * Allows custom override via ?backend=... or localStorage 'sonia_custom_backend_url'.
- * Default for Firebase Hosting is the shared backend Cloud Run URL.
+ * Default for Firebase Hosting is the free Render voice server.
  */
 export function resolveBackendBaseUrl(): string {
   if (typeof window === 'undefined') return SHARED_BACKEND_ORIGIN;
@@ -53,15 +51,50 @@ export function resolveLiveWsUrl(subjectId: string, studentName: string): string
 
 let cachedHealth: SoniaBackendHealth | null = null;
 let cachedAt = 0;
+let lastPreWakeAt = 0;
 const HEALTH_CACHE_MS = 30_000;
 
 /**
- * Probes GET /api/sonia-health with retry loop to wake up sleeping Cloud Run server.
+ * Non-blocking pre-wake ping for sleeping Render Free service when the student opens the app
+ * or clicks into a lesson, so the server finishes booting before audio starts.
+ */
+export function wakeUpSoniaBackend(): void {
+  if (typeof window === 'undefined') return;
+  const now = Date.now();
+  if (now - lastPreWakeAt < 60_000) return;
+  lastPreWakeAt = now;
+  const baseUrl = resolveBackendBaseUrl();
+  void fetch(`${baseUrl}/api/sonia-health`, {
+    method: 'GET',
+    mode: 'cors',
+    cache: 'no-store',
+  })
+    .then(async (res) => {
+      if (!res.ok) return;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) return;
+      const data = await res.json();
+      if (data?.ok) {
+        cachedHealth = {
+          available: true,
+          geminiConfigured: Boolean(data?.geminiConfigured),
+          liveConfigured: Boolean(data?.liveConfigured),
+          httpStatus: res.status,
+          serverUrl: baseUrl,
+        };
+        cachedAt = Date.now();
+      }
+    })
+    .catch(() => {});
+}
+
+/**
+ * Probes GET /api/sonia-health with patient retry loop to wake up sleeping Render Free server (~30-50s cold start).
  */
 export async function probeSoniaBackend(
   baseUrl = resolveBackendBaseUrl(),
-  timeoutMs = 6000,
-  maxRetries = 3,
+  timeoutMs = 8000,
+  maxRetries = 8,
   onAttempt?: (attempt: number, maxRetries: number) => void
 ): Promise<SoniaBackendHealth> {
   const now = Date.now();
@@ -88,14 +121,16 @@ export async function probeSoniaBackend(
       if (!res.ok || !ct.includes('application/json')) {
         lastReason =
           res.status === 404
-            ? 'HTTP 404 (سيرفر المشاركة غير منشور أو الرابط توقف)'
-            : res.status === 302
-              ? 'HTTP 302 (الرابط محمي بتسجيل دخول)'
-              : !ct.includes('application/json')
-                ? `HTTP ${res.status} (استجابة ليست JSON)`
-                : `HTTP ${res.status}`;
+            ? 'HTTP 404 (السيرفر غير منشور أو الرابط غير متاح)'
+            : res.status === 502 || res.status === 503 || res.status === 504
+              ? `HTTP ${res.status} (السيرفر يستيقظ الآن)`
+              : res.status === 302
+                ? 'HTTP 302 (الرابط محمي بتسجيل دخول)'
+                : !ct.includes('application/json')
+                  ? `HTTP ${res.status} (استجابة ليست JSON)`
+                  : `HTTP ${res.status}`;
         if (attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 1200));
+          await new Promise((r) => setTimeout(r, 1800));
           continue;
         }
         return {
@@ -124,10 +159,10 @@ export async function probeSoniaBackend(
     } catch (e: any) {
       const isTimeout = e?.name === 'AbortError';
       lastReason = isTimeout
-        ? 'انتهت المهلة (الخادم نائم أو لا يستجيب)'
+        ? 'انتهت المهلة (الخادم نائم أو يستيقظ)'
         : e?.message || 'خطأ في الاتصال بالشبكة';
       if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 1200));
+        await new Promise((r) => setTimeout(r, 1800));
         continue;
       }
       return {
