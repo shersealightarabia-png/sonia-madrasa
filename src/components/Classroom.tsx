@@ -79,49 +79,6 @@ interface ChatMessage {
 
 type VoiceMode = 'local' | 'tts' | 'live';
 
-function getStableArabicFemaleVoice(): SpeechSynthesisVoice | null {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  const voices = window.speechSynthesis.getVoices() || [];
-  if (voices.length === 0) return null;
-
-  const arVoices = voices.filter(v => v.lang && (v.lang.toLowerCase().startsWith('ar') || v.lang.toLowerCase().includes('ar')));
-
-  const cachedName = localStorage.getItem('sonia_stable_voice');
-  if (cachedName) {
-    const found = voices.find(v => v.name === cachedName);
-    if (found) return found;
-  }
-
-  const femaleAr = arVoices.find(v =>
-    v.name.toLowerCase().includes('female') ||
-    v.name.toLowerCase().includes('zahra') ||
-    v.name.toLowerCase().includes('salma') ||
-    v.name.toLowerCase().includes('mariam') ||
-    v.name.toLowerCase().includes('leila') ||
-    v.name.includes('مريم') ||
-    v.name.includes('سلوى') ||
-    v.name.includes('فاطمة') ||
-    v.lang.toLowerCase().includes('ar-eg') ||
-    v.lang.toLowerCase().includes('ar-sa')
-  );
-
-  if (femaleAr) {
-    try {
-      localStorage.setItem('sonia_stable_voice', femaleAr.name);
-    } catch {}
-    return femaleAr;
-  }
-
-  if (arVoices.length > 0) {
-    try {
-      localStorage.setItem('sonia_stable_voice', arVoices[0].name);
-    } catch {}
-    return arVoices[0];
-  }
-
-  return voices[0] || null;
-}
-
 function splitWords(line: string): string[] {
   return line.trim().split(/\s+/).filter(Boolean);
 }
@@ -420,82 +377,19 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const stopSpeech = useCallback(() => {
     speakSeqRef.current += 1;
     stopKoreTtsClip();
-    stopBrowserTts();
     clearLiveAudioQueue();
     setIsSpeaking(false);
     controllerRef.current?.notifyTeacherSpeakingEnd();
-  }, [clearLiveAudioQueue, stopBrowserTts, stopKoreTtsClip]);
+  }, [clearLiveAudioQueue, stopKoreTtsClip]);
 
-  const speakWithBrowserFallback = useCallback(
-    (clean: string, seq: number) => {
-      if (seq !== speakSeqRef.current || isBreakRef.current || voiceMutedRef.current) {
-        controllerRef.current?.notifyTeacherSpeakingEnd();
-        return;
-      }
-      if (!ttsSupported) {
-        setIsSpeaking(false);
-        controllerRef.current?.notifyTeacherSpeakingEnd();
-        return;
-      }
-
-      try {
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(clean);
-        const voice = getStableArabicFemaleVoice();
-        if (voice) {
-          utterance.voice = voice;
-          utterance.lang = voice.lang || 'ar-EG';
-        } else {
-          utterance.lang = 'ar-EG';
-        }
-        utterance.rate = 0.94;
-        utterance.pitch = 1.04;
-
-        let settled = false;
-        const finishSpeaking = () => {
-          if (settled) return;
-          settled = true;
-          if (seq === speakSeqRef.current) {
-            setIsSpeaking(false);
-          }
-          controllerRef.current?.notifyTeacherSpeakingEnd();
-        };
-
-        utterance.onstart = () => {
-          if (seq === speakSeqRef.current) setIsSpeaking(true);
-        };
-        utterance.onend = finishSpeaking;
-        utterance.onerror = finishSpeaking;
-
-        setIsSpeaking(true);
-        window.speechSynthesis.speak(utterance);
-
-        const estMs = Math.max(4000, Math.min(28000, clean.length * 105 + 2500));
-        window.setTimeout(() => {
-          if (!settled && !window.speechSynthesis.speaking) {
-            finishSpeaking();
-          }
-        }, estMs);
-      } catch {
-        setIsSpeaking(false);
-        controllerRef.current?.notifyTeacherSpeakingEnd();
-      }
-    },
-    [ttsSupported]
-  );
-
-  // Speaks with natural Kore voice via POST /api/sonia-tts when backend is available,
-  // and silently falls back to browser speechSynthesis on static Spark hosting or failure.
   const speakArabic = useCallback(
     (text: string) => {
-      // Strictly forbid TTS / browser speechSynthesis whenever Live WS owns audio!
       if (voiceModeRef.current === 'live' || liveActiveRef.current) {
         return;
       }
 
       const seq = ++speakSeqRef.current;
       stopKoreTtsClip();
-      stopBrowserTts();
 
       if (isBreakRef.current || voiceMutedRef.current) {
         setIsSpeaking(false);
@@ -528,8 +422,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
             return;
           }
           if (!clip) {
-            // Silent clean fallback — zero error popup or stuck UI!
-            speakWithBrowserFallback(clean, seq);
+            setIsSpeaking(false);
+            controllerRef.current?.notifyTeacherSpeakingEnd();
             return;
           }
           activeTtsClipRef.current = playBase64AudioClip(clip.audioBase64, clip.mimeType, {
@@ -543,16 +437,18 @@ export const Classroom: React.FC<ClassroomProps> = ({
             },
             onError: () => {
               activeTtsClipRef.current = null;
-              speakWithBrowserFallback(clean, seq);
+              setIsSpeaking(false);
+              controllerRef.current?.notifyTeacherSpeakingEnd();
             },
           });
         })();
         return;
       }
 
-      speakWithBrowserFallback(clean, seq);
+      setIsSpeaking(false);
+      controllerRef.current?.notifyTeacherSpeakingEnd();
     },
-    [speakWithBrowserFallback, stopBrowserTts, stopKoreTtsClip]
+    [stopKoreTtsClip]
   );
 
   // Start local hands-free continuous SpeechRecognition (used in 'local' and 'tts' modes)
