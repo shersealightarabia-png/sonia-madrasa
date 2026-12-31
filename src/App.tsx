@@ -20,6 +20,7 @@ import { RegistrationScreen } from './components/RegistrationScreen';
 import { AccountScreen } from './components/AccountScreen';
 import { Classroom } from './components/Classroom';
 import { TeacherOffice } from './components/TeacherOffice';
+import { AddCurriculumFileResult } from './components/BatchCurriculumDownloader';
 import { StudentSubjectsDownloads } from './components/StudentSubjectsDownloads';
 import { BottomDock, DockTarget } from './components/BottomDock';
 import {
@@ -100,6 +101,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const storageUnavailableRef = React.useRef<string | null>(null);
 
   const isOwner = Boolean(
     firebaseUser &&
@@ -523,24 +525,46 @@ export default function App() {
   const handleAddCurriculumFile = async (
     data: Omit<CurriculumFileRecord, 'id' | 'ownerId' | 'createdAt' | 'downloadUrl' | 'storagePath' | 'savedInFirebase'>,
     rawFile: File | null
-  ) => {
+  ): Promise<AddCurriculumFileResult> => {
     if (!isOwner) {
       throw new Error('هذه الميزة متاحة لحساب المالك فقط (soniaalmodaresa@gmail.com).');
     }
-    const fileId = `f_${Date.now()}`;
+    const fileId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     let downloadUrl = '#';
     let storagePath = '';
     let savedInFirebase = false;
+    let storageUploaded = false;
+    let storageNote: string | undefined;
 
     if (firebaseUser) {
       if (rawFile) {
-        try {
-          storagePath = `curriculum/prep_2/${data.subjectId}/${data.term}/${fileId}_${rawFile.name}`;
-          const storageRef = ref(storage, storagePath);
-          await uploadBytes(storageRef, rawFile);
-          downloadUrl = await getDownloadURL(storageRef);
-        } catch (storageErr) {
-          console.error('Storage upload warning:', storageErr);
+        if (storageUnavailableRef.current) {
+          storageNote = storageUnavailableRef.current;
+        } else {
+          try {
+            storagePath = `curriculum/prep_2/${data.subjectId}/${data.term}/${fileId}_${rawFile.name}`;
+            const storageRef = ref(storage, storagePath);
+            await Promise.race([
+              uploadBytes(storageRef, rawFile),
+              new Promise<never>((_, reject) =>
+                window.setTimeout(() => reject(new Error('STORAGE_TIMEOUT')), 6500)
+              ),
+            ]);
+            downloadUrl = await getDownloadURL(storageRef);
+            storageUploaded = true;
+          } catch (storageErr: any) {
+            const code = storageErr?.code || storageErr?.message || 'STORAGE_UNAVAILABLE';
+            storagePath = '';
+            storageNote = `تنبيه Firebase Storage (${code}): رفع ملفات PDF إلى Storage قد يتطلب خطة Blaze في المشاريع الجديدة. تم تفعيل البديل المجاني تلقائياً: حفظ النصوص والفهارس في Firestore (خطة Spark مجانية بدون كارت) وتعمل للطالب بدون نت.`;
+            if (
+              String(code).includes('bucket-not-found') ||
+              String(code).includes('unauthorized') ||
+              String(code).includes('STORAGE_TIMEOUT') ||
+              String(code).includes('retry-limit')
+            ) {
+              storageUnavailableRef.current = storageNote;
+            }
+          }
         }
       }
 
@@ -579,6 +603,7 @@ export default function App() {
       savedInFirebase,
     };
     setCurriculumFiles((prev) => [record, ...prev]);
+    return { savedInFirebase, storageUploaded, storageNote };
   };
 
   const handleDeleteCurriculumFile = async (file: CurriculumFileRecord) => {

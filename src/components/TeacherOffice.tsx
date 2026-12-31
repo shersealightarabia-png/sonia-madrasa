@@ -44,7 +44,7 @@ import {
   PRONUNCIATION_SENTENCES,
   getSubjectById,
 } from '../data/curriculumData';
-import { BatchCurriculumDownloader } from './BatchCurriculumDownloader';
+import { BatchCurriculumDownloader, AddCurriculumFileResult } from './BatchCurriculumDownloader';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
 
 interface TeacherOfficeProps {
@@ -64,7 +64,7 @@ interface TeacherOfficeProps {
   onAddCurriculumFile: (
     data: Omit<CurriculumFileRecord, 'id' | 'ownerId' | 'createdAt' | 'downloadUrl' | 'storagePath' | 'savedInFirebase'>,
     rawFile: File | null
-  ) => Promise<void>;
+  ) => Promise<AddCurriculumFileResult | void>;
   onDeleteCurriculumFile: (file: CurriculumFileRecord) => Promise<void>;
   onSaveQuizAttempt: (attempt: Omit<QuizAttempt, 'id' | 'createdAt'>) => Promise<void>;
   onAddHomework: (item: Omit<HomeworkItem, 'id' | 'createdAt'>) => Promise<void>;
@@ -206,7 +206,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
     setLibSaving(true);
     setLibMessage(null);
     try {
-      await onAddCurriculumFile(
+      const res = await onAddCurriculumFile(
         {
           title: libTitle.trim(),
           subjectId: libSubject,
@@ -230,7 +230,9 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
       setLibFile(null);
       setLibMessage({
         type: 'ok',
-        text: isFirebaseUser
+        text: res?.storageNote
+          ? `تم حفظ الفهرس في Firestore مجاناً ✅ — ${res.storageNote}`
+          : isFirebaseUser
           ? 'تم رفع وفهرسة الملف في Firebase بنجاح ✅'
           : 'تم حفظ وفهرسة الملف محلياً (سجّل بـ Google لمزامنته على Firebase)',
       });
