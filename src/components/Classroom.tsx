@@ -123,6 +123,32 @@ function buildCurriculumContext(files: CurriculumFileRecord[], subjectId: Subjec
   return combined.trim();
 }
 
+function normalizeArabicForEcho(s: string): string {
+  return s
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/[^\u0600-\u06FFa-zA-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function isLikelySoniaEcho(spokenText: string, soniaSentence: string): boolean {
+  const normSpoken = normalizeArabicForEcho(spokenText);
+  const normSonia = normalizeArabicForEcho(soniaSentence);
+  if (!normSpoken || !normSonia) return false;
+  if (normSonia.includes(normSpoken)) return true;
+  const spokenWords = normSpoken.split(' ').filter((w) => w.length >= 2);
+  if (spokenWords.length < 2) return false;
+  let matched = 0;
+  for (const w of spokenWords) {
+    if (normSonia.includes(w)) matched += 1;
+  }
+  return matched / spokenWords.length >= 0.75;
+}
+
 const CornerFiligree: React.FC<{ pos: 'tl' | 'tr' | 'bl' | 'br'; light?: boolean }> = ({ pos, light }) => {
   const map = {
     tl: 'top-1.5 left-1.5 border-t-[1.8px] border-l-[1.8px] rounded-tl-md',
@@ -213,7 +239,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const controllerRef = useRef<ReturnType<typeof createHandsFreeVoiceController> | null>(null);
   const isBreakRef = useRef(false);
   const voiceMutedRef = useRef(false);
+  const isSpeakingRef = useRef(false);
   const soniaSpeechStartedAtRef = useRef(0);
+  const soniaSpeechFinishedAtRef = useRef(0);
   const soniaCurrentTextRef = useRef('');
   const handleStudentTurnRef = useRef<(text: string, via?: 'voice' | 'text') => void>(() => {});
   const mountedRef = useRef(true);
@@ -232,6 +260,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const liveMicNodeRef = useRef<ScriptProcessorNode | null>(null);
   const liveActiveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const liveNextPlayTimeRef = useRef(0);
+  const bargeInIgnoreTurnUntilRef = useRef(0);
+  const vadNoiseFloorRef = useRef(0.012);
+  const vadSpeechFramesRef = useRef(0);
   const activeTtsClipRef = useRef<{ stop: () => void } | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speakSeqRef = useRef(0);
@@ -267,6 +298,10 @@ export const Classroom: React.FC<ClassroomProps> = ({
   useEffect(() => {
     voiceMutedRef.current = voiceMuted;
   }, [voiceMuted]);
+
+  useEffect(() => {
+    isSpeakingRef.current = isSpeaking;
+  }, [isSpeaking]);
 
   useEffect(() => {
     const onOnline = () => setIsOffline(false);
@@ -320,11 +355,13 @@ export const Classroom: React.FC<ClassroomProps> = ({
       try {
         src.onended = null;
         src.stop();
+        src.disconnect();
       } catch {}
     }
     liveActiveSourcesRef.current.clear();
     liveNextPlayTimeRef.current = 0;
     liveSpeakingRef.current = false;
+    soniaSpeechFinishedAtRef.current = Date.now();
   }, []);
 
   const stopLiveMicCapture = useCallback(() => {
@@ -370,13 +407,63 @@ export const Classroom: React.FC<ClassroomProps> = ({
     }
   }, [clearLiveAudioQueue, stopLiveMicCapture]);
 
+  const sealLiveTranscripts = useCallback((sender?: 'student' | 'sonia') => {
+    setChatLog((prev) => {
+      const last = prev[prev.length - 1];
+      if (!last || !last.streaming) return prev;
+      if (sender && last.sender !== sender) return prev;
+      if (last.sender === 'student' && last.text.trim()) {
+        questionsAskedRef.current.push(last.text.trim());
+      }
+      const next = prev.slice(0, -1);
+      next.push({ ...last, streaming: false });
+      return next;
+    });
+  }, []);
+
   const stopSpeech = useCallback(() => {
     speakSeqRef.current += 1;
     stopKoreTtsClip();
     clearLiveAudioQueue();
+    stopBrowserTts();
+    isSpeakingRef.current = false;
     setIsSpeaking(false);
     controllerRef.current?.notifyTeacherSpeakingEnd();
-  }, [clearLiveAudioQueue, stopKoreTtsClip]);
+  }, [clearLiveAudioQueue, stopBrowserTts, stopKoreTtsClip]);
+
+  const interruptSoniaImmediately = useCallback(
+    (reason: 'voice' | 'tap' | 'server' = 'voice') => {
+      speakSeqRef.current += 1;
+      stopKoreTtsClip();
+      clearLiveAudioQueue();
+      stopBrowserTts();
+      liveTurnCompleteRef.current = true;
+      isSpeakingRef.current = false;
+      setIsSpeaking(false);
+      sealLiveTranscripts('sonia');
+      controllerRef.current?.notifyTeacherSpeakingEnd();
+
+      if (reason === 'voice' || reason === 'tap') {
+        bargeInIgnoreTurnUntilRef.current = Date.now() + 2800;
+        if (reason === 'tap' && liveWsRef.current?.readyState === WebSocket.OPEN) {
+          try {
+            liveWsRef.current.send(JSON.stringify({ type: 'interrupt' }));
+          } catch {}
+        }
+      } else {
+        bargeInIgnoreTurnUntilRef.current = 0;
+      }
+
+      if (!isBreakRef.current) {
+        if (voiceModeRef.current === 'live') {
+          setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+        } else {
+          setCallStatus('listening');
+        }
+      }
+    },
+    [clearLiveAudioQueue, sealLiveTranscripts, stopBrowserTts, stopKoreTtsClip]
+  );
 
   const speakArabic = useCallback(
     (text: string) => {
@@ -388,6 +475,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       stopKoreTtsClip();
 
       if (isBreakRef.current || voiceMutedRef.current) {
+        isSpeakingRef.current = false;
         setIsSpeaking(false);
         controllerRef.current?.notifyTeacherSpeakingEnd();
         return;
@@ -397,6 +485,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       const clean = text.replace(/\s+/g, ' ').trim();
       if (!clean) {
+        isSpeakingRef.current = false;
         setIsSpeaking(false);
         controllerRef.current?.notifyTeacherSpeakingEnd();
         return;
@@ -404,6 +493,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       soniaSpeechStartedAtRef.current = Date.now();
       soniaCurrentTextRef.current = clean;
+      isSpeakingRef.current = true;
 
       controllerRef.current?.notifyTeacherSpeakingStart();
 
@@ -418,21 +508,31 @@ export const Classroom: React.FC<ClassroomProps> = ({
             return;
           }
           if (!clip) {
+            isSpeakingRef.current = false;
             setIsSpeaking(false);
             controllerRef.current?.notifyTeacherSpeakingEnd();
             return;
           }
           activeTtsClipRef.current = playBase64AudioClip(clip.audioBase64, clip.mimeType, {
             onStart: () => {
-              if (seq === speakSeqRef.current) setIsSpeaking(true);
+              if (seq === speakSeqRef.current) {
+                isSpeakingRef.current = true;
+                setIsSpeaking(true);
+              }
             },
             onEnd: () => {
               activeTtsClipRef.current = null;
-              if (seq === speakSeqRef.current) setIsSpeaking(false);
+              soniaSpeechFinishedAtRef.current = Date.now();
+              if (seq === speakSeqRef.current) {
+                isSpeakingRef.current = false;
+                setIsSpeaking(false);
+              }
               controllerRef.current?.notifyTeacherSpeakingEnd();
             },
             onError: () => {
               activeTtsClipRef.current = null;
+              soniaSpeechFinishedAtRef.current = Date.now();
+              isSpeakingRef.current = false;
               setIsSpeaking(false);
               controllerRef.current?.notifyTeacherSpeakingEnd();
             },
@@ -441,6 +541,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
         return;
       }
 
+      isSpeakingRef.current = false;
       setIsSpeaking(false);
       controllerRef.current?.notifyTeacherSpeakingEnd();
     },
@@ -464,31 +565,47 @@ export const Classroom: React.FC<ClassroomProps> = ({
       onTranscript: (finalText) => {
         const now = Date.now();
         const startAt = soniaSpeechStartedAtRef.current;
+        const finishedAt = soniaSpeechFinishedAtRef.current;
         const currentText = soniaCurrentTextRef.current;
-
-        // 1. Ignore transcript in the first 1 second of Sonia speaking (grace period against speaker echo)
-        if (isSpeaking && now - startAt < 1000) {
-          return;
-        }
-
         const cleaned = finalText.trim();
-        // 2. Require meaningful student utterance (at least 3 characters)
-        if (cleaned.length < 3) {
+
+        if (cleaned.length < 2) {
           return;
         }
 
-        // 3. Ignore if transcript resembles Sonia's current sentence (self-echo filter)
-        if (isSpeaking && currentText && (currentText.includes(cleaned) || cleaned.includes(currentText.slice(0, 15)))) {
+        // Ignore self-echo of Sonia's own voice while speaking or right after she stopped
+        if (
+          (isSpeakingRef.current || now - finishedAt < 1400) &&
+          currentText &&
+          isLikelySoniaEcho(cleaned, currentText)
+        ) {
+          return;
+        }
+        if (isSpeakingRef.current && now - startAt < 350 && cleaned.length < 6) {
           return;
         }
 
         setVoiceNotice('');
         setMicFailure(null);
         setHighlightInput(false);
-        stopSpeech();
+        interruptSoniaImmediately('voice');
         handleStudentTurnRef.current(cleaned, 'voice');
       },
-      onInterim: (text) => setInterimText(text),
+      onInterim: (text) => {
+        setInterimText(text);
+        const trimmed = text.trim();
+        if (!trimmed || !isSpeakingRef.current) return;
+        const now = Date.now();
+        const startAt = soniaSpeechStartedAtRef.current;
+        const currentText = soniaCurrentTextRef.current;
+        const hasMeaningfulWords = trimmed.length >= 4 || trimmed.split(/\s+/).length >= 2;
+        if (!hasMeaningfulWords) return;
+        if (now - startAt < 350 && trimmed.length < 6) return;
+        if (currentText && isLikelySoniaEcho(trimmed, currentText)) return;
+
+        // Instant mid-sentence barge-in as soon as real student speech begins
+        interruptSoniaImmediately('voice');
+      },
       onStatusChange: (status) => {
         if (voiceModeRef.current !== 'live') setCallStatus(status);
       },
@@ -505,14 +622,14 @@ export const Classroom: React.FC<ClassroomProps> = ({
           window.setTimeout(() => inputRef.current?.focus(), 100);
         })();
       },
-      restartDelayMs: 450,
-      afterSpeakDelayMs: 380,
+      restartDelayMs: 350,
+      afterSpeakDelayMs: 250,
     });
     controllerRef.current = controller;
     if (!isBreakRef.current) {
       controller.start();
     }
-  }, [recognitionCtor]);
+  }, [interruptSoniaImmediately, recognitionCtor]);
 
   const stopHandsFreeController = useCallback(() => {
     if (controllerRef.current) {
@@ -563,19 +680,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
     []
   );
 
-  const sealLiveTranscripts = useCallback((sender?: 'student' | 'sonia') => {
-    setChatLog((prev) => {
-      const last = prev[prev.length - 1];
-      if (!last || !last.streaming) return prev;
-      if (sender && last.sender !== sender) return prev;
-      if (last.sender === 'student' && last.text.trim()) {
-        questionsAskedRef.current.push(last.text.trim());
-      }
-      const next = prev.slice(0, -1);
-      next.push({ ...last, streaming: false });
-      return next;
-    });
-  }, []);
+  // sealLiveTranscripts moved above interruptSoniaImmediately
 
   const scheduleLivePcmChunk = useCallback((base64Pcm: string) => {
     if (voiceMutedRef.current || isBreakRef.current) return;
@@ -603,23 +708,28 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       liveActiveSourcesRef.current.add(src);
       liveSpeakingRef.current = true;
+      isSpeakingRef.current = true;
       setIsSpeaking(true);
       setCallStatus('speaking');
 
       src.onended = () => {
         liveActiveSourcesRef.current.delete(src);
+        try {
+          src.disconnect();
+        } catch {}
         if (liveActiveSourcesRef.current.size === 0 && liveTurnCompleteRef.current) {
-          // Small tail delay so room echo decays before streaming mic again
           liveResumeMicTimerRef.current = window.setTimeout(() => {
             liveResumeMicTimerRef.current = null;
             if (liveActiveSourcesRef.current.size === 0) {
               liveSpeakingRef.current = false;
+              isSpeakingRef.current = false;
+              soniaSpeechFinishedAtRef.current = Date.now();
               setIsSpeaking(false);
               if (voiceModeRef.current === 'live' && !isBreakRef.current) {
                 setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
               }
             }
-          }, 280);
+          }, 180);
         }
       };
 
@@ -683,8 +793,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       processor.onaudioprocess = (ev) => {
         // FULL-DUPLEX: Keep mic streaming continuously EVEN while Sonia is speaking!
-        // Hardware echoCancellation + Gemini Live START_OF_ACTIVITY_INTERRUPTS enable real barge-in
-        // without Sonia hearing or interrupting herself.
+        // Local RMS+peak VAD gives instant 0ms browser audio cut-off on clear human speech
+        // without triggering from speaker echo or soft ambient noise.
         if (
           voiceModeRef.current !== 'live' ||
           !liveConnectedRef.current ||
@@ -693,6 +803,37 @@ export const Classroom: React.FC<ClassroomProps> = ({
           return;
         }
         const raw = ev.inputBuffer.getChannelData(0);
+
+        // Instant client-side Barge-in VAD while Sonia is speaking
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < raw.length; i++) {
+          const v = raw[i];
+          const av = v < 0 ? -v : v;
+          if (av > peak) peak = av;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, raw.length));
+
+        if (liveSpeakingRef.current || liveActiveSourcesRef.current.size > 0 || isSpeakingRef.current) {
+          const threshold = Math.max(0.052, vadNoiseFloorRef.current * 3.0);
+          if (rms > threshold && peak > 0.13) {
+            vadSpeechFramesRef.current += 1;
+            if (vadSpeechFramesRef.current >= 3) {
+              vadSpeechFramesRef.current = 0;
+              interruptSoniaImmediately('voice');
+            }
+          } else {
+            vadSpeechFramesRef.current = Math.max(0, vadSpeechFramesRef.current - 1);
+          }
+        } else {
+          vadSpeechFramesRef.current = 0;
+          if (rms < 0.035) {
+            const nextFloor = vadNoiseFloorRef.current * 0.94 + rms * 0.06;
+            vadNoiseFloorRef.current = Math.max(0.006, Math.min(0.025, nextFloor));
+          }
+        }
+
         const down = downsampleTo16k(raw, ctx.sampleRate);
         const data = float32ToPcm16Base64(down);
         const ws = liveWsRef.current;
@@ -728,7 +869,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       setVoiceNotice(info.shortMessage);
       setHighlightInput(true);
     }
-  }, [consumeGestureMicResult]);
+  }, [consumeGestureMicResult, interruptSoniaImmediately]);
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -925,19 +1066,19 @@ export const Classroom: React.FC<ClassroomProps> = ({
         };
 
         const handleLiveInputTranscript = (text: string) => {
-          if (liveSpeakingRef.current || liveActiveSourcesRef.current.size > 0) {
-            clearLiveAudioQueue();
-            liveTurnCompleteRef.current = true;
-            setIsSpeaking(false);
-            if (!isBreakRef.current) {
-              setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
-            }
+          bargeInIgnoreTurnUntilRef.current = 0;
+          if (liveSpeakingRef.current || liveActiveSourcesRef.current.size > 0 || isSpeakingRef.current) {
+            interruptSoniaImmediately('server');
+          } else {
+            sealLiveTranscripts('sonia');
           }
-          sealLiveTranscripts('sonia');
           appendLiveTranscript('student', text);
         };
 
         const handleLiveOutputTranscript = (text: string) => {
+          if (bargeInIgnoreTurnUntilRef.current > Date.now()) {
+            return;
+          }
           liveGreetingReceivedRef.current = true;
           hasSpokenGreetingRef.current = true;
           liveTurnCompleteRef.current = false;
@@ -946,6 +1087,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
         };
 
         const handleLiveAudio = (base64Pcm: string) => {
+          if (bargeInIgnoreTurnUntilRef.current > Date.now()) {
+            return;
+          }
           liveGreetingReceivedRef.current = true;
           hasSpokenGreetingRef.current = true;
           liveTurnCompleteRef.current = false;
@@ -1011,20 +1155,17 @@ export const Classroom: React.FC<ClassroomProps> = ({
         };
 
         const handleLiveInterrupted = () => {
-          clearLiveAudioQueue();
-          liveTurnCompleteRef.current = true;
-          sealLiveTranscripts('sonia');
-          setIsSpeaking(false);
-          if (voiceModeRef.current === 'live' && !isBreakRef.current) {
-            setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
-          }
+          interruptSoniaImmediately('server');
         };
 
         const handleLiveTurnComplete = () => {
+          bargeInIgnoreTurnUntilRef.current = 0;
           liveTurnCompleteRef.current = true;
           sealLiveTranscripts();
           if (liveActiveSourcesRef.current.size === 0) {
             liveSpeakingRef.current = false;
+            isSpeakingRef.current = false;
+            soniaSpeechFinishedAtRef.current = Date.now();
             setIsSpeaking(false);
             if (voiceModeRef.current === 'live' && !isBreakRef.current) {
               setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
@@ -1359,6 +1500,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       const cleaned = text.trim();
       if (!cleaned) return;
 
+      bargeInIgnoreTurnUntilRef.current = 0;
       stopSpeech();
       void unlockAudioPlayback();
       setIsBreak(false);
@@ -1372,9 +1514,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
         voiceModeRef.current === 'live' &&
         (liveWsRef.current?.readyState === WebSocket.OPEN || fbLiveSessionRef.current)
       ) {
-        clearLiveAudioQueue();
-        setIsSpeaking(false);
-        sealLiveTranscripts();
+        interruptSoniaImmediately('server');
         setChatLog((prev) => [
           ...prev.slice(-14),
           { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
@@ -1467,10 +1607,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
       triggerReconnectNow();
     },
     [
-      clearLiveAudioQueue,
       fallbackFromLive,
+      interruptSoniaImmediately,
       scheduleReconnect,
-      sealLiveTranscripts,
       speakArabic,
       stopSpeech,
       student.name,
@@ -1479,6 +1618,18 @@ export const Classroom: React.FC<ClassroomProps> = ({
       triggerReconnectNow,
     ]
   );
+
+  const handleTapSoniaPortrait = useCallback(() => {
+    void unlockAudioPlayback();
+    if (
+      isSpeakingRef.current ||
+      liveSpeakingRef.current ||
+      liveActiveSourcesRef.current.size > 0 ||
+      activeTtsClipRef.current
+    ) {
+      interruptSoniaImmediately('tap');
+    }
+  }, [interruptSoniaImmediately]);
 
   useEffect(() => {
     handleStudentTurnRef.current = handleStudentTurn;
@@ -1655,8 +1806,11 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       {/* FULL-HEIGHT SPLIT STAGE */}
       <main className="flex-1 flex flex-row items-stretch gap-2.5 px-2.5 pb-3 min-h-0">
-        {/* RIGHT: 100% STATIC Portrait of Ustadha Sonia */}
-        <section className="w-[34%] max-w-[260px] shrink-0 gold-frame-outer p-[3px] rounded-[26px] flex flex-col min-h-0">
+        {/* RIGHT: 100% STATIC Portrait of Ustadha Sonia (tap while speaking to stop immediately) */}
+        <section
+          onClick={handleTapSoniaPortrait}
+          className="w-[34%] max-w-[260px] shrink-0 gold-frame-outer p-[3px] rounded-[26px] flex flex-col min-h-0 cursor-pointer"
+        >
           <div className="relative flex-1 rounded-[23px] overflow-hidden bg-[#0c2246]">
             <CornerFiligree pos="tl" light />
             <CornerFiligree pos="tr" light />

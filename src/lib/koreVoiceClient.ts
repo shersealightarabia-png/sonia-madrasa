@@ -322,6 +322,9 @@ export function playBase64AudioClip(
       audioEl.onerror = null;
       try {
         audioEl.pause();
+        audioEl.currentTime = 0;
+        audioEl.removeAttribute('src');
+        audioEl.load();
       } catch {}
       audioEl = null;
     }

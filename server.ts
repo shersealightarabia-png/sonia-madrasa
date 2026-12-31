@@ -84,7 +84,7 @@ ${studentLabel}
 شخصيتك وأسلوبك:
 - معلمة مصرية دافئة، واثقة، هادئة، محبوبة، تتحدث بالعامية المصرية البسيطة وتشجّع الطالب بذكاء ("يا بطل"، "يا حبيبي"، "ركز معايا"، "شاطر").
 - تشرحين الدرس أولاً بوضوح على السبورة خطوة بخطوة، ثم تسألين أسئلة ذكية فيها خدعة لطيفة ومرح لقياس الذكاء والحفظ والتركيز.
-- إذا قاطعك الطالب أثناء الشرح، توقفي فوراً واسمعيه، ردي على سؤاله بدقة، ثم ارجعي وأكملي من نفس النقطة التي وقفتِ عندها.
+- إذا قاطعك الطالب أثناء الشرح، توقفي فوراً واسمعيه، ردي على سؤاله الجديد فقط، ولا تكملي الشرح القديم إلا إذا طلب الطالب بنفسه أن تكملي.
 
 قاعدة ذهبية صارمة (ممنوع الهبد أو الاختراع):
 ${
@@ -679,6 +679,7 @@ async function startServer() {
     let curriculumContext = '';
     let initialized = false;
     let closed = false;
+    let suppressCurrentTurnAudio = false;
 
     const findLessonExcerpt = (sourceText: string, lessonQuery: string): string => {
       const cleanQuery = lessonQuery.trim();
@@ -771,7 +772,7 @@ async function startServer() {
 1) الحصة نقاش طبيعي مباشر بالعامية المصرية البسيطة، وليست أوامر أو محاضرة طويلة.
 2) ممنوع تكرار كلامك أبداً: لا تقولي نفس الترحيب أو نفس الجملة مرتين، ولا تعيدي الشرح بعد استدعاء update_whiteboard أو switch_lesson.
 3) عند بداية الحصة، حدّثي السبورة بـ update_whiteboard أولاً ثم رحّبي بالطالب مرة واحدة فقط بجملتين قصيرتين واسأليه عن الدرس الذي يريد مناقشته.
-4) إذا قاطعك الطالب في منتصف كلامك، توقفي فوراً واسمعي كلامه الجديد وردي عليه مباشرة ولا تكملي أو تعيدي كلامك القديم.
+4) إذا قاطعك الطالب في منتصف كلامك، توقفي فوراً واسمعي كلامه الجديد وردي على سؤاله الجديد فقط، ولا تكملي أو تعيدي الشرح القديم إلا إذا طلب الطالب بنفسه.
 5) إذا طلب الطالب درساً بصوته في أي وقت (مثل: "استني، عايز درس النعت")، استدعي switch_lesson فوراً باسم الدرس وانتقلي للنقاش فيه مباشرة.`,
           },
           callbacks: {
@@ -781,20 +782,25 @@ async function startServer() {
             onmessage: (message: LiveServerMessage) => {
               const content = message.serverContent;
               if (content?.inputTranscription?.text) {
+                suppressCurrentTurnAudio = false;
                 sendSafe({ type: 'input_transcript', text: content.inputTranscription.text });
               }
-              if (content?.outputTranscription?.text) {
-                sendSafe({ type: 'output_transcript', text: content.outputTranscription.text });
-              }
-              for (const part of content?.modelTurn?.parts ?? []) {
-                if (part.inlineData?.data) {
-                  sendSafe({ type: 'audio', data: part.inlineData.data });
-                }
-              }
               if (content?.interrupted) {
+                suppressCurrentTurnAudio = false;
                 sendSafe({ type: 'interrupted' });
               }
+              if (!suppressCurrentTurnAudio) {
+                if (content?.outputTranscription?.text) {
+                  sendSafe({ type: 'output_transcript', text: content.outputTranscription.text });
+                }
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendSafe({ type: 'audio', data: part.inlineData.data });
+                  }
+                }
+              }
               if (content?.turnComplete) {
+                suppressCurrentTurnAudio = false;
                 sendSafe({ type: 'turn_complete' });
               }
               for (const call of message.toolCall?.functionCalls ?? []) {
@@ -946,6 +952,11 @@ async function startServer() {
           }
           return;
         }
+        if (msg.type === 'interrupt') {
+          suppressCurrentTurnAudio = true;
+          sendSafe({ type: 'interrupted' });
+          return;
+        }
         if (msg.type === 'audio' && msg.data && session) {
           session.sendRealtimeInput({
             audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
@@ -953,6 +964,7 @@ async function startServer() {
           return;
         }
         if (msg.type === 'text' && msg.text && session) {
+          suppressCurrentTurnAudio = false;
           session.sendRealtimeInput({ text: msg.text });
         }
       } catch (e: any) {

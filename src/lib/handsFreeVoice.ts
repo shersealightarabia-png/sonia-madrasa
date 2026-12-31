@@ -206,6 +206,10 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
         opts.onStatusChange('denied');
         return;
       }
+      opts.onStatusChange(running ? 'listening' : 'starting');
+      if (!running) {
+        scheduleRestart(afterSpeakDelayMs);
+      }
     },
 
     setBreak(isBreak: boolean) {
