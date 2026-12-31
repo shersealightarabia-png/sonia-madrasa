@@ -26,8 +26,9 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'name', 'age', 'schoolName', 'governorate', 'grade',
           'educationType', 'academicYear', 'favoriteSubject', 'weakSubject',
-          'totalStars', 'completedQuizzesCount', 'secondStudentName',
-          'secondStudentStars', 'updatedAt', 'createdAt'
+          'totalStars', 'totalPoints', 'earnedBadges', 'completedQuizzesCount',
+          'completedLessonsCount', 'secondStudentName',
+          'secondStudentStars', 'parentEmail', 'parentEmailConfirmed', 'updatedAt', 'createdAt'
         ])
         && data.uid is string && data.uid == request.auth.uid
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
@@ -40,9 +41,14 @@ service cloud.firestore {
         && (!('favoriteSubject' in data) || (data.favoriteSubject is string && data.favoriteSubject.size() <= 60))
         && (!('weakSubject' in data) || (data.weakSubject is string && data.weakSubject.size() <= 60))
         && (!('totalStars' in data) || (data.totalStars is int && data.totalStars >= 0 && data.totalStars <= 100000))
+        && (!('totalPoints' in data) || (data.totalPoints is int && data.totalPoints >= 0 && data.totalPoints <= 1000000))
+        && (!('earnedBadges' in data) || (data.earnedBadges is list && data.earnedBadges.size() <= 50))
         && (!('completedQuizzesCount' in data) || (data.completedQuizzesCount is int && data.completedQuizzesCount >= 0 && data.completedQuizzesCount <= 100000))
+        && (!('completedLessonsCount' in data) || (data.completedLessonsCount is int && data.completedLessonsCount >= 0 && data.completedLessonsCount <= 100000))
         && (!('secondStudentName' in data) || (data.secondStudentName is string && data.secondStudentName.size() <= 120))
         && (!('secondStudentStars' in data) || (data.secondStudentStars is int && data.secondStudentStars >= 0 && data.secondStudentStars <= 100000))
+        && (!('parentEmail' in data) || (data.parentEmail is string && data.parentEmail.size() <= 160))
+        && (!('parentEmailConfirmed' in data) || data.parentEmailConfirmed is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -62,6 +68,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'subjectId', 'totalQuestions', 'correctCount', 'scorePercent', 'quizType', 'createdAt'])
         && data.keys().hasOnly([
           'uid', 'subjectId', 'title', 'totalQuestions', 'correctCount', 'scorePercent',
+          'starsEarned', 'pointsEarned',
           'intelligenceScore', 'memoryScore', 'focusScore', 'durationSeconds', 'quizType', 'createdAt'
         ])
         && data.uid is string && data.uid == request.auth.uid
@@ -70,6 +77,8 @@ service cloud.firestore {
         && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 100
         && data.correctCount is int && data.correctCount >= 0 && data.correctCount <= data.totalQuestions
         && data.scorePercent is int && data.scorePercent >= 0 && data.scorePercent <= 100
+        && (!('starsEarned' in data) || (data.starsEarned is int && data.starsEarned >= 0 && data.starsEarned <= 5))
+        && (!('pointsEarned' in data) || (data.pointsEarned is int && data.pointsEarned >= 0 && data.pointsEarned <= 10000))
         && (!('intelligenceScore' in data) || (data.intelligenceScore is int && data.intelligenceScore >= 0 && data.intelligenceScore <= 100))
         && (!('memoryScore' in data) || (data.memoryScore is int && data.memoryScore >= 0 && data.memoryScore <= 100))
         && (!('focusScore' in data) || (data.focusScore is int && data.focusScore >= 0 && data.focusScore <= 100))
@@ -100,6 +109,95 @@ service cloud.firestore {
         && data.accuracyPercent is int && data.accuracyPercent >= 0 && data.accuracyPercent <= 100
         && (!('feedback' in data) || (data.feedback is string && data.feedback.size() <= 1000))
         && data.createdAt is timestamp;
+    }
+
+    function isValidSessionReport(data) {
+      return data.keys().hasAll(['uid', 'reportType', 'studentName', 'subjectId', 'lessonTitle', 'durationSeconds', 'questionsCount', 'summaryText', 'createdAt'])
+        && data.keys().hasOnly([
+          'uid', 'reportType', 'studentName', 'subjectId', 'lessonTitle',
+          'durationSeconds', 'questionsCount', 'questionsSummary', 'scorePercent',
+          'starsEarned', 'pointsEarned',
+          'weakPoints', 'summaryText', 'parentEmail', 'createdAt'
+        ])
+        && data.uid is string && data.uid == request.auth.uid
+        && data.reportType in ['lesson', 'quiz']
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+        && isValidSubject(data.subjectId)
+        && data.lessonTitle is string && data.lessonTitle.size() >= 1 && data.lessonTitle.size() <= 200
+        && data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 36000
+        && data.questionsCount is int && data.questionsCount >= 0 && data.questionsCount <= 500
+        && (!('questionsSummary' in data) || (data.questionsSummary is list && data.questionsSummary.size() <= 30))
+        && (!('scorePercent' in data) || data.scorePercent == null || (data.scorePercent is int && data.scorePercent >= 0 && data.scorePercent <= 100))
+        && (!('starsEarned' in data) || (data.starsEarned is int && data.starsEarned >= 0 && data.starsEarned <= 5))
+        && (!('pointsEarned' in data) || (data.pointsEarned is int && data.pointsEarned >= 0 && data.pointsEarned <= 10000))
+        && (!('weakPoints' in data) || (data.weakPoints is list && data.weakPoints.size() <= 20))
+        && data.summaryText is string && data.summaryText.size() <= 4000
+        && (!('parentEmail' in data) || (data.parentEmail is string && data.parentEmail.size() <= 160))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAnswerRecord(data) {
+      return data.keys().hasAll([
+        'uid', 'subjectId', 'term', 'unit', 'lesson', 'skillKey', 'skillLabel',
+        'questionText', 'phrasingKey', 'studentAnswer', 'correctAnswer',
+        'outcome', 'scoreEarned', 'pointsEarned', 'starsEarned',
+        'durationSeconds', 'attempts', 'hintUsed', 'createdAt'
+      ])
+        && data.keys().hasOnly([
+          'uid', 'subjectId', 'term', 'unit', 'lesson', 'skillKey', 'skillLabel',
+          'questionText', 'phrasingKey', 'studentAnswer', 'correctAnswer',
+          'outcome', 'scoreEarned', 'pointsEarned', 'starsEarned',
+          'durationSeconds', 'attempts', 'hintUsed', 'createdAt'
+        ])
+        && data.uid is string && data.uid == request.auth.uid
+        && isValidSubject(data.subjectId)
+        && data.term in ['term1', 'term2']
+        && data.unit is string && data.unit.size() <= 160
+        && data.lesson is string && data.lesson.size() <= 200
+        && data.skillKey is string && data.skillKey.size() >= 1 && data.skillKey.size() <= 128
+        && data.skillLabel is string && data.skillLabel.size() <= 180
+        && data.questionText is string && data.questionText.size() <= 600
+        && data.phrasingKey is string && data.phrasingKey.size() <= 180
+        && data.studentAnswer is string && data.studentAnswer.size() <= 400
+        && data.correctAnswer is string && data.correctAnswer.size() <= 400
+        && data.outcome in ['wrong', 'partial', 'correct']
+        && data.scoreEarned is int && data.scoreEarned >= 0 && data.scoreEarned <= 100
+        && data.pointsEarned is int && data.pointsEarned >= 0 && data.pointsEarned <= 500
+        && data.starsEarned is int && data.starsEarned >= 0 && data.starsEarned <= 5
+        && data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 36000
+        && data.attempts is int && data.attempts >= 1 && data.attempts <= 50
+        && data.hintUsed is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSkillMastery(data) {
+      return data.keys().hasAll([
+        'uid', 'skillKey', 'skillLabel', 'subjectId', 'term', 'unit', 'lesson',
+        'masteryPercent', 'level', 'attemptsCount', 'correctCount', 'partialCount',
+        'wrongCount', 'lastAnsweredAt', 'nextReviewAt', 'seenPhrasings', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'uid', 'skillKey', 'skillLabel', 'subjectId', 'term', 'unit', 'lesson',
+          'masteryPercent', 'level', 'attemptsCount', 'correctCount', 'partialCount',
+          'wrongCount', 'lastAnsweredAt', 'nextReviewAt', 'seenPhrasings', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == request.auth.uid
+        && data.skillKey is string && data.skillKey.size() >= 1 && data.skillKey.size() <= 128
+        && data.skillLabel is string && data.skillLabel.size() <= 180
+        && isValidSubject(data.subjectId)
+        && data.term in ['term1', 'term2']
+        && data.unit is string && data.unit.size() <= 160
+        && data.lesson is string && data.lesson.size() <= 200
+        && data.masteryPercent is int && data.masteryPercent >= 0 && data.masteryPercent <= 100
+        && data.level in ['weak', 'medium', 'strong']
+        && data.attemptsCount is int && data.attemptsCount >= 0 && data.attemptsCount <= 10000
+        && data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 10000
+        && data.partialCount is int && data.partialCount >= 0 && data.partialCount <= 10000
+        && data.wrongCount is int && data.wrongCount >= 0 && data.wrongCount <= 10000
+        && data.lastAnsweredAt is string && data.lastAnsweredAt.size() <= 60
+        && data.nextReviewAt is string && data.nextReviewAt.size() <= 60
+        && data.seenPhrasings is list && data.seenPhrasings.size() <= 60
+        && data.updatedAt is timestamp;
     }
 
     function isValidCurriculumFile(data) {
@@ -140,8 +238,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'age', 'schoolName', 'governorate', 'grade', 'educationType',
-          'academicYear', 'favoriteSubject', 'weakSubject', 'totalStars',
-          'completedQuizzesCount', 'secondStudentName', 'secondStudentStars', 'updatedAt'
+          'academicYear', 'favoriteSubject', 'weakSubject', 'totalStars', 'totalPoints',
+          'earnedBadges', 'completedQuizzesCount', 'completedLessonsCount',
+          'secondStudentName', 'secondStudentStars',
+          'parentEmail', 'parentEmailConfirmed', 'updatedAt'
         ]);
       allow delete: if false;
 
@@ -194,6 +294,46 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }
+
+      match /reports/{reportId} {
+        allow get: if isValidId(userId) && isValidId(reportId)
+          && (isOwner(userId) || isAdmin() || (isVerified() && existing().parentEmail == request.auth.token.email));
+        allow list: if isOwner(userId) || isAdmin()
+          || (isVerified() && resource.data.parentEmail == request.auth.token.email);
+        allow create: if isValidId(userId) && isValidId(reportId) && isOwner(userId)
+          && isValidSessionReport(incoming())
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /answers/{answerId} {
+        allow get: if isValidId(userId) && isValidId(answerId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isValidId(userId) && isValidId(answerId) && isOwner(userId)
+          && isValidAnswerRecord(incoming())
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /skills/{skillKey} {
+        allow get: if isValidId(userId) && isValidId(skillKey) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isValidId(userId) && isValidId(skillKey) && isOwner(userId)
+          && isValidSkillMastery(incoming())
+          && incoming().skillKey == skillKey
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(skillKey) && isOwner(userId)
+          && isValidSkillMastery(incoming())
+          && incoming().uid == existing().uid
+          && incoming().skillKey == existing().skillKey
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+    }
+
+    // Allow verified parent account to read reports addressed to their email via collectionGroup
+    match /{path=**}/reports/{reportId} {
+      allow list: if isVerified() && resource.data.parentEmail == request.auth.token.email;
     }
 
     // Curriculum Library Files (Shared read for signed-in students to download offline; writes strictly OWNER/ADMIN only)

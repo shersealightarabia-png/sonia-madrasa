@@ -32,9 +32,14 @@ export interface StudentProfile {
   favoriteSubject: SubjectId;
   weakSubject: SubjectId;
   totalStars: number;
+  totalPoints?: number;
+  earnedBadges?: string[];
   completedQuizzesCount: number;
+  completedLessonsCount?: number;
   secondStudentName?: string;
   secondStudentStars?: number;
+  parentEmail?: string;
+  parentEmailConfirmed?: boolean;
   authProvider?: 'google' | 'facebook' | 'local';
   savedInFirebase?: boolean;
 }
@@ -83,12 +88,75 @@ export interface CurriculumFileRecord {
   savedInFirebase: boolean;
 }
 
+export type AnswerOutcome = 'wrong' | 'partial' | 'correct';
+export type SkillLevel = 'weak' | 'medium' | 'strong';
+
 export interface QuizQuestion {
+  id?: string;
+  subjectId?: SubjectId;
+  term?: 'term1' | 'term2';
+  unit?: string;
+  lesson?: string;
+  skillKey?: string;
+  skillLabel?: string;
+  phrasingKey?: string;
   question: string;
   options: string[];
   correctIndex: number;
+  partialOptionIndex?: number;
+  missingPart?: string;
+  hint?: string;
   explanation: string;
   skill: 'intelligence' | 'memory' | 'focus';
+}
+
+export interface AnswerRecord {
+  id: string;
+  subjectId: SubjectId;
+  term: 'term1' | 'term2';
+  unit: string;
+  lesson: string;
+  skillKey: string;
+  skillLabel: string;
+  questionText: string;
+  phrasingKey: string;
+  studentAnswer: string;
+  correctAnswer: string;
+  outcome: AnswerOutcome;
+  scoreEarned: number;
+  pointsEarned: number;
+  starsEarned: number;
+  durationSeconds: number;
+  attempts: number;
+  hintUsed: boolean;
+  syncedToFirestore: boolean;
+  createdAt: string;
+}
+
+export interface SkillMastery {
+  skillKey: string;
+  skillLabel: string;
+  subjectId: SubjectId;
+  term: 'term1' | 'term2';
+  unit: string;
+  lesson: string;
+  masteryPercent: number;
+  level: SkillLevel;
+  attemptsCount: number;
+  correctCount: number;
+  partialCount: number;
+  wrongCount: number;
+  lastAnsweredAt: string;
+  nextReviewAt: string;
+  seenPhrasings: string[];
+  syncedToFirestore: boolean;
+}
+
+export interface BadgeDefinition {
+  id: string;
+  title: string;
+  description: string;
+  icon: 'star' | 'trophy' | 'flame' | 'target' | 'award' | 'sparkles';
 }
 
 export interface QuizAttempt {
@@ -98,6 +166,8 @@ export interface QuizAttempt {
   totalQuestions: number;
   correctCount: number;
   scorePercent: number;
+  starsEarned?: number;
+  pointsEarned?: number;
   intelligenceScore: number;
   memoryScore: number;
   focusScore: number;
@@ -146,4 +216,23 @@ export interface LessonPageContext {
   pageLabel: string;
   pageText: string;
   query: string;
+}
+
+export interface SessionReport {
+  id: string;
+  reportType: 'lesson' | 'quiz';
+  studentName: string;
+  subjectId: SubjectId;
+  lessonTitle: string;
+  durationSeconds: number;
+  questionsCount: number;
+  questionsSummary: string[];
+  scorePercent: number | null;
+  starsEarned?: number;
+  pointsEarned?: number;
+  weakPoints: string[];
+  summaryText: string;
+  parentEmail: string;
+  savedInFirebase: boolean;
+  createdAt: string;
 }

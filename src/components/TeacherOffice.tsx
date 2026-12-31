@@ -22,6 +22,8 @@ import {
   LogOut,
   Play,
   Search,
+  Mail,
+  Copy,
 } from 'lucide-react';
 import {
   OfficeTab,
@@ -34,6 +36,10 @@ import {
   QuizQuestion,
   HomeworkItem,
   PronunciationLog,
+  SessionReport,
+  SkillMastery,
+  AnswerRecord,
+  AnswerOutcome,
 } from '../types';
 import {
   GOVERNMENT_SUBJECTS,
@@ -46,6 +52,20 @@ import {
 } from '../data/curriculumData';
 import { BatchCurriculumDownloader, AddCurriculumFileResult } from './BatchCurriculumDownloader';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
+import {
+  buildParentMailtoUrl,
+  buildReportPlainText,
+  formatDurationArabic,
+} from '../lib/reportUtils';
+import {
+  buildAdaptiveQuestions,
+  computePointsForOutcome,
+  computeScoreForOutcome,
+  computeStarsFromPercent,
+  makeSkillKey,
+  normalizePhrasingKey,
+  pickEncouragementFeedback,
+} from '../lib/adaptiveEngine';
 
 interface TeacherOfficeProps {
   initialTab: OfficeTab;
@@ -55,6 +75,9 @@ interface TeacherOfficeProps {
   quizzes: QuizAttempt[];
   homework: HomeworkItem[];
   pronunciationLogs: PronunciationLog[];
+  sessionReports: SessionReport[];
+  parentInboxReports?: SessionReport[];
+  skills?: SkillMastery[];
   isFirebaseUser: boolean;
   isOwner?: boolean;
   onClose: () => void;
@@ -67,6 +90,7 @@ interface TeacherOfficeProps {
   ) => Promise<AddCurriculumFileResult | void>;
   onDeleteCurriculumFile: (file: CurriculumFileRecord) => Promise<void>;
   onSaveQuizAttempt: (attempt: Omit<QuizAttempt, 'id' | 'createdAt'>) => Promise<void>;
+  onRecordAnswer?: (answer: Omit<AnswerRecord, 'id' | 'createdAt' | 'syncedToFirestore'>) => Promise<SkillMastery>;
   onAddHomework: (item: Omit<HomeworkItem, 'id' | 'createdAt'>) => Promise<void>;
   onToggleHomework: (id: string, completed: boolean, answer?: string) => Promise<void>;
   onSavePronunciationLog: (log: Omit<PronunciationLog, 'id' | 'createdAt'>) => Promise<void>;
@@ -94,6 +118,9 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   quizzes,
   homework,
   pronunciationLogs,
+  sessionReports,
+  parentInboxReports = [],
+  skills = [],
   isFirebaseUser,
   isOwner = false,
   onClose,
@@ -103,6 +130,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   onAddCurriculumFile,
   onDeleteCurriculumFile,
   onSaveQuizAttempt,
+  onRecordAnswer,
   onAddHomework,
   onToggleHomework,
   onSavePronunciationLog,
@@ -142,13 +170,28 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const [libSaving, setLibSaving] = useState(false);
   const [libMessage, setLibMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Exam state
+  // Adaptive Exam state
   const [examCount, setExamCount] = useState<number>(5);
   const [examLoading, setExamLoading] = useState(false);
   const [examError, setExamError] = useState<string | null>(null);
   const [examTitle, setExamTitle] = useState('');
   const [examQuestions, setExamQuestions] = useState<QuizQuestion[]>([]);
-  const [examAnswers, setExamAnswers] = useState<Record<number, number>>({});
+  const [examReasons, setExamReasons] = useState<Array<{ skillLabel: string; reason: string }>>([]);
+  const [examStepIdx, setExamStepIdx] = useState(0);
+  const [selectedOption, setSelectedOption] = useState<number | null>(null);
+  const [questionAttempts, setQuestionAttempts] = useState<Record<number, number>>({});
+  const [questionScores, setQuestionScores] = useState<Record<number, number>>({});
+  const [questionOutcomes, setQuestionOutcomes] = useState<Record<number, AnswerOutcome>>({});
+  const [questionPointsEarned, setQuestionPointsEarned] = useState<number>(0);
+  const [questionStartedAt, setQuestionStartedAt] = useState<number>(Date.now());
+  const [activeFeedback, setActiveFeedback] = useState<{
+    outcome: AnswerOutcome;
+    slogan: string;
+    message: string;
+    extra: string;
+    points: number;
+    allowRetry: boolean;
+  } | null>(null);
   const [examStartedAt, setExamStartedAt] = useState<number | null>(null);
   const [examSeconds, setExamSeconds] = useState(0);
   const [examResult, setExamResult] = useState<Omit<QuizAttempt, 'id' | 'createdAt'> | null>(null);
@@ -168,6 +211,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const [hwTitle, setHwTitle] = useState('');
   const [hwInstructions, setHwInstructions] = useState('');
   const [hwSubject, setHwSubject] = useState<SubjectId>(selectedSubjectId);
+  const [copiedReportId, setCopiedReportId] = useState<string | null>(null);
 
   // Exam Timer
   useEffect(() => {
@@ -247,81 +291,172 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
     setExamError(null);
     setExamResult(null);
     setExamQuestions([]);
-    setExamAnswers({});
+    setExamReasons([]);
+    setExamStepIdx(0);
+    setSelectedOption(null);
+    setQuestionAttempts({});
+    setQuestionScores({});
+    setQuestionOutcomes({});
+    setQuestionPointsEarned(0);
+    setActiveFeedback(null);
 
     const subFiles = curriculumFiles.filter((f) => f.subjectId === selectedSubjectId);
     const context = subFiles.map((f) => `[${f.title}]\n${f.contentText}`).join('\n\n').trim();
 
     if (context.length < 25) {
       setExamError(
-        `لا توجد ملفات مفهرسة بها نص لمادة ${currentSubject.name} بعد. اذهب إلى تبويب «المكتبة» وارفع أو الصق نص الدرس أولاً لإنشاء امتحان حقيقي بدون اختراع.`
+        `لا توجد ملفات مفهرسة بها نص لمادة ${currentSubject.name} بعد. حمّل المادة أو ارفع نص الدرس أولاً لإنشاء اختبار تكيفي من المنهج.`
       );
       return;
     }
 
     setExamLoading(true);
     try {
-      const resp = await fetch('/api/sonia-quiz', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          subjectId: selectedSubjectId,
-          count: examCount,
-          curriculumContext: context,
-          quizType: 'timed',
-        }),
+      const adaptiveQuiz = buildAdaptiveQuestions({
+        subjectId: selectedSubjectId,
+        curriculumFiles,
+        skills,
+        count: examCount,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setExamError(`[${data.code || resp.status}] ${data.error || 'فشل إنشاء الامتحان'}`);
+      if (!adaptiveQuiz || adaptiveQuiz.questions.length === 0) {
+        setExamError(
+          `لا توجد صفحات مفهرسة كافية لمادة ${currentSubject.name} لإنشاء اختبار الآن.`
+        );
         return;
       }
-      setExamTitle(data.title || `امتحان ${currentSubject.name}`);
-      setExamQuestions(Array.isArray(data.questions) ? data.questions : []);
-      setExamStartedAt(Date.now());
+      setExamTitle(adaptiveQuiz.title);
+      setExamQuestions(adaptiveQuiz.questions);
+      setExamReasons(adaptiveQuiz.prioritizedSkills);
+      const now = Date.now();
+      setExamStartedAt(now);
+      setQuestionStartedAt(now);
       setExamSeconds(0);
     } catch (err: any) {
-      setExamError(err?.message || 'تعذر الاتصال بالخادم');
+      setExamError(err?.message || 'تعذر إنشاء الاختبار التكيفي');
     } finally {
       setExamLoading(false);
     }
   };
 
-  const handleSubmitExam = async () => {
-    if (examQuestions.length === 0) return;
-    let correct = 0;
+  const handleCheckCurrentAnswer = async () => {
+    const q = examQuestions[examStepIdx];
+    if (!q || selectedOption === null) return;
+
+    const attempts = (questionAttempts[examStepIdx] || 0) + 1;
+    const elapsedSec = Math.max(1, Math.round((Date.now() - questionStartedAt) / 1000));
+
+    let outcome: AnswerOutcome = 'wrong';
+    if (selectedOption === q.correctIndex) outcome = 'correct';
+    else if (q.partialOptionIndex !== undefined && selectedOption === q.partialOptionIndex) {
+      outcome = 'partial';
+    }
+
+    const pts = computePointsForOutcome(outcome, attempts);
+    const qScore = computeScoreForOutcome(outcome, attempts);
+    const stars = computeStarsFromPercent(qScore);
+    const fb = pickEncouragementFeedback(outcome, {
+      seedIndex: examStepIdx + attempts + Date.now() % 5,
+      hint: q.hint,
+      missingPart: q.missingPart,
+      attempts,
+    });
+
+    setQuestionAttempts((p) => ({ ...p, [examStepIdx]: attempts }));
+    setQuestionScores((p) => ({ ...p, [examStepIdx]: Math.max(p[examStepIdx] ?? 0, qScore) }));
+    setQuestionOutcomes((p) => ({ ...p, [examStepIdx]: outcome }));
+    setQuestionPointsEarned((p) => p + pts);
+
+    setActiveFeedback({
+      outcome,
+      slogan: fb.slogan,
+      message: fb.message,
+      extra: fb.extra,
+      points: pts,
+      allowRetry: outcome !== 'correct' && attempts < 2,
+    });
+
+    if (onRecordAnswer) {
+      const term = q.term || 'term1';
+      const unit = q.unit || 'الوحدة الأولى';
+      const lesson = q.lesson || currentSubject.name;
+      const skillLabel = q.skillLabel || lesson;
+      const skillKey = q.skillKey || makeSkillKey(selectedSubjectId, term, unit, lesson, skillLabel);
+      await onRecordAnswer({
+        subjectId: selectedSubjectId,
+        term,
+        unit,
+        lesson,
+        skillKey,
+        skillLabel,
+        questionText: q.question,
+        phrasingKey: q.phrasingKey || normalizePhrasingKey(q.question),
+        studentAnswer: q.options[selectedOption] || '',
+        correctAnswer: q.options[q.correctIndex] || '',
+        outcome,
+        scoreEarned: qScore,
+        pointsEarned: pts,
+        starsEarned: stars,
+        durationSeconds: elapsedSec,
+        attempts,
+        hintUsed: attempts > 1 || outcome === 'wrong',
+      });
+    }
+  };
+
+  const handleRetryCurrentQuestion = () => {
+    setSelectedOption(null);
+    setActiveFeedback(null);
+    setQuestionStartedAt(Date.now());
+  };
+
+  const handleAdvanceOrFinishExam = async () => {
+    if (examStepIdx + 1 < examQuestions.length) {
+      setExamStepIdx((i) => i + 1);
+      setSelectedOption(null);
+      setActiveFeedback(null);
+      setQuestionStartedAt(Date.now());
+      return;
+    }
+
+    // Finish exam & compute final score, stars (1-5), points, and cognitive scores
+    const total = examQuestions.length;
+    let scoreSum = 0;
+    let correctCount = 0;
     const skillStats = {
-      intelligence: { total: 0, ok: 0 },
-      memory: { total: 0, ok: 0 },
-      focus: { total: 0, ok: 0 },
+      intelligence: { total: 0, sum: 0 },
+      memory: { total: 0, sum: 0 },
+      focus: { total: 0, sum: 0 },
     };
 
     examQuestions.forEach((q, idx) => {
+      const sc = questionScores[idx] ?? 0;
+      scoreSum += sc;
+      if (questionOutcomes[idx] === 'correct') correctCount += 1;
       const s = skillStats[q.skill] || skillStats.intelligence;
       s.total += 1;
-      if (examAnswers[idx] === q.correctIndex) {
-        correct += 1;
-        s.ok += 1;
-      }
+      s.sum += sc;
     });
 
-    const scorePercent = Math.round((correct / examQuestions.length) * 100);
+    const scorePercent = Math.round(scoreSum / total);
+    const starsEarned = computeStarsFromPercent(scorePercent);
     const attempt: Omit<QuizAttempt, 'id' | 'createdAt'> = {
       subjectId: selectedSubjectId,
       title: examTitle,
-      totalQuestions: examQuestions.length,
-      correctCount: correct,
+      totalQuestions: total,
+      correctCount,
       scorePercent,
+      starsEarned,
+      pointsEarned: questionPointsEarned,
       intelligenceScore: skillStats.intelligence.total
-        ? Math.round((skillStats.intelligence.ok / skillStats.intelligence.total) * 100)
+        ? Math.round(skillStats.intelligence.sum / skillStats.intelligence.total)
         : scorePercent,
       memoryScore: skillStats.memory.total
-        ? Math.round((skillStats.memory.ok / skillStats.memory.total) * 100)
+        ? Math.round(skillStats.memory.sum / skillStats.memory.total)
         : scorePercent,
       focusScore: skillStats.focus.total
-        ? Math.round((skillStats.focus.ok / skillStats.focus.total) * 100)
+        ? Math.round(skillStats.focus.sum / skillStats.focus.total)
         : scorePercent,
-      durationSeconds: examSeconds,
+      durationSeconds: Math.max(1, examSeconds),
       quizType: 'timed',
     };
 
@@ -967,61 +1102,151 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 </>
               )}
 
-              {examQuestions.length > 0 && !examResult && (
-                <div className="space-y-3 pt-2">
-                  <h3 className="text-sm font-black text-[#057a55]">{examTitle}</h3>
-                  {examQuestions.map((q, qIdx) => (
-                    <div key={qIdx} className="rounded-2xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-                      <p className="text-xs font-black text-[#0d254c]">
-                        {qIdx + 1}. {q.question}
+              {examQuestions.length > 0 && !examResult && (() => {
+                const q = examQuestions[examStepIdx];
+                const reasonObj = examReasons[examStepIdx];
+                const reasonLabel =
+                  reasonObj?.reason === 'weak'
+                    ? 'أولوية: مهارة تحتاج تقوية'
+                    : reasonObj?.reason === 'due_review'
+                      ? 'مراجعة للتثبيت'
+                      : reasonObj?.reason === 'medium'
+                        ? 'رفع مهارة متوسطة'
+                        : reasonObj?.reason === 'strong'
+                          ? 'تثبيت مهارة قوية'
+                          : 'مهارة جديدة';
+
+                return (
+                  <div className="space-y-3 pt-2">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-black">
+                      <span className="text-[#057a55]">
+                        سؤال {examStepIdx + 1} من {examQuestions.length}
+                      </span>
+                      <span className="rounded-full bg-[#fdf4d7] border border-[#e0b94b] text-[#0d254c] px-2.5 py-0.5">
+                        {reasonLabel}
+                      </span>
+                    </div>
+
+                    <div className="h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#057a55] transition-all"
+                        style={{ width: `${Math.round(((examStepIdx + 1) / examQuestions.length) * 100)}%` }}
+                      />
+                    </div>
+
+                    <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                      <p className="text-[10.5px] font-bold text-[#a87c24]">
+                        المهارة: {q.skillLabel || q.lesson || currentSubject.name}
                       </p>
+                      <p className="text-xs font-black text-[#0d254c] leading-relaxed">{q.question}</p>
                       <div className="space-y-1.5">
-                        {q.options.map((opt, oIdx) => (
-                          <button
-                            key={oIdx}
-                            type="button"
-                            onClick={() => setExamAnswers((p) => ({ ...p, [qIdx]: oIdx }))}
-                            className={`w-full text-right rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer transition ${
-                              examAnswers[qIdx] === oIdx
-                                ? 'bg-[#057a55] text-white border-[#046c4e]'
-                                : 'bg-white text-[#0d254c] border-slate-200'
-                            }`}
-                          >
-                            {opt}
-                          </button>
-                        ))}
+                        {q.options.map((opt, oIdx) => {
+                          const isSelected = selectedOption === oIdx;
+                          const lockStyles = activeFeedback
+                            ? oIdx === q.correctIndex && activeFeedback.outcome === 'correct'
+                              ? 'bg-emerald-600 text-white border-emerald-700'
+                              : isSelected && activeFeedback.outcome === 'partial'
+                                ? 'bg-amber-500 text-white border-amber-600'
+                                : isSelected && activeFeedback.outcome === 'wrong'
+                                  ? 'bg-rose-100 text-rose-900 border-rose-400'
+                                  : 'bg-white text-slate-600 border-slate-200 opacity-80'
+                            : isSelected
+                              ? 'bg-[#057a55] text-white border-[#046c4e]'
+                              : 'bg-white text-[#0d254c] border-slate-200';
+                          return (
+                            <button
+                              key={oIdx}
+                              type="button"
+                              disabled={Boolean(activeFeedback)}
+                              onClick={() => setSelectedOption(oIdx)}
+                              className={`w-full text-right rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer transition disabled:cursor-default ${lockStyles}`}
+                            >
+                              {opt}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
-                  ))}
-                  <button
-                    type="button"
-                    disabled={Object.keys(examAnswers).length < examQuestions.length}
-                    onClick={handleSubmitExam}
-                    className="w-full rounded-2xl bg-[#0d254c] border-2 border-[#e0b94b] text-[#f3d77c] py-3 text-sm font-black cursor-pointer disabled:opacity-50"
-                  >
-                    تسليم الامتحان وحساب الدرجة الحقيقية
-                  </button>
-                </div>
-              )}
+
+                    {!activeFeedback ? (
+                      <button
+                        type="button"
+                        disabled={selectedOption === null}
+                        onClick={handleCheckCurrentAnswer}
+                        className="w-full rounded-2xl bg-[#0d254c] border-2 border-[#e0b94b] text-[#f3d77c] py-3 text-sm font-black cursor-pointer disabled:opacity-50"
+                      >
+                        تأكيد الإجابة
+                      </button>
+                    ) : (
+                      <div
+                        className={`rounded-2xl border p-3.5 space-y-2 ${
+                          activeFeedback.outcome === 'correct'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                            : activeFeedback.outcome === 'partial'
+                              ? 'bg-amber-50 border-amber-300 text-amber-950'
+                              : 'bg-sky-50 border-sky-300 text-slate-900'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs font-black">{activeFeedback.slogan}</p>
+                          <span className="rounded-full bg-white border border-current/20 px-2 py-0.5 text-[10px] font-black shrink-0">
+                            +{activeFeedback.points} نقطة
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-bold leading-relaxed">{activeFeedback.message}</p>
+                        <p className="rounded-xl bg-white/85 border border-black/10 px-2.5 py-1.5 text-[11px] font-bold">
+                          {activeFeedback.extra}
+                        </p>
+                        <div className="flex gap-2 pt-1">
+                          {activeFeedback.allowRetry && (
+                            <button
+                              type="button"
+                              onClick={handleRetryCurrentQuestion}
+                              className="flex-1 rounded-xl bg-white border-2 border-[#e0b94b] text-[#0d254c] py-2 text-xs font-black cursor-pointer"
+                            >
+                              فرصة تانية 🔄
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleAdvanceOrFinishExam}
+                            className="flex-1 rounded-xl bg-[#057a55] text-white py-2 text-xs font-black cursor-pointer"
+                          >
+                            {examStepIdx + 1 < examQuestions.length ? 'السؤال التالي ←' : 'إنهاء وعرض النتيجة'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {examResult && (
                 <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-center space-y-2">
                   <p className="text-3xl font-black text-[#057a55]">{examResult.scorePercent}%</p>
+                  <p className="text-lg leading-none">
+                    {'⭐'.repeat(examResult.starsEarned ?? computeStarsFromPercent(examResult.scorePercent))}
+                    <span className="text-xs font-black text-[#0d254c] mr-1.5">
+                      ({examResult.starsEarned ?? computeStarsFromPercent(examResult.scorePercent)} من 5 نجوم)
+                    </span>
+                  </p>
                   <p className="text-xs font-bold text-[#0d254c]">
-                    أجبت صحيحاً على {examResult.correctCount} من {examResult.totalQuestions} أسئلة في{' '}
-                    {examResult.durationSeconds} ثانية
+                    أجبت إجابة كاملة على {examResult.correctCount} من {examResult.totalQuestions} · +{examResult.pointsEarned || 0} نقطة في {examResult.durationSeconds} ثانية
+                  </p>
+                  <p className="text-[10.5px] font-bold text-emerald-800">
+                    تم حفظ الإجابات وتحديث مستوى المهارات وتقرير ولي الأمر ✅
                   </p>
                   <div className="grid grid-cols-3 gap-1.5 pt-2">
                     <div className="bg-white rounded-xl p-2 border border-emerald-200">
-                      <p className="text-[10px] font-bold text-slate-500">الذكاء</p>
+                      <p className="text-[10px] font-bold text-slate-500">الفهم والذكاء</p>
                       <p className="text-xs font-black text-[#0d254c]">{examResult.intelligenceScore}%</p>
                     </div>
                     <div className="bg-white rounded-xl p-2 border border-emerald-200">
-                      <p className="text-[10px] font-bold text-slate-500">الحفظ</p>
+                      <p className="text-[10px] font-bold text-slate-500">الحفظ والتذكر</p>
                       <p className="text-xs font-black text-[#0d254c]">{examResult.memoryScore}%</p>
                     </div>
                     <div className="bg-white rounded-xl p-2 border border-emerald-200">
-                      <p className="text-[10px] font-bold text-slate-500">التركيز</p>
+                      <p className="text-[10px] font-bold text-slate-500">الدقة والتركيز</p>
                       <p className="text-xs font-black text-[#0d254c]">{examResult.focusScore}%</p>
                     </div>
                   </div>
@@ -1033,7 +1258,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                     }}
                     className="mt-2 rounded-xl bg-[#057a55] text-white px-4 py-2 text-xs font-black cursor-pointer"
                   >
-                    امتحان جديد
+                    اختبار تكيفي جديد
                   </button>
                 </div>
               )}
@@ -1191,21 +1416,36 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
           </section>
         )}
 
-        {/* TAB 6: التقارير (تقرير ولي الأمر الحقيقي — صفر أرقام وهمية) */}
+        {/* TAB 6: تقارير ولي الأمر الشاملة (الحصص + الاختبارات + إرسال إيميل مجاني) */}
         {activeTab === 'reports' && (
           <section className="space-y-3">
             <div className="navy-diamond-bg border-2 border-[#e0b94b] rounded-3xl p-4 text-white text-center space-y-1.5">
-              <h2 className="text-[15px] font-black text-[#f3d77c]">تقرير ولي الأمر الشامل</h2>
+              <h2 className="text-[15px] font-black text-[#f3d77c]">تقارير ولي الأمر (الحصص والاختبارات)</h2>
               <p className="text-xs font-semibold text-white/85">
                 {student.name} · {student.grade} · حكومي عربي
               </p>
-              <p className="text-3xl font-black text-[#f3d77c] pt-1">
-                {realAvg === null ? '0 اختبار' : `${realAvg}%`}
+              <p className="text-[11px] font-bold text-[#fbf0be]">
+                {student.parentEmailConfirmed && student.parentEmail
+                  ? `بريد ولي الأمر المؤكد: ${student.parentEmail}`
+                  : 'لم يُؤكَّد بريد ولي الأمر بعد (أضفه من شاشة حسابي)'}
+              </p>
+              <p className="text-2xl font-black text-[#f3d77c] pt-0.5">
+                {realAvg === null ? `${sessionReports.length} تقرير` : `${realAvg}%`}
               </p>
               <p className="text-[10.5px] text-white/80">
                 {realAvg === null
-                  ? 'لا توجد نسب أو درجات حتى يجتاز الطالب أول اختبار حقيقي'
-                  : `متوسط ${quizzes.length} اختبار حقيقي مكتمل`}
+                  ? 'كل حصة وكل اختبار يولّد تقريراً تلقائياً ويُحفظ هنا وفي Firestore'
+                  : `متوسط ${quizzes.length} اختبار مكتمل · ${sessionReports.length} تقرير محفوظ`}
+              </p>
+            </div>
+
+            {/* Honest Spark free-plan explanation about automatic email sending */}
+            <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 text-[11px] font-bold text-amber-950 flex items-start gap-2 leading-snug">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <p>
+                <strong>ملاحظة صريحة عن خطة Spark المجانية:</strong> إرسال الإيميل تلقائياً في الخلفية من خادم يحتاج خطة مدفوعة (Blaze / Cloud Functions). البديل المجاني الشغال فعلياً هنا:
+                {' '}<strong>(1)</strong> حفظ كل تقرير تلقائياً في Firestore ليراه ولي الأمر فوراً عند تسجيل الدخول ببريده المؤكد،
+                {' '}<strong>(2)</strong> زر <strong>«إرسال التقرير بالإيميل»</strong> بالأسفل يفتح بريدك والتقرير جاهز للإرسال بضغطة واحدة مجاناً.
               </p>
             </div>
 
@@ -1227,39 +1467,112 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
               </div>
             </div>
 
-            <div className="rounded-3xl border border-slate-200 bg-white p-3.5 space-y-2">
-              <h3 className="text-sm font-black text-[#0d254c]">سجل الاختبارات الحقيقية</h3>
-              {quizzes.length === 0 ? (
+            {/* Complete Lesson & Quiz Reports List */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-3.5 space-y-2.5">
+              <h3 className="text-sm font-black text-[#0d254c]">
+                سجل تقارير الحصص والاختبارات ({sessionReports.length})
+              </h3>
+              {sessionReports.length === 0 ? (
                 <p className="text-xs font-semibold text-slate-500 text-center py-4">
-                  لا توجد محاولات اختبار حتى الآن.
+                  لا توجد تقارير بعد — ادخل أي حصة أو اختبار وسيُحفظ التقرير هنا تلقائياً.
                 </p>
               ) : (
-                quizzes.map((q) => (
-                  <div
-                    key={q.id}
-                    className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 flex items-center justify-between text-xs"
-                  >
-                    <div>
-                      <p className="font-black text-[#0d254c]">{getSubjectById(q.subjectId).name}</p>
-                      <p className="text-[10px] text-slate-500">
-                        {q.correctCount}/{q.totalQuestions} صحيح
+                sessionReports.map((rep) => {
+                  const subName = getSubjectById(rep.subjectId).name;
+                  const targetEmail = (student.parentEmail || rep.parentEmail || '').trim();
+                  return (
+                    <div
+                      key={rep.id}
+                      className="rounded-2xl border border-[#d4af37]/50 bg-[#fdfaf0] p-3 space-y-2 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <span
+                            className={`inline-block rounded-full px-2 py-0.5 text-[9.5px] font-black mb-1 ${
+                              rep.reportType === 'quiz'
+                                ? 'bg-[#0c2246] text-[#fbf0be]'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {rep.reportType === 'quiz' ? 'تقرير اختبار' : 'تقرير حصة'}
+                          </span>
+                          <p className="font-black text-[#0d254c] truncate">
+                            {subName} — {rep.lessonTitle}
+                          </p>
+                          <p className="text-[10px] font-bold text-slate-600">
+                            المدة: {formatDurationArabic(rep.durationSeconds)} · الأسئلة: {rep.questionsCount}
+                          </p>
+                        </div>
+                        <div className="text-left shrink-0">
+                          <p className="font-black text-[#057a55] text-sm">
+                            {rep.scorePercent === null ? 'متابعة' : `${rep.scorePercent}%`}
+                          </p>
+                          {rep.starsEarned !== undefined && (
+                            <p className="text-[10px] leading-tight">
+                              {'⭐'.repeat(Math.max(1, Math.min(5, rep.starsEarned)))}
+                            </p>
+                          )}
+                          <p className="text-[9px] text-slate-500">
+                            {rep.pointsEarned ? `+${rep.pointsEarned} نقطة · ` : ''}
+                            {rep.savedInFirebase ? 'Firestore ✓' : 'محلي'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] font-semibold text-slate-700 leading-snug">
+                        {rep.summaryText}
                       </p>
+
+                      {rep.weakPoints.length > 0 && (
+                        <div className="rounded-xl bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[10px] font-bold text-amber-950">
+                          نقاط الضعف: {rep.weakPoints.join(' • ')}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <a
+                          href={buildParentMailtoUrl(rep, targetEmail)}
+                          className="flex-1 rounded-xl bg-[#0c2246] border border-[#e6c257] text-[#fbf0be] py-2 px-2 text-[10.5px] font-black flex items-center justify-center gap-1"
+                        >
+                          <Mail className="w-3.5 h-3.5 text-[#f3d77c]" />
+                          <span>إرسال التقرير بالإيميل</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(buildReportPlainText(rep));
+                              setCopiedReportId(rep.id);
+                              setTimeout(() => setCopiedReportId(null), 2000);
+                            } catch {}
+                          }}
+                          className="rounded-xl border border-slate-300 bg-white text-[#0c2246] py-2 px-3 text-[10.5px] font-black flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>{copiedReportId === rep.id ? 'تم النسخ' : 'نسخ'}</span>
+                        </button>
+                      </div>
                     </div>
-                    <span className="font-black text-[#057a55]">{q.scorePercent}%</span>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 
-            {pronunciationLogs.length > 0 && (
-              <div className="rounded-3xl border border-slate-200 bg-white p-3.5 space-y-2">
-                <h3 className="text-sm font-black text-[#0d254c]">سجل تدريبات النطق والقراءة</h3>
-                {pronunciationLogs.slice(0, 5).map((log) => (
-                  <div key={log.id} className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs">
-                    <div className="flex justify-between font-black text-[#0d254c]">
-                      <span className="truncate max-w-[200px]">{log.targetSentence}</span>
-                      <span className="text-[#057a55]">{log.accuracyPercent}%</span>
-                    </div>
+            {/* Incoming Parent Account Inbox (shown when signed in as a parent email!) */}
+            {parentInboxReports.length > 0 && (
+              <div className="rounded-3xl border-2 border-[#057a55]/50 bg-emerald-50/70 p-3.5 space-y-2">
+                <h3 className="text-sm font-black text-emerald-950">
+                  تقارير ابني المرسلة لحساب ولي الأمر ({parentInboxReports.length})
+                </h3>
+                {parentInboxReports.map((rep) => (
+                  <div key={rep.id} className="rounded-xl bg-white border border-emerald-200 p-2.5 text-xs space-y-1">
+                    <p className="font-black text-[#0c2246]">
+                      {rep.studentName} — {getSubjectById(rep.subjectId).name} ({rep.lessonTitle})
+                    </p>
+                    <p className="text-[10.5px] font-bold text-slate-600">{rep.summaryText}</p>
+                    {rep.scorePercent !== null && (
+                      <p className="text-[10.5px] font-black text-emerald-700">الدرجة: {rep.scorePercent}%</p>
+                    )}
                   </div>
                 ))}
               </div>

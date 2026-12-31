@@ -9,6 +9,9 @@ import {
   QuizAttempt,
   HomeworkItem,
   PronunciationLog,
+  SessionReport,
+  AnswerRecord,
+  SkillMastery,
   ScreenRoute,
   OfficeTab,
 } from './types';
@@ -16,6 +19,23 @@ import { createInitialProgress, getSubjectById } from './data/curriculumData';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { unlockAudioPlayback } from './lib/audioUnlock';
 import { loadOfflineFiles, syncOfflineFiles } from './lib/offlineSearchDB';
+import {
+  saveAnswerLocally,
+  saveSkillLocally,
+  loadAllLocalAnswers,
+  loadAllLocalSkills,
+  enqueueSyncItem,
+  loadPendingSyncQueue,
+  removeSyncQueueItem,
+  bulkCacheRemoteProfileData,
+  markAnswerSyncedLocally,
+  markSkillSyncedLocally,
+} from './lib/studentProfileDB';
+import {
+  computeStarsFromPercent,
+  evaluateEarnedBadges,
+  updateSkillMastery,
+} from './lib/adaptiveEngine';
 import { RegistrationScreen } from './components/RegistrationScreen';
 import { AccountScreen } from './components/AccountScreen';
 import { Classroom } from './components/Classroom';
@@ -40,6 +60,7 @@ import {
   deleteDoc,
   getDocs,
   collection,
+  collectionGroup,
   query,
   where,
   limit,
@@ -60,6 +81,7 @@ const STORAGE_KEYS = {
   quizzes: 'sonia_v2_quizzes',
   homework: 'sonia_v2_homework',
   pronunciation: 'sonia_v2_pron',
+  reports: 'sonia_v2_reports',
 };
 
 const OWNER_EMAIL = 'soniaalmodaresa@gmail.com';
@@ -127,6 +149,13 @@ export default function App() {
   const [pronunciationLogs, setPronunciationLogs] = useState<PronunciationLog[]>(() =>
     readLocal<PronunciationLog[]>(STORAGE_KEYS.pronunciation, [])
   );
+  const [reports, setReports] = useState<SessionReport[]>(() =>
+    readLocal<SessionReport[]>(STORAGE_KEYS.reports, [])
+  );
+  const [parentInboxReports, setParentInboxReports] = useState<SessionReport[]>([]);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
+  const [skills, setSkills] = useState<SkillMastery[]>([]);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
 
   const [screen, setScreen] = useState<ScreenRoute>(() => (student ? 'account' : 'register'));
   const [navStack, setNavStack] = useState<ScreenRoute[]>([]);
@@ -145,13 +174,20 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.progress, JSON.stringify(progress));
   }, [progress]);
 
-  // Hydrate offline files from IndexedDB on startup if localStorage was empty
+  // Hydrate offline files + student learning profile from IndexedDB on startup
   useEffect(() => {
     if (curriculumFiles.length === 0) {
       loadOfflineFiles().then((cached) => {
         if (cached.length > 0) setCurriculumFiles(cached);
       });
     }
+    loadAllLocalAnswers().then((rows) => {
+      if (rows.length > 0) setAnswers(rows);
+    });
+    loadAllLocalSkills().then((rows) => {
+      if (rows.length > 0) setSkills(rows);
+    });
+    loadPendingSyncQueue().then((q) => setPendingSyncCount(q.length));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -171,6 +207,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.pronunciation, JSON.stringify(pronunciationLogs));
   }, [pronunciationLogs]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.reports, JSON.stringify(reports));
+  }, [reports]);
 
   // Startup connection check & Auth state listener
   useEffect(() => {
@@ -206,9 +246,14 @@ export default function App() {
             favoriteSubject: (data.favoriteSubject as SubjectId) || 'arabic',
             weakSubject: (data.weakSubject as SubjectId) || 'english',
             totalStars: Number(data.totalStars) || 0,
+            totalPoints: Number(data.totalPoints) || 0,
+            earnedBadges: Array.isArray(data.earnedBadges) ? data.earnedBadges.map(String) : [],
             completedQuizzesCount: Number(data.completedQuizzesCount) || 0,
+            completedLessonsCount: Number(data.completedLessonsCount) || 0,
             secondStudentName: data.secondStudentName || '',
             secondStudentStars: Number(data.secondStudentStars) || 0,
+            parentEmail: typeof data.parentEmail === 'string' ? data.parentEmail : '',
+            parentEmailConfirmed: Boolean(data.parentEmailConfirmed),
             authProvider:
               firebaseUser.providerData[0]?.providerId === 'facebook.com' ? 'facebook' : 'google',
             savedInFirebase: true,
@@ -318,6 +363,149 @@ export default function App() {
             });
           });
           setPronunciationLogs(list);
+        }
+
+        // Load student's full answer history & skill mastery (and cache into IndexedDB)
+        try {
+          const [ansSnap, skillSnap] = await Promise.all([
+            getDocs(query(collection(db, 'users', uid, 'answers'), limit(100))),
+            getDocs(query(collection(db, 'users', uid, 'skills'), limit(100))),
+          ]);
+          const remoteAnswers: AnswerRecord[] = [];
+          ansSnap.forEach((d) => {
+            const a = d.data();
+            remoteAnswers.push({
+              id: d.id,
+              subjectId: (a.subjectId as SubjectId) || 'arabic',
+              term: a.term === 'term2' ? 'term2' : 'term1',
+              unit: a.unit || '',
+              lesson: a.lesson || '',
+              skillKey: a.skillKey || d.id,
+              skillLabel: a.skillLabel || '',
+              questionText: a.questionText || '',
+              phrasingKey: a.phrasingKey || '',
+              studentAnswer: a.studentAnswer || '',
+              correctAnswer: a.correctAnswer || '',
+              outcome: a.outcome === 'correct' || a.outcome === 'partial' ? a.outcome : 'wrong',
+              scoreEarned: Number(a.scoreEarned) || 0,
+              pointsEarned: Number(a.pointsEarned) || 0,
+              starsEarned: Number(a.starsEarned) || 1,
+              durationSeconds: Number(a.durationSeconds) || 0,
+              attempts: Number(a.attempts) || 1,
+              hintUsed: Boolean(a.hintUsed),
+              syncedToFirestore: true,
+              createdAt: a.createdAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
+            });
+          });
+          const remoteSkills: SkillMastery[] = [];
+          skillSnap.forEach((d) => {
+            const s = d.data();
+            remoteSkills.push({
+              skillKey: s.skillKey || d.id,
+              skillLabel: s.skillLabel || '',
+              subjectId: (s.subjectId as SubjectId) || 'arabic',
+              term: s.term === 'term2' ? 'term2' : 'term1',
+              unit: s.unit || '',
+              lesson: s.lesson || '',
+              masteryPercent: Number(s.masteryPercent) || 0,
+              level: s.level === 'strong' || s.level === 'medium' ? s.level : 'weak',
+              attemptsCount: Number(s.attemptsCount) || 0,
+              correctCount: Number(s.correctCount) || 0,
+              partialCount: Number(s.partialCount) || 0,
+              wrongCount: Number(s.wrongCount) || 0,
+              lastAnsweredAt: s.lastAnsweredAt || new Date().toISOString(),
+              nextReviewAt: s.nextReviewAt || new Date().toISOString(),
+              seenPhrasings: Array.isArray(s.seenPhrasings) ? s.seenPhrasings.map(String) : [],
+              syncedToFirestore: true,
+            });
+          });
+          if (!cancelled && (remoteAnswers.length > 0 || remoteSkills.length > 0)) {
+            await bulkCacheRemoteProfileData(remoteAnswers, remoteSkills);
+            const mergedAns = await loadAllLocalAnswers();
+            const mergedSkills = await loadAllLocalSkills();
+            setAnswers(mergedAns);
+            setSkills(mergedSkills);
+          }
+        } catch (profileErr) {
+          console.warn('Could not load remote answers/skills:', profileErr);
+        }
+
+        // Load student's own session & quiz reports
+        try {
+          const repSnap = await getDocs(query(collection(db, 'users', uid, 'reports'), limit(50)));
+          if (!cancelled) {
+            const list: SessionReport[] = [];
+            repSnap.forEach((d) => {
+              const r = d.data();
+              list.push({
+                id: d.id,
+                reportType: r.reportType === 'quiz' ? 'quiz' : 'lesson',
+                studentName: r.studentName || '',
+                subjectId: (r.subjectId as SubjectId) || 'arabic',
+                lessonTitle: r.lessonTitle || '',
+                durationSeconds: Number(r.durationSeconds) || 0,
+                questionsCount: Number(r.questionsCount) || 0,
+                questionsSummary: Array.isArray(r.questionsSummary) ? r.questionsSummary.map(String) : [],
+                scorePercent:
+                  r.scorePercent === null || r.scorePercent === undefined
+                    ? null
+                    : Number(r.scorePercent),
+                weakPoints: Array.isArray(r.weakPoints) ? r.weakPoints.map(String) : [],
+                summaryText: r.summaryText || '',
+                parentEmail: r.parentEmail || '',
+                savedInFirebase: true,
+                createdAt: r.createdAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
+              });
+            });
+            list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setReports(list);
+          }
+        } catch (repErr) {
+          console.warn('Could not load student reports:', repErr);
+        }
+
+        // Load reports addressed to this verified email (Parent Account Inbox)
+        if (firebaseUser.emailVerified && firebaseUser.email) {
+          try {
+            const parentEmailKey = firebaseUser.email.trim().toLowerCase();
+            const inboxSnap = await getDocs(
+              query(
+                collectionGroup(db, 'reports'),
+                where('parentEmail', '==', parentEmailKey),
+                limit(50)
+              )
+            );
+            if (!cancelled) {
+              const inbox: SessionReport[] = [];
+              inboxSnap.forEach((d) => {
+                const r = d.data();
+                if (r.uid === uid) return; // avoid duplicating student's own reports if same email
+                inbox.push({
+                  id: d.id,
+                  reportType: r.reportType === 'quiz' ? 'quiz' : 'lesson',
+                  studentName: r.studentName || '',
+                  subjectId: (r.subjectId as SubjectId) || 'arabic',
+                  lessonTitle: r.lessonTitle || '',
+                  durationSeconds: Number(r.durationSeconds) || 0,
+                  questionsCount: Number(r.questionsCount) || 0,
+                  questionsSummary: Array.isArray(r.questionsSummary) ? r.questionsSummary.map(String) : [],
+                  scorePercent:
+                    r.scorePercent === null || r.scorePercent === undefined
+                      ? null
+                      : Number(r.scorePercent),
+                  weakPoints: Array.isArray(r.weakPoints) ? r.weakPoints.map(String) : [],
+                  summaryText: r.summaryText || '',
+                  parentEmail: r.parentEmail || parentEmailKey,
+                  savedInFirebase: true,
+                  createdAt: r.createdAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
+                });
+              });
+              inbox.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+              setParentInboxReports(inbox);
+            }
+          } catch (inboxErr) {
+            console.warn('Parent inbox collectionGroup skipped:', inboxErr);
+          }
         }
 
         // Load shared curriculum files
@@ -477,9 +665,18 @@ export default function App() {
 
   const handleUpdateProfile = async (updates: Partial<StudentProfile>) => {
     if (!student) return;
+    const normalizedParentEmail =
+      updates.parentEmail !== undefined
+        ? updates.parentEmail.trim().toLowerCase().slice(0, 160)
+        : (student.parentEmail || '').trim().toLowerCase().slice(0, 160);
     const merged: StudentProfile = {
       ...student,
       ...updates,
+      parentEmail: normalizedParentEmail,
+      parentEmailConfirmed:
+        updates.parentEmailConfirmed !== undefined
+          ? Boolean(updates.parentEmailConfirmed)
+          : Boolean(student.parentEmailConfirmed),
       grade: 'الصف الثاني الإعدادي',
       educationType: 'حكومي عربي',
       savedInFirebase: Boolean(firebaseUser),
@@ -496,6 +693,8 @@ export default function App() {
           governorate: merged.governorate,
           favoriteSubject: merged.favoriteSubject,
           weakSubject: merged.weakSubject,
+          parentEmail: merged.parentEmail || '',
+          parentEmailConfirmed: Boolean(merged.parentEmailConfirmed),
           grade: 'الصف الثاني الإعدادي',
           educationType: 'حكومي عربي',
           updatedAt: serverTimestamp(),
@@ -623,16 +822,253 @@ export default function App() {
     }
   };
 
+  const flushSyncQueue = useCallback(async () => {
+    if (!firebaseUser || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    const queue = await loadPendingSyncQueue();
+    if (queue.length === 0) {
+      setPendingSyncCount(0);
+      return;
+    }
+    for (const item of queue) {
+      try {
+        if (item.kind === 'answer') {
+          await setDoc(doc(db, 'users', firebaseUser.uid, 'answers', item.docId), {
+            ...item.payload,
+            uid: firebaseUser.uid,
+            createdAt: serverTimestamp(),
+          });
+          await markAnswerSyncedLocally(item.docId);
+        } else if (item.kind === 'skill') {
+          await setDoc(doc(db, 'users', firebaseUser.uid, 'skills', item.docId), {
+            ...item.payload,
+            uid: firebaseUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+          await markSkillSyncedLocally(item.docId);
+        }
+        await removeSyncQueueItem(item.id);
+      } catch (err) {
+        console.warn('Sync item deferred (will retry when online):', err);
+      }
+    }
+    const [remaining, refreshedAns, refreshedSkills] = await Promise.all([
+      loadPendingSyncQueue(),
+      loadAllLocalAnswers(),
+      loadAllLocalSkills(),
+    ]);
+    setPendingSyncCount(remaining.length);
+    setAnswers(refreshedAns);
+    setSkills(refreshedSkills);
+  }, [firebaseUser]);
+
+  // Auto-sync offline answers & skills whenever the device comes back online or signs in
+  useEffect(() => {
+    if (!firebaseUser) return;
+    void flushSyncQueue();
+    const handleOnline = () => {
+      void flushSyncQueue();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [firebaseUser, flushSyncQueue]);
+
+  const handleRecordAnswer = async (
+    input: Omit<AnswerRecord, 'id' | 'createdAt' | 'syncedToFirestore'>
+  ): Promise<SkillMastery> => {
+    const id = `ans_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const nowIso = new Date().toISOString();
+    const record: AnswerRecord = {
+      ...input,
+      id,
+      syncedToFirestore: false,
+      createdAt: nowIso,
+    };
+
+    const existingSkill = skills.find((s) => s.skillKey === input.skillKey);
+    const updatedSkill = updateSkillMastery(existingSkill, {
+      subjectId: input.subjectId,
+      term: input.term,
+      unit: input.unit,
+      lesson: input.lesson,
+      skillKey: input.skillKey,
+      skillLabel: input.skillLabel,
+      phrasingKey: input.phrasingKey,
+      outcome: input.outcome,
+      attempts: input.attempts,
+    });
+
+    // 1. Always persist offline FIRST in IndexedDB
+    await saveAnswerLocally(record);
+    await saveSkillLocally(updatedSkill);
+
+    const nextAnswers = [record, ...answers];
+    const nextSkills = [updatedSkill, ...skills.filter((s) => s.skillKey !== updatedSkill.skillKey)];
+    setAnswers(nextAnswers);
+    setSkills(nextSkills);
+
+    const nextBadges = evaluateEarnedBadges(nextAnswers, nextSkills, quizzes, student?.earnedBadges || []);
+    if (student) {
+      const nextPoints = (student.totalPoints || 0) + input.pointsEarned;
+      setStudent({
+        ...student,
+        totalPoints: nextPoints,
+        earnedBadges: nextBadges,
+      });
+    }
+
+    // 2. Enqueue for Firestore sync (matching firestore.rules strict schema)
+    await enqueueSyncItem({
+      id: `q_ans_${id}`,
+      kind: 'answer',
+      docId: id,
+      payload: {
+        subjectId: record.subjectId,
+        term: record.term,
+        unit: record.unit.slice(0, 160),
+        lesson: record.lesson.slice(0, 200),
+        skillKey: record.skillKey.slice(0, 128),
+        skillLabel: record.skillLabel.slice(0, 180),
+        questionText: record.questionText.slice(0, 600),
+        phrasingKey: record.phrasingKey.slice(0, 180),
+        studentAnswer: record.studentAnswer.slice(0, 400),
+        correctAnswer: record.correctAnswer.slice(0, 400),
+        outcome: record.outcome,
+        scoreEarned: Math.round(record.scoreEarned),
+        pointsEarned: Math.round(record.pointsEarned),
+        starsEarned: Math.min(5, Math.max(0, Math.round(record.starsEarned))),
+        durationSeconds: Math.min(36000, Math.max(0, Math.round(record.durationSeconds))),
+        attempts: Math.min(50, Math.max(1, Math.round(record.attempts))),
+        hintUsed: Boolean(record.hintUsed),
+      },
+      createdAt: nowIso,
+    });
+    await enqueueSyncItem({
+      id: `q_sk_${updatedSkill.skillKey}`,
+      kind: 'skill',
+      docId: updatedSkill.skillKey,
+      payload: {
+        skillKey: updatedSkill.skillKey.slice(0, 128),
+        skillLabel: updatedSkill.skillLabel.slice(0, 180),
+        subjectId: updatedSkill.subjectId,
+        term: updatedSkill.term,
+        unit: updatedSkill.unit.slice(0, 160),
+        lesson: updatedSkill.lesson.slice(0, 200),
+        masteryPercent: Math.round(updatedSkill.masteryPercent),
+        level: updatedSkill.level,
+        attemptsCount: Math.round(updatedSkill.attemptsCount),
+        correctCount: Math.round(updatedSkill.correctCount),
+        partialCount: Math.round(updatedSkill.partialCount),
+        wrongCount: Math.round(updatedSkill.wrongCount),
+        lastAnsweredAt: updatedSkill.lastAnsweredAt.slice(0, 60),
+        nextReviewAt: updatedSkill.nextReviewAt.slice(0, 60),
+        seenPhrasings: updatedSkill.seenPhrasings.slice(-40),
+      },
+      createdAt: nowIso,
+    });
+
+    const pending = await loadPendingSyncQueue();
+    setPendingSyncCount(pending.length);
+
+    // 3. Flush immediately if online & signed in
+    if (firebaseUser && (typeof navigator === 'undefined' || navigator.onLine)) {
+      await flushSyncQueue();
+      try {
+        await updateDoc(doc(db, 'users', firebaseUser.uid), {
+          totalPoints: (student?.totalPoints || 0) + input.pointsEarned,
+          earnedBadges: nextBadges.slice(0, 50),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // deferred safely
+      }
+    }
+
+    return updatedSkill;
+  };
+
+  const handleSaveSessionReport = async (
+    report: Omit<SessionReport, 'id' | 'createdAt' | 'savedInFirebase'>
+  ) => {
+    const id = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const parentEmail = (report.parentEmail || student?.parentEmail || '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 160);
+    const computedScore =
+      report.scorePercent === null || report.scorePercent === undefined
+        ? null
+        : Math.min(100, Math.max(0, Math.round(report.scorePercent)));
+    const computedStars =
+      report.starsEarned !== undefined
+        ? Math.min(5, Math.max(1, Math.round(report.starsEarned)))
+        : computedScore !== null
+          ? computeStarsFromPercent(computedScore)
+          : Math.min(5, Math.max(1, report.questionsCount >= 3 ? 5 : report.questionsCount >= 1 ? 4 : 3));
+    const computedPoints =
+      report.pointsEarned !== undefined
+        ? Math.max(0, Math.round(report.pointsEarned))
+        : report.reportType === 'lesson'
+          ? Math.max(10, report.questionsCount * 10)
+          : 0;
+
+    const sanitized: Omit<SessionReport, 'id' | 'createdAt' | 'savedInFirebase'> = {
+      reportType: report.reportType === 'quiz' ? 'quiz' : 'lesson',
+      studentName: (report.studentName || student?.name || 'طالب الصف الثاني الإعدادي').slice(0, 120),
+      subjectId: report.subjectId,
+      lessonTitle: (report.lessonTitle || getSubjectById(report.subjectId).name).slice(0, 200),
+      durationSeconds: Math.min(36000, Math.max(0, Math.round(report.durationSeconds || 0))),
+      questionsCount: Math.min(500, Math.max(0, Math.round(report.questionsCount || 0))),
+      questionsSummary: (report.questionsSummary || []).slice(0, 30).map((q) => String(q).slice(0, 240)),
+      scorePercent: computedScore,
+      starsEarned: computedStars,
+      pointsEarned: computedPoints,
+      weakPoints: (report.weakPoints || []).slice(0, 20).map((w) => String(w).slice(0, 240)),
+      summaryText: (report.summaryText || '').slice(0, 4000),
+      parentEmail,
+    };
+
+    let savedInFirebase = false;
+    if (firebaseUser) {
+      try {
+        await setDoc(doc(db, 'users', firebaseUser.uid, 'reports', id), {
+          uid: firebaseUser.uid,
+          ...sanitized,
+          createdAt: serverTimestamp(),
+        });
+        savedInFirebase = true;
+      } catch (err) {
+        console.error('Failed saving session report to Firestore:', err);
+        try {
+          handleFirestoreError(err, OperationType.CREATE, `users/${firebaseUser.uid}/reports/${id}`);
+        } catch {
+          // keep local copy so the report is never lost
+        }
+      }
+    }
+
+    const full: SessionReport = {
+      ...sanitized,
+      id,
+      savedInFirebase,
+      createdAt: new Date().toISOString(),
+    };
+    setReports((prev) => [full, ...prev]);
+  };
+
   const handleSaveQuizAttempt = async (attempt: Omit<QuizAttempt, 'id' | 'createdAt'>) => {
     const id = `q_${Date.now()}`;
+    const starsEarned = attempt.starsEarned ?? computeStarsFromPercent(attempt.scorePercent);
+    const pointsEarned = attempt.pointsEarned ?? attempt.correctCount * 20;
     const full: QuizAttempt = {
       ...attempt,
+      starsEarned,
+      pointsEarned,
       id,
       createdAt: new Date().toISOString(),
     };
-    setQuizzes((prev) => [full, ...prev]);
+    const nextQuizzes = [full, ...quizzes];
+    setQuizzes(nextQuizzes);
 
-    const earnedStars = attempt.scorePercent >= 85 ? 3 : attempt.scorePercent >= 65 ? 2 : 1;
     const prevProg = progress[attempt.subjectId];
     const nextProg: SubjectProgress = {
       subjectId: attempt.subjectId,
@@ -643,11 +1079,15 @@ export default function App() {
     setProgress((prev) => ({ ...prev, [attempt.subjectId]: nextProg }));
 
     if (student) {
-      const nextStars = (student.totalStars || 0) + earnedStars;
+      const nextStars = (student.totalStars || 0) + starsEarned;
+      const nextPoints = (student.totalPoints || 0) + (attempt.pointsEarned !== undefined ? 0 : pointsEarned);
       const nextCount = (student.completedQuizzesCount || 0) + 1;
+      const nextBadges = evaluateEarnedBadges(answers, skills, nextQuizzes, student.earnedBadges || []);
       setStudent({
         ...student,
         totalStars: nextStars,
+        totalPoints: nextPoints,
+        earnedBadges: nextBadges,
         completedQuizzesCount: nextCount,
       });
 
@@ -656,6 +1096,8 @@ export default function App() {
           await setDoc(doc(db, 'users', firebaseUser.uid, 'quizzes', id), {
             uid: firebaseUser.uid,
             ...attempt,
+            starsEarned,
+            pointsEarned,
             createdAt: serverTimestamp(),
           });
           await setDoc(doc(db, 'users', firebaseUser.uid, 'progress', attempt.subjectId), {
@@ -665,6 +1107,8 @@ export default function App() {
           });
           await updateDoc(doc(db, 'users', firebaseUser.uid), {
             totalStars: nextStars,
+            totalPoints: nextPoints,
+            earnedBadges: nextBadges.slice(0, 50),
             completedQuizzesCount: nextCount,
             updatedAt: serverTimestamp(),
           });
@@ -673,6 +1117,50 @@ export default function App() {
         }
       }
     }
+
+    // Automatically generate & save a parent-ready Quiz SessionReport including real weak skills
+    const weakPoints: string[] = [];
+    const weakSubjectSkills = skills
+      .filter((s) => s.subjectId === attempt.subjectId && s.level === 'weak')
+      .map((s) => `${s.skillLabel} (${s.masteryPercent}%)`);
+    weakPoints.push(...weakSubjectSkills.slice(0, 5));
+    if (attempt.intelligenceScore < 70) {
+      weakPoints.push(`أسئلة الفهم والذكاء (${attempt.intelligenceScore}%)`);
+    }
+    if (attempt.memoryScore < 70) {
+      weakPoints.push(`تذكر القواعد والمعلومات الأساسية (${attempt.memoryScore}%)`);
+    }
+    if (attempt.focusScore < 70) {
+      weakPoints.push(`التركيز ودقة اختيار الإجابة (${attempt.focusScore}%)`);
+    }
+    if (attempt.scorePercent < 60 && weakPoints.length === 0) {
+      weakPoints.push(`مراجعة درس: ${attempt.title || getSubjectById(attempt.subjectId).name}`);
+    }
+
+    const subjectName = getSubjectById(attempt.subjectId).name;
+    await handleSaveSessionReport({
+      reportType: 'quiz',
+      studentName: student?.name || 'طالب الصف الثاني الإعدادي',
+      subjectId: attempt.subjectId,
+      lessonTitle: attempt.title || `اختبار ${subjectName}`,
+      durationSeconds: attempt.durationSeconds,
+      questionsCount: attempt.totalQuestions,
+      questionsSummary: [
+        `الإجابات الكاملة: ${attempt.correctCount} من ${attempt.totalQuestions}`,
+        `الفهم والذكاء: ${attempt.intelligenceScore}% | التذكر: ${attempt.memoryScore}% | التركيز: ${attempt.focusScore}%`,
+      ],
+      scorePercent: attempt.scorePercent,
+      starsEarned,
+      pointsEarned,
+      weakPoints: Array.from(new Set(weakPoints)).slice(0, 10),
+      summaryText:
+        attempt.scorePercent >= 85
+          ? `أداء ممتاز في اختبار ${subjectName} بنسبة ${attempt.scorePercent}% (${starsEarned}/5 نجوم). استمر على هذا المستوى!`
+          : attempt.scorePercent >= 65
+            ? `أداء جيد في اختبار ${subjectName} بنسبة ${attempt.scorePercent}% (${starsEarned}/5 نجوم) مع مراجعة النقاط المقترحة.`
+            : `يحتاج الطالب إلى مراجعة إضافية في ${subjectName} (حصل على ${attempt.scorePercent}%، ${starsEarned}/5 نجوم).`,
+      parentEmail: student?.parentEmail || '',
+    });
   };
 
   const handleAddHomework = async (item: Omit<HomeworkItem, 'id' | 'createdAt'>) => {
@@ -742,6 +1230,7 @@ export default function App() {
       if (firebaseUser) await signOut(auth);
     } catch {}
     setFirebaseUser(null);
+    setParentInboxReports([]);
     setNavStack([]);
     setScreen('register');
   };
@@ -768,6 +1257,11 @@ export default function App() {
             void unlockAudioPlayback();
             setSelectedSubjectId(lesson.subjectId);
             setActiveLessonPage(lesson);
+          }}
+          onSaveSessionReport={handleSaveSessionReport}
+          onOpenReports={() => {
+            setOfficeTab('reports');
+            navigateTo('office');
           }}
           onBack={goBack}
           onOpenAccount={() => navigateTo('account')}
@@ -807,6 +1301,10 @@ export default function App() {
             student={student}
             progress={progress}
             quizzes={quizzes}
+            answers={answers}
+            skills={skills}
+            pendingSyncCount={pendingSyncCount}
+            onSyncNow={flushSyncQueue}
             onBack={goBack}
             onOpenOffice={() => {
               if (isOwner) {
@@ -842,6 +1340,9 @@ export default function App() {
             quizzes={quizzes}
             homework={homework}
             pronunciationLogs={pronunciationLogs}
+            sessionReports={reports}
+            parentInboxReports={parentInboxReports}
+            skills={skills}
             isFirebaseUser={Boolean(firebaseUser)}
             isOwner={isOwner}
             onClose={() => navigateTo('classroom')}
@@ -857,6 +1358,7 @@ export default function App() {
             onAddCurriculumFile={handleAddCurriculumFile}
             onDeleteCurriculumFile={handleDeleteCurriculumFile}
             onSaveQuizAttempt={handleSaveQuizAttempt}
+            onRecordAnswer={handleRecordAnswer}
             onAddHomework={handleAddHomework}
             onToggleHomework={handleToggleHomework}
             onSavePronunciationLog={handleSavePronunciationLog}

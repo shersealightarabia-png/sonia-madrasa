@@ -18,12 +18,25 @@ import {
   X,
   Download,
   BookOpen,
+  Mail,
+  Award,
+  Flame,
+  Sparkles,
+  RefreshCw,
+  WifiOff,
 } from 'lucide-react';
+import { isValidEmailFormat } from '../lib/reportUtils';
+import {
+  BADGE_DEFINITIONS,
+  getSkillLevelLabelArabic,
+} from '../lib/adaptiveEngine';
 import {
   StudentProfile,
   SubjectId,
   SubjectProgress,
   QuizAttempt,
+  AnswerRecord,
+  SkillMastery,
 } from '../types';
 import { GOVERNMENT_SUBJECTS, getSubjectById } from '../data/curriculumData';
 
@@ -31,6 +44,10 @@ interface AccountScreenProps {
   student: StudentProfile;
   progress: Record<SubjectId, SubjectProgress>;
   quizzes: QuizAttempt[];
+  answers?: AnswerRecord[];
+  skills?: SkillMastery[];
+  pendingSyncCount?: number;
+  onSyncNow?: () => Promise<void>;
   onBack: () => void;
   onOpenOffice: () => void;
   onUpdateProfile: (updates: Partial<StudentProfile>) => Promise<void>;
@@ -45,6 +62,10 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
   student,
   progress,
   quizzes,
+  answers = [],
+  skills = [],
+  pendingSyncCount = 0,
+  onSyncNow,
   onBack,
   onOpenOffice,
   onUpdateProfile,
@@ -58,6 +79,10 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveNote, setSaveNote] = useState<string | null>(null);
+  const [parentEmailInput, setParentEmailInput] = useState(student.parentEmail || '');
+  const [parentEmailConfirmed, setParentEmailConfirmed] = useState(Boolean(student.parentEmailConfirmed));
+  const [parentEmailSaving, setParentEmailSaving] = useState(false);
+  const [parentEmailMsg, setParentEmailMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [form, setForm] = useState({
     name: student.name,
@@ -67,6 +92,37 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
     favoriteSubject: student.favoriteSubject,
     weakSubject: student.weakSubject,
   });
+
+  const handleSaveParentEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = parentEmailInput.trim().toLowerCase();
+    if (!isValidEmailFormat(trimmed)) {
+      setParentEmailMsg({ type: 'err', text: 'اكتب بريد إلكتروني صحيح لولي الأمر (مثال: parent@gmail.com).' });
+      return;
+    }
+    if (!parentEmailConfirmed) {
+      setParentEmailMsg({ type: 'err', text: 'علّم على مربع التأكيد لحفظ بريد ولي الأمر وإعداد التقارير عليه.' });
+      return;
+    }
+    setParentEmailSaving(true);
+    setParentEmailMsg(null);
+    try {
+      await onUpdateProfile({
+        parentEmail: trimmed,
+        parentEmailConfirmed: true,
+      });
+      setParentEmailMsg({
+        type: 'ok',
+        text: isFirebaseUser
+          ? `تم تأكيد وحفظ بريد ولي الأمر (${trimmed}) في Firestore بنجاح ✅`
+          : `تم تأكيد وحفظ بريد ولي الأمر (${trimmed}) محلياً (سجّل دخول بـ Google لمزامنته في Firestore).`,
+      });
+    } catch (err: any) {
+      setParentEmailMsg({ type: 'err', text: err?.message || 'تعذر حفظ بريد ولي الأمر' });
+    } finally {
+      setParentEmailSaving(false);
+    }
+  };
 
   const favSub = getSubjectById(student.favoriteSubject);
   const weakSub = getSubjectById(student.weakSubject);
@@ -263,6 +319,68 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
           </div>
         </section>
 
+        {/* Parent Email Card with Confirmation & Firestore Save */}
+        <section className="luxury-card rounded-3xl p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="w-7 h-7 rounded-full bg-[#fdf4d7] border border-[#e0b94b] flex items-center justify-center text-[#0d254c]">
+                <Mail className="w-4 h-4" />
+              </span>
+              <h3 className="text-[14px] font-black text-[#0d254c]">إيميل ولي الأمر للتقارير</h3>
+            </div>
+            {student.parentEmailConfirmed && student.parentEmail && (
+              <span className="rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 text-[9.5px] font-black">
+                مؤكد ✓
+              </span>
+            )}
+          </div>
+
+          <form onSubmit={handleSaveParentEmail} className="space-y-2">
+            <input
+              type="email"
+              dir="ltr"
+              value={parentEmailInput}
+              onChange={(e) => {
+                setParentEmailInput(e.target.value);
+                setParentEmailMsg(null);
+              }}
+              placeholder="parent@gmail.com"
+              aria-label="بريد ولي الأمر"
+              className="w-full rounded-xl border border-[#d4af37]/80 bg-white px-3 py-2 text-xs font-bold text-[#0c2246] focus:outline-none focus:ring-2 focus:ring-[#d4af37] text-left"
+            />
+
+            <label className="flex items-start gap-2 text-[10.5px] font-bold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={parentEmailConfirmed}
+                onChange={(e) => setParentEmailConfirmed(e.target.checked)}
+                className="mt-0.5 accent-[#057a55]"
+              />
+              <span>أؤكد أن هذا البريد خاص بولي الأمر لاستلام ومتابعة تقارير الحصص والاختبارات.</span>
+            </label>
+
+            {parentEmailMsg && (
+              <p
+                className={`rounded-xl px-2.5 py-1.5 text-[10.5px] font-bold border ${
+                  parentEmailMsg.type === 'ok'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-700'
+                }`}
+              >
+                {parentEmailMsg.text}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={parentEmailSaving}
+              className="w-full rounded-xl bg-[#0c2246] border border-[#e6c257] text-[#fbf0be] py-2 text-xs font-black cursor-pointer disabled:opacity-60"
+            >
+              {parentEmailSaving ? 'جاري الحفظ...' : 'تأكيد وحفظ إيميل ولي الأمر في Firestore'}
+            </button>
+          </form>
+        </section>
+
         {/* Education Type Card — STRICTLY Government Arabic ONLY */}
         <section className="luxury-card rounded-3xl p-3.5 flex items-center justify-between gap-2">
           <div>
@@ -416,6 +534,188 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
               );
             })}
           </div>
+        </section>
+
+        {/* Skills Mastery (0-100), Badges, Points & Offline Sync Dashboard */}
+        <section className="luxury-card rounded-3xl p-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Award className="w-4 h-4 text-[#a87c24]" />
+              <h3 className="text-[14px] font-black text-[#0d254c]">ملف التقدم والمهارات والشارات</h3>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {pendingSyncCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => onSyncNow && onSyncNow()}
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 px-2 py-0.5 text-[9.5px] font-black cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>مزامنة ({pendingSyncCount})</span>
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 text-[9.5px] font-black">
+                  {isFirebaseUser ? 'متزامن ✓' : (
+                    <>
+                      <WifiOff className="w-3 h-3" />
+                      <span>IndexedDB</span>
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Points & Mastery Summary */}
+          <div className="grid grid-cols-4 gap-1.5 text-center">
+            <div className="rounded-xl bg-[#0d254c] text-[#f3d77c] p-2">
+              <p className="text-[9px] font-bold opacity-85">النقاط</p>
+              <p className="text-sm font-black">{student.totalPoints || 0}</p>
+            </div>
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-2">
+              <p className="text-[9px] font-bold text-emerald-700">قوي</p>
+              <p className="text-sm font-black text-emerald-800">
+                {skills.filter((s) => s.level === 'strong').length}
+              </p>
+            </div>
+            <div className="rounded-xl bg-amber-50 border border-amber-200 p-2">
+              <p className="text-[9px] font-bold text-amber-700">متوسط</p>
+              <p className="text-sm font-black text-amber-800">
+                {skills.filter((s) => s.level === 'medium').length}
+              </p>
+            </div>
+            <div className="rounded-xl bg-rose-50 border border-rose-200 p-2">
+              <p className="text-[9px] font-bold text-rose-700">ضعيف</p>
+              <p className="text-sm font-black text-rose-800">
+                {skills.filter((s) => s.level === 'weak').length}
+              </p>
+            </div>
+          </div>
+
+          {/* Badges Grid */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-black text-[#0d254c]">
+              الشارات ({(student.earnedBadges || []).length} من {BADGE_DEFINITIONS.length})
+            </p>
+            <div className="grid grid-cols-3 gap-1.5">
+              {BADGE_DEFINITIONS.map((badge) => {
+                const unlocked = (student.earnedBadges || []).includes(badge.id);
+                const IconComp =
+                  badge.icon === 'star'
+                    ? Star
+                    : badge.icon === 'trophy'
+                      ? Trophy
+                      : badge.icon === 'flame'
+                        ? Flame
+                        : badge.icon === 'target'
+                          ? Target
+                          : badge.icon === 'sparkles'
+                            ? Sparkles
+                            : Award;
+                return (
+                  <div
+                    key={badge.id}
+                    title={badge.description}
+                    className={`rounded-2xl border p-2 text-center space-y-1 ${
+                      unlocked
+                        ? 'bg-[#fdf4d7] border-[#d4af37] text-[#0d254c]'
+                        : 'bg-slate-50 border-slate-200 text-slate-400 opacity-70'
+                    }`}
+                  >
+                    <IconComp
+                      className={`w-4 h-4 mx-auto ${unlocked ? 'text-[#a87c24] fill-[#e0b94b]/40' : 'text-slate-400'}`}
+                    />
+                    <p className="text-[9.5px] font-black leading-tight">{badge.title}</p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Detailed Skill Mastery List (weakest first!) */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-black text-[#0d254c]">مستوى المهارات (من 0 إلى 100)</p>
+            {skills.length === 0 ? (
+              <p className="text-[10.5px] font-semibold text-slate-500 bg-slate-50 rounded-xl p-2.5 text-center">
+                ابدأ أول اختبار تكيفي ليُحسب مستواك في كل مهارة تلقائياً (قوي / متوسط / ضعيف).
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-48 overflow-y-auto pl-1">
+                {[...skills]
+                  .sort((a, b) => a.masteryPercent - b.masteryPercent)
+                  .slice(0, 8)
+                  .map((sk) => {
+                    const barColor =
+                      sk.level === 'strong'
+                        ? 'bg-emerald-600'
+                        : sk.level === 'medium'
+                          ? 'bg-amber-500'
+                          : 'bg-rose-500';
+                    const badgeStyle =
+                      sk.level === 'strong'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : sk.level === 'medium'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-rose-50 text-rose-700 border-rose-200';
+                    return (
+                      <div key={sk.skillKey} className="rounded-xl bg-[#fdf9ec] border border-[#eadbb0] p-2 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-black text-[#0d254c] truncate">
+                            {getSubjectById(sk.subjectId).name} · {sk.skillLabel}
+                          </span>
+                          <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-black ${badgeStyle}`}>
+                            {getSkillLevelLabelArabic(sk.level)} ({sk.masteryPercent}%)
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full bg-[#efe7cf] rounded-full overflow-hidden">
+                          <div className={`h-full ${barColor}`} style={{ width: `${sk.masteryPercent}%` }} />
+                        </div>
+                        <p className="text-[9px] font-semibold text-slate-500">
+                          {sk.term === 'term2' ? 'ترم 2' : 'ترم 1'} · محاولات: {sk.attemptsCount} · صح: {sk.correctCount} · مراجعة قادمة: {new Date(sk.nextReviewAt).toLocaleDateString('ar-EG')}
+                        </p>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
+
+          {/* Recent Answers Preview */}
+          {answers.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              <p className="text-[11px] font-black text-[#0d254c]">
+                آخر الإجابات المسجلة ({answers.length})
+              </p>
+              <div className="space-y-1 max-h-36 overflow-y-auto pl-1">
+                {answers.slice(0, 5).map((ans) => (
+                  <div
+                    key={ans.id}
+                    className="rounded-xl bg-white border border-slate-200 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10px]"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-black text-[#0d254c] truncate">
+                        {getSubjectById(ans.subjectId).name} — {ans.lesson}
+                      </p>
+                      <p className="text-[9px] font-semibold text-slate-500">
+                        {ans.term === 'term2' ? 'ترم 2' : 'ترم 1'} · محاولة {ans.attempts} · {ans.durationSeconds}ث
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[9px] font-black ${
+                        ans.outcome === 'correct'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : ans.outcome === 'partial'
+                            ? 'bg-amber-100 text-amber-900'
+                            : 'bg-rose-100 text-rose-800'
+                      }`}
+                    >
+                      {ans.outcome === 'correct' ? 'كاملة ✓' : ans.outcome === 'partial' ? 'متوسطة' : 'غلط'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Grades & Evaluation Summary Cards — ZERO fake scores! */}
