@@ -57,7 +57,11 @@ export function ensureFirebaseAppCheck(): boolean {
   if (appCheckInstance) return true;
   if (appCheckTried || typeof window === 'undefined') return false;
   appCheckTried = true;
-  const siteKey = String(import.meta.env?.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY || '').trim();
+  const siteKey = String(
+    (firebaseConfig as any).recaptchaSiteKey ||
+    import.meta.env?.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY ||
+    ''
+  ).trim();
   if (!siteKey) return false;
   try {
     appCheckInstance = initializeAppCheck(app, {
