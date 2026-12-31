@@ -13,6 +13,7 @@ import {
   Trash2,
   FolderPlus,
   Database,
+  Clock,
 } from 'lucide-react';
 import {
   CurriculumFileRecord,
@@ -25,12 +26,28 @@ import {
   CurriculumPlanSlot,
   getSlotDedupeKey,
   getSubjectById,
+  toFirestoreSlotDocId,
 } from '../data/curriculumData';
-import { auth } from '../lib/firebase';
+import {
+  auth,
+  db,
+  collection,
+  doc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+  OperationType,
+  handleFirestoreError,
+} from '../lib/firebase';
 import { resolveBackendBaseUrl, wakeUpSoniaBackend } from '../lib/koreVoiceClient';
 
-const BATCH_STORAGE_KEY = 'sonia_batch_download_v2';
+const BATCH_STORAGE_KEY = 'sonia_batch_download_v3';
 const OWNER_EMAIL = 'soniaalmodaresa@gmail.com';
+const BATCH_SIZE = 5;
+const BATCH_COOLDOWN_SECONDS = 60;
 
 const COMMERCIAL_SERIES = new Set([
   'الأستاذ',
@@ -63,12 +80,16 @@ interface BatchSlotResult {
   fileSize?: string;
   storageUploaded?: boolean;
   referenceUrls?: Array<{ url: string; title: string }>;
+  lastAttemptAt: string;
   updatedAt: string;
 }
 
 interface PersistedBatchState {
   results: Record<string, BatchSlotResult>;
   lastIndex: number;
+  currentBatchSuccessCount: number;
+  pausedOn429?: boolean;
+  cooldownUntil?: number;
   storageNotice?: string;
   finishedAt?: string;
 }
@@ -85,10 +106,21 @@ interface BatchCurriculumDownloaderProps {
 
 function loadSavedState(): PersistedBatchState {
   try {
-    const raw = localStorage.getItem(BATCH_STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as PersistedBatchState;
+    const raw = localStorage.getItem(BATCH_STORAGE_KEY) || localStorage.getItem('sonia_batch_download_v2');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedBatchState>;
+      return {
+        results: parsed.results || {},
+        lastIndex: Number(parsed.lastIndex) || 0,
+        currentBatchSuccessCount: Number(parsed.currentBatchSuccessCount) || 0,
+        pausedOn429: Boolean(parsed.pausedOn429),
+        cooldownUntil: parsed.cooldownUntil,
+        storageNotice: parsed.storageNotice,
+        finishedAt: parsed.finishedAt,
+      };
+    }
   } catch {}
-  return { results: {}, lastIndex: 0 };
+  return { results: {}, lastIndex: 0, currentBatchSuccessCount: 0 };
 }
 
 function decodeBase64ToPdfFile(base64: string, fileName: string): File {
@@ -141,6 +173,20 @@ function detectSubjectAndTermFromFileName(name: string): {
   return { subjectId, term };
 }
 
+function formatArabicDateTime(iso?: string): string {
+  if (!iso) return '-';
+  try {
+    return new Date(iso).toLocaleString('ar-EG', {
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
 export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps> = ({
   curriculumFiles,
   isFirebaseUser,
@@ -152,10 +198,15 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
   const [importing, setImporting] = useState(false);
   const [currentLabel, setCurrentLabel] = useState<string>('');
   const [showReportDetails, setShowReportDetails] = useState(true);
+  const [cooldownSecondsLeft, setCooldownSecondsLeft] = useState<number>(() => {
+    const initial = loadSavedState().cooldownUntil;
+    return initial && initial > Date.now() ? Math.ceil((initial - Date.now()) / 1000) : 0;
+  });
 
   const stopRequestedRef = useRef(false);
   const curriculumFilesRef = useRef(curriculumFiles);
   const multiInputRef = useRef<HTMLInputElement | null>(null);
+  const firestoreLoadedRef = useRef(false);
 
   useEffect(() => {
     curriculumFilesRef.current = curriculumFiles;
@@ -167,22 +218,141 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     } catch {}
   }, [batchState]);
 
+  // Live 1-second cooldown countdown timer (for 429 or 60s between-batch wait)
+  useEffect(() => {
+    const target = batchState.cooldownUntil;
+    if (!target || target <= Date.now()) {
+      setCooldownSecondsLeft(0);
+      return;
+    }
+    const update = () => {
+      const diff = Math.ceil((target - Date.now()) / 1000);
+      setCooldownSecondsLeft(diff > 0 ? diff : 0);
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [batchState.cooldownUntil]);
+
+  // Load persisted slot statuses from Firestore curriculum_sync_status once on sign-in
+  useEffect(() => {
+    if (!isFirebaseUser || firestoreLoadedRef.current) return;
+    const user = auth.currentUser;
+    if (!user || !user.emailVerified || String(user.email || '').toLowerCase() !== OWNER_EMAIL) return;
+    firestoreLoadedRef.current = true;
+    let cancelled = false;
+
+    const loadFirestoreSyncStatus = async () => {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'curriculum_sync_status'),
+            where('ownerId', '==', user.uid),
+            limit(250)
+          )
+        );
+        if (cancelled || snap.empty) return;
+        setBatchState((prev) => {
+          const merged: Record<string, BatchSlotResult> = { ...prev.results };
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            const slotId = String(d.slotId || '');
+            if (!slotId) return;
+            const mappedStatus: BatchSlotResult['status'] =
+              d.status === 'succeeded'
+                ? 'downloaded_pdf'
+                : d.status === 'skipped'
+                ? 'skipped'
+                : 'missing';
+            const lastAttemptAt = String(d.lastAttemptAt || new Date().toISOString());
+            const existing = merged[slotId];
+            if (!existing || new Date(lastAttemptAt).getTime() >= new Date(existing.lastAttemptAt || 0).getTime()) {
+              merged[slotId] = {
+                slotId,
+                subjectId: (d.subjectId as SubjectId) || 'arabic',
+                term: d.term === 'term2' ? 'term2' : 'term1',
+                series: String(d.series || ''),
+                fileType: (d.fileType as CurriculumFileType) || 'مذكرة شرح',
+                label: String(d.label || slotId),
+                status: mappedStatus,
+                reason: d.failureReason ? String(d.failureReason) : undefined,
+                fileName: d.fileName ? String(d.fileName) : undefined,
+                fileSize: d.fileSize ? String(d.fileSize) : undefined,
+                lastAttemptAt,
+                updatedAt: lastAttemptAt,
+              };
+            }
+          });
+          return { ...prev, results: merged };
+        });
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'curriculum_sync_status');
+        } catch {}
+      }
+    };
+
+    void loadFirestoreSyncStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, [isFirebaseUser]);
+
   useEffect(() => {
     return () => {
       stopRequestedRef.current = true;
     };
   }, []);
 
+  const persistSlotStatusToFirestore = async (
+    slot: CurriculumPlanSlot,
+    status: 'succeeded' | 'skipped' | 'missing',
+    opts: { reason?: string; fileName?: string; fileSize?: string; lastAttemptAt: string }
+  ) => {
+    const user = auth.currentUser;
+    if (!user || !user.emailVerified || String(user.email || '').toLowerCase() !== OWNER_EMAIL) return;
+    const docId = toFirestoreSlotDocId(slot.id);
+    const path = `curriculum_sync_status/${docId}`;
+    try {
+      await setDoc(doc(db, 'curriculum_sync_status', docId), {
+        slotId: slot.id.slice(0, 160),
+        subjectId: slot.subjectId,
+        term: slot.term,
+        fileType: slot.fileType,
+        series: slot.series.slice(0, 80),
+        label: slot.label.slice(0, 220),
+        status,
+        failureReason: (opts.reason || '').slice(0, 600),
+        fileName: (opts.fileName || '').slice(0, 180),
+        fileSize: (opts.fileSize || '').slice(0, 40),
+        lastAttemptAt: opts.lastAttemptAt.slice(0, 60),
+        ownerId: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, path);
+      } catch {}
+    }
+  };
+
   const totalSlots = CURRICULUM_PLAN_SLOTS.length;
   const resultList = Object.values(batchState.results);
+  const existingKeysSet = useMemo(
+    () => new Set(curriculumFiles.map((f) => getSlotDedupeKey(f))),
+    [curriculumFiles]
+  );
   const pdfCount = resultList.filter((r) => r.status === 'downloaded_pdf').length;
   const syllabusCount = resultList.filter((r) => r.status === 'indexed_syllabus').length;
   const totalUploadedCount = pdfCount + syllabusCount;
   const skippedCount = resultList.filter((r) => r.status === 'skipped').length;
   const missingList = resultList.filter((r) => r.status === 'missing');
   const processedCount = resultList.length;
+  const remainingSlotsCount = CURRICULUM_PLAN_SLOTS.filter(
+    (slot) => !batchState.results[slot.id] && !existingKeysSet.has(getSlotDedupeKey(slot))
+  ).length;
   const progressPct = totalSlots > 0 ? Math.min(100, Math.round((processedCount / totalSlots) * 100)) : 0;
-  const hasResumePoint = processedCount > 0 && processedCount < totalSlots && !running;
+  const hasResumePoint = !running && (batchState.pausedOn429 || (processedCount > 0 && remainingSlotsCount > 0));
 
   const groupedBySubject = useMemo(() => {
     return GOVERNMENT_SUBJECTS.map((sub) => {
@@ -220,7 +390,17 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     const existingKeys = new Set(curriculumFilesRef.current.map((f) => getSlotDedupeKey(f)));
     const nextResults: Record<string, BatchSlotResult> = { ...initialResults };
     let storageNotice: string | undefined = undefined;
+    let batchSuccess = 0;
+    let batchAttemptedCount = 0;
     let idToken = '';
+
+    setBatchState((prev) => ({
+      ...prev,
+      currentBatchSuccessCount: 0,
+      pausedOn429: false,
+      cooldownUntil: undefined,
+      storageNotice: undefined,
+    }));
 
     try {
       idToken = await currentUser.getIdToken();
@@ -238,6 +418,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 35000);
       try {
+        const isMinistryBook = slot.fileType === 'كتاب الوزارة' || slot.series === 'كتاب الوزارة';
         const resp = await fetch(fetchEndpoint, {
           method: 'POST',
           mode: 'cors',
@@ -253,6 +434,8 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
             fileType: slot.fileType,
             series: slot.series,
             label: slot.label,
+            url: slot.staticOfficialUrl,
+            skipSearch: isMinistryBook,
           }),
           signal: controller.signal,
         });
@@ -266,11 +449,21 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
         if (!ct.includes('application/json')) {
           return {
             status: 'missing',
+            rateLimited: resp.status === 429,
+            retryAfterSeconds: resp.status === 429 ? BATCH_COOLDOWN_SECONDS : undefined,
             reason: `HTTP ${resp.status} — content-type غلط من السيرفر: ${ct || 'غير معروف'}`,
           };
         }
 
         const data = await resp.json();
+        if (resp.status === 429 || data?.rateLimited || data?.code === 'QUOTA_429') {
+          return {
+            status: 'missing',
+            rateLimited: true,
+            retryAfterSeconds: Number(data?.retryAfterSeconds) || BATCH_COOLDOWN_SECONDS,
+            reason: data?.reason || 'HTTP 429 — تم تجاوز حد البحث المؤقت',
+          };
+        }
         if (!resp.ok && data?.status !== 'missing') {
           return {
             status: 'missing',
@@ -287,24 +480,75 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
         }
         return {
           status: 'missing',
-          reason: COMMERCIAL_SERIES.has(slot.series)
-            ? 'يحتاج رفع يدوي من المالك'
-            : `تعذر الاتصال بالسيرفر (${backendBaseUrl}): ${err?.message || 'network_error'}`,
+          reason: `تعذر الاتصال بالسيرفر (${backendBaseUrl}): ${err?.message || 'network_error'}`,
         };
       } finally {
         window.clearTimeout(timer);
       }
     };
 
+    const waitBetweenBatches = async (seconds: number): Promise<boolean> => {
+      const target = Date.now() + seconds * 1000;
+      setBatchState((prev) => ({ ...prev, cooldownUntil: target }));
+      while (Date.now() < target) {
+        if (stopRequestedRef.current) {
+          setBatchState((prev) => ({
+            ...prev,
+            cooldownUntil: prev.pausedOn429 ? prev.cooldownUntil : undefined,
+          }));
+          return false;
+        }
+        const left = Math.max(0, Math.ceil((target - Date.now()) / 1000));
+        setCurrentLabel(`انتظار تهدئة بين الدفعات (5 ملفات/دفعة): ${left} ثانية...`);
+        await new Promise((r) => window.setTimeout(r, 400));
+      }
+      setBatchState((prev) => ({ ...prev, cooldownUntil: undefined }));
+      return !stopRequestedRef.current;
+    };
+
+    let hit429 = false;
+    let cooldownSecOn429 = BATCH_COOLDOWN_SECONDS;
+
     for (let i = 0; i < slotsToRun.length; i++) {
       if (stopRequestedRef.current) break;
       const slot = slotsToRun[i];
       const key = getSlotDedupeKey(slot);
+      const nowIso = new Date().toISOString();
 
-      setCurrentLabel(slot.label);
+      // 1. Never re-run succeeded items or the 16 already-existing records in Firebase
+      if (existingKeys.has(key) || nextResults[slot.id]?.status === 'downloaded_pdf') {
+        const alreadySucceeded = nextResults[slot.id]?.status === 'downloaded_pdf';
+        if (!alreadySucceeded) {
+          nextResults[slot.id] = {
+            slotId: slot.id,
+            subjectId: slot.subjectId,
+            term: slot.term,
+            series: slot.series,
+            fileType: slot.fileType,
+            label: slot.label,
+            status: 'skipped',
+            reason: 'موجود ومفهرس بالفعل — تم التخطي لمنع التكرار',
+            lastAttemptAt: nowIso,
+            updatedAt: nowIso,
+          };
+          void persistSlotStatusToFirestore(slot, 'skipped', {
+            reason: 'موجود ومفهرس بالفعل — تم التخطي لمنع التكرار',
+            lastAttemptAt: nowIso,
+          });
+        }
+        setBatchState((prev) => ({
+          ...prev,
+          results: { ...nextResults },
+          lastIndex: i + 1,
+          currentBatchSuccessCount: batchSuccess,
+          storageNotice,
+        }));
+        continue;
+      }
 
-      // 1. Deduplication check — skip existing records (never duplicate the 16 existing items)
-      if (existingKeys.has(key)) {
+      // 2. Commercial series (الأستاذ، الامتحان، المعاصر، الأضواء، الشاطر...): manual only, NO search
+      if (COMMERCIAL_SERIES.has(slot.series)) {
+        const manualReason = 'يحتاج رفع يدوي من المالك';
         nextResults[slot.id] = {
           slotId: slot.id,
           subjectId: slot.subjectId,
@@ -312,23 +556,81 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
           series: slot.series,
           fileType: slot.fileType,
           label: slot.label,
-          status: 'skipped',
-          reason: 'موجود ومفهرس بالفعل — تم التخطي لمنع التكرار',
-          updatedAt: new Date().toISOString(),
+          status: 'missing',
+          reason: manualReason,
+          referenceUrls: [],
+          lastAttemptAt: nowIso,
+          updatedAt: nowIso,
         };
-        setBatchState({ results: { ...nextResults }, lastIndex: i + 1, storageNotice });
+        void persistSlotStatusToFirestore(slot, 'missing', {
+          reason: manualReason,
+          lastAttemptAt: nowIso,
+        });
+        setBatchState((prev) => ({
+          ...prev,
+          results: { ...nextResults },
+          lastIndex: i + 1,
+          currentBatchSuccessCount: batchSuccess,
+          storageNotice,
+        }));
         continue;
       }
 
-      // 2. Fetch and validate from protected owner endpoint in server.ts
+      // 3. Enforce strict small batches of 5 files + 60-second wait between batches
+      if (batchAttemptedCount > 0 && batchAttemptedCount % BATCH_SIZE === 0) {
+        const okToContinue = await waitBetweenBatches(BATCH_COOLDOWN_SECONDS);
+        if (!okToContinue) break;
+      }
+
+      batchAttemptedCount += 1;
+      setCurrentLabel(
+        `دفعة ${Math.floor((batchAttemptedCount - 1) / BATCH_SIZE) + 1} (${((batchAttemptedCount - 1) % BATCH_SIZE) + 1}/${BATCH_SIZE}): ${slot.label}`
+      );
+
+      // 4. Fetch and validate from protected owner endpoint in server.ts
       const serverData = await callProtectedServerFetch(slot);
+      const attemptTime = new Date().toISOString();
+
+      // Immediate stop & save on HTTP 429
+      if (serverData?.rateLimited || String(serverData?.reason || '').includes('429')) {
+        const reason429 = String(serverData?.reason || 'HTTP 429 — تم تجاوز حد البحث المؤقت');
+        cooldownSecOn429 = Math.max(BATCH_COOLDOWN_SECONDS, Number(serverData?.retryAfterSeconds) || BATCH_COOLDOWN_SECONDS);
+        nextResults[slot.id] = {
+          slotId: slot.id,
+          subjectId: slot.subjectId,
+          term: slot.term,
+          series: slot.series,
+          fileType: slot.fileType,
+          label: slot.label,
+          status: 'missing',
+          reason: reason429,
+          referenceUrls: Array.isArray(serverData?.referenceUrls) ? serverData.referenceUrls : [],
+          lastAttemptAt: attemptTime,
+          updatedAt: attemptTime,
+        };
+        await persistSlotStatusToFirestore(slot, 'missing', {
+          reason: reason429,
+          lastAttemptAt: attemptTime,
+        });
+        hit429 = true;
+        setBatchState((prev) => ({
+          ...prev,
+          results: { ...nextResults },
+          lastIndex: i,
+          currentBatchSuccessCount: batchSuccess,
+          pausedOn429: true,
+          cooldownUntil: Date.now() + cooldownSecOn429 * 1000,
+          storageNotice,
+        }));
+        break;
+      }
 
       if (serverData?.status === 'downloaded' && typeof serverData.pdfBase64 === 'string' && serverData.pdfBase64) {
         try {
           const fileName = String(serverData.fileName || `${slot.id}.pdf`);
           const pdfFile = decodeBase64ToPdfFile(serverData.pdfBase64, fileName);
           const fileSize = String(serverData.fileSize || `${Math.max(1, Math.round(pdfFile.size / 1024))} KB`);
-          const sourceUrl = String(serverData.url || OFFICIAL_MOE_PORTAL);
+          const sourceUrl = String(serverData.url || slot.staticOfficialUrl || OFFICIAL_MOE_PORTAL);
 
           const res = await onAddCurriculumFile(
             {
@@ -351,6 +653,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
             storageNotice = res.storageNote;
           }
           existingKeys.add(key);
+          batchSuccess += 1;
 
           nextResults[slot.id] = {
             slotId: slot.id,
@@ -364,9 +667,16 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
             fileSize,
             storageUploaded: res ? res.storageUploaded : false,
             referenceUrls: Array.isArray(serverData.referenceUrls) ? serverData.referenceUrls : [],
-            updatedAt: new Date().toISOString(),
+            lastAttemptAt: attemptTime,
+            updatedAt: attemptTime,
           };
+          await persistSlotStatusToFirestore(slot, 'succeeded', {
+            fileName: pdfFile.name,
+            fileSize,
+            lastAttemptAt: attemptTime,
+          });
         } catch (saveErr: any) {
+          const failMsg = `فشل الحفظ في Firebase: ${saveErr?.message || 'FIREBASE_SAVE_ERROR'}`;
           nextResults[slot.id] = {
             slotId: slot.id,
             subjectId: slot.subjectId,
@@ -375,14 +685,18 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
             fileType: slot.fileType,
             label: slot.label,
             status: 'missing',
-            reason: `فشل الحفظ في Firebase: ${saveErr?.message || 'FIREBASE_SAVE_ERROR'}`,
+            reason: failMsg,
             referenceUrls: Array.isArray(serverData.referenceUrls) ? serverData.referenceUrls : [],
-            updatedAt: new Date().toISOString(),
+            lastAttemptAt: attemptTime,
+            updatedAt: attemptTime,
           };
+          await persistSlotStatusToFirestore(slot, 'missing', {
+            reason: failMsg,
+            lastAttemptAt: attemptTime,
+          });
         }
       } else {
-        // Strict honest failure: NEVER count a failure as successful or indexed_syllabus
-        const fallbackCommercial = COMMERCIAL_SERIES.has(slot.series) ? 'يحتاج رفع يدوي من المالك' : '';
+        const failReason = String(serverData?.reason || 'HTTP 404 — تعذر التحميل من المصدر');
         nextResults[slot.id] = {
           slotId: slot.id,
           subjectId: slot.subjectId,
@@ -391,25 +705,40 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
           fileType: slot.fileType,
           label: slot.label,
           status: 'missing',
-          reason: String(serverData?.reason || fallbackCommercial || 'HTTP 404 — تعذر التحميل من المصدر'),
+          reason: failReason,
           referenceUrls: Array.isArray(serverData?.referenceUrls) ? serverData.referenceUrls : [],
-          updatedAt: new Date().toISOString(),
+          lastAttemptAt: attemptTime,
+          updatedAt: attemptTime,
         };
+        await persistSlotStatusToFirestore(slot, 'missing', {
+          reason: failReason,
+          lastAttemptAt: attemptTime,
+        });
       }
 
-      setBatchState({ results: { ...nextResults }, lastIndex: i + 1, storageNotice });
+      setBatchState((prev) => ({
+        ...prev,
+        results: { ...nextResults },
+        lastIndex: i + 1,
+        currentBatchSuccessCount: batchSuccess,
+        storageNotice,
+      }));
     }
 
-    const stoppedEarly = stopRequestedRef.current;
+    const stoppedEarly = stopRequestedRef.current || hit429;
     setRunning(false);
     setCurrentLabel('');
     if (!stoppedEarly) {
-      setBatchState({
+      setBatchState((prev) => ({
+        ...prev,
         results: { ...nextResults },
         lastIndex: CURRICULUM_PLAN_SLOTS.length,
+        currentBatchSuccessCount: batchSuccess,
+        pausedOn429: false,
+        cooldownUntil: undefined,
         storageNotice,
         finishedAt: new Date().toISOString(),
-      });
+      }));
     }
   };
 
@@ -422,6 +751,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     setShowReportDetails(true);
     const nextResults: Record<string, BatchSlotResult> = { ...batchState.results };
     let storageNotice = batchState.storageNotice;
+    let importedSuccess = 0;
 
     for (const file of picked) {
       const { subjectId, term } = detectSubjectAndTermFromFileName(file.name);
@@ -440,6 +770,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
       const sizeLabel = sizeMB >= 0.1 ? `${sizeMB.toFixed(2)} MB` : `${Math.max(1, Math.round(file.size / 1024))} KB`;
       const cleanTitle = file.name.replace(/\.[^.]+$/, '');
       const slotId = `import_${subjectId}_${term}_${cleanTitle.slice(0, 24)}_${file.size}`;
+      const attemptTime = new Date().toISOString();
 
       setCurrentLabel(`استيراد: ${file.name}`);
       try {
@@ -463,6 +794,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
         if (res && !res.storageUploaded && res.storageNote) {
           storageNotice = res.storageNote;
         }
+        importedSuccess += 1;
 
         nextResults[slotId] = {
           slotId,
@@ -478,7 +810,8 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
           fileName: file.name,
           fileSize: sizeLabel,
           storageUploaded: res?.storageUploaded,
-          updatedAt: new Date().toISOString(),
+          lastAttemptAt: attemptTime,
+          updatedAt: attemptTime,
         };
       } catch (err: any) {
         nextResults[slotId] = {
@@ -490,53 +823,95 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
           label: cleanTitle,
           status: 'missing',
           reason: `فشل الاستيراد: ${err?.message || 'خطأ في الحفظ'}`,
-          updatedAt: new Date().toISOString(),
+          lastAttemptAt: attemptTime,
+          updatedAt: attemptTime,
         };
       }
-      setBatchState({ results: { ...nextResults }, lastIndex: processedCount, storageNotice });
+      setBatchState((prev) => ({
+        ...prev,
+        results: { ...nextResults },
+        lastIndex: processedCount,
+        currentBatchSuccessCount: importedSuccess,
+        storageNotice,
+      }));
     }
 
     setImporting(false);
     setCurrentLabel('');
   };
 
+  // Start or continue only unprocessed & non-succeeded items
   const handleDownloadAll = () => {
-    const remaining = CURRICULUM_PLAN_SLOTS.filter((slot) => !batchState.results[slot.id]);
-    if (remaining.length === 0) {
-      const missingOrRetry = CURRICULUM_PLAN_SLOTS.filter(
-        (slot) => batchState.results[slot.id]?.status === 'missing'
-      );
-      if (missingOrRetry.length > 0) {
-        runQueue(missingOrRetry, batchState.results);
-      } else {
-        runQueue(CURRICULUM_PLAN_SLOTS, {});
-      }
+    const existing = new Set(curriculumFilesRef.current.map((f) => getSlotDedupeKey(f)));
+    const unprocessed = CURRICULUM_PLAN_SLOTS.filter(
+      (slot) => !batchState.results[slot.id] && !existing.has(getSlotDedupeKey(slot))
+    );
+    if (unprocessed.length > 0) {
+      void runQueue(unprocessed, batchState.results);
       return;
     }
-    runQueue(remaining, batchState.results);
+    // If all 110 were processed once, retry ONLY non-commercial missing items (never re-run succeeded or 16 existing!)
+    const retryableMissing = CURRICULUM_PLAN_SLOTS.filter((slot) => {
+      const r = batchState.results[slot.id];
+      if (!r) return true;
+      if (existing.has(getSlotDedupeKey(slot)) || r.status === 'downloaded_pdf' || r.status === 'skipped') return false;
+      return r.status === 'missing' && !COMMERCIAL_SERIES.has(slot.series);
+    });
+    if (retryableMissing.length > 0) {
+      void runQueue(retryableMissing, batchState.results);
+    }
   };
 
+  // Resume from where we paused (including 429 cooldown resume) — skips everything succeeded & existing 16
+  const handleResumeAfterCooldown = () => {
+    if (cooldownSecondsLeft > 0) return;
+    const existing = new Set(curriculumFilesRef.current.map((f) => getSlotDedupeKey(f)));
+    const pendingAnd429 = CURRICULUM_PLAN_SLOTS.filter((slot) => {
+      if (existing.has(getSlotDedupeKey(slot))) return false;
+      const r = batchState.results[slot.id];
+      if (!r) return true;
+      if (r.status === 'downloaded_pdf' || r.status === 'skipped') return false;
+      if (r.status === 'missing' && String(r.reason || '').includes('429')) return true;
+      return false;
+    });
+    if (pendingAnd429.length > 0) {
+      void runQueue(pendingAnd429, batchState.results);
+    } else {
+      handleRetryMissing();
+    }
+  };
+
+  // Retry ONLY missing items (never re-runs succeeded or skipped)
   const handleRetryMissing = () => {
+    const existing = new Set(curriculumFilesRef.current.map((f) => getSlotDedupeKey(f)));
     const missingSlots = CURRICULUM_PLAN_SLOTS.filter(
-      (slot) => batchState.results[slot.id]?.status === 'missing'
+      (slot) =>
+        !existing.has(getSlotDedupeKey(slot)) &&
+        batchState.results[slot.id]?.status === 'missing' &&
+        !COMMERCIAL_SERIES.has(slot.series)
     );
     if (missingSlots.length === 0) return;
-    runQueue(missingSlots, batchState.results);
+    void runQueue(missingSlots, batchState.results);
   };
 
   const handlePause = () => {
     stopRequestedRef.current = true;
     setRunning(false);
     setCurrentLabel('');
+    setBatchState((prev) => ({
+      ...prev,
+      cooldownUntil: prev.pausedOn429 ? prev.cooldownUntil : undefined,
+    }));
   };
 
   const handleClearReport = () => {
     stopRequestedRef.current = true;
     setRunning(false);
     setCurrentLabel('');
-    setBatchState({ results: {}, lastIndex: 0 });
+    setBatchState({ results: {}, lastIndex: 0, currentBatchSuccessCount: 0 });
     try {
       localStorage.removeItem(BATCH_STORAGE_KEY);
+      localStorage.removeItem('sonia_batch_download_v2');
     } catch {}
   };
 
@@ -546,24 +921,49 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
         <div className="flex items-center gap-1.5">
           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 px-2.5 py-0.5 text-[10px] font-black">
             <Database className="w-3 h-3" />
-            <span>جلب محمي عبر الخادم للمالك فقط (Spark مجاني)</span>
+            <span>دفعات ذكية 5 ملفات / 60 ثانية (Spark مجاني)</span>
           </span>
         </div>
         <h3 className="text-[15px] font-black text-[#0c2246]">
           النوع الأول: تحميل الكل وفهرسة المنهج على Firebase
         </h3>
         <p className="text-[11px] font-semibold text-slate-600 leading-snug">
-          يجلب الخادم الروابط للمالك (<code>{OWNER_EMAIL}</code>) بعد التحقق من Firebase ID Token، ويفحص <code>content-type</code> والحجم ويرفض أي HTML أو صفحة خطأ، ثم يرفع/يفهرس الناجح في{' '}
-          {isFirebaseUser ? 'Firebase (curriculum/prep_2/)' : 'الجهاز (وسجّل بـ Google للرفع إلى Firebase)'}{' '}
-          دون تكرار، ويعرض سبب الفشل بالحرف في تقرير الناقص.
+          يعمل الخادم على دفعات صغيرة (5 ملفات ثم انتظار 60 ثانية) بحساب المالك (<code>{OWNER_EMAIL}</code>). كتب الوزارة تستخدم الروابط الثابتة بدون بحث، والكتب التجارية تبقى للرفع اليدوي، وتُحفظ حالة كل عنصر في Firestore لاستكمال الناقص فقط.
         </p>
       </div>
 
-      {/* Honest Storage/Spark Fallback Banner when Storage requires Blaze or fails */}
+      {/* Honest Storage/Spark Fallback Banner */}
       {batchState.storageNotice && (
         <div className="rounded-2xl border border-amber-300 bg-amber-50 p-2.5 text-[11px] font-bold text-amber-950 flex items-start gap-2">
           <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
           <span>{batchState.storageNotice}</span>
+        </div>
+      )}
+
+      {/* HTTP 429 Cooldown Banner + Instant Resume Action */}
+      {!running && (batchState.pausedOn429 || cooldownSecondsLeft > 0) && (
+        <div className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-3 space-y-2">
+          <div className="flex items-center gap-2 text-xs font-black text-amber-950">
+            <Clock className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>
+              {cooldownSecondsLeft > 0
+                ? `تم إيقاف البحث فوراً بسبب HTTP 429 وحفظ التقدم — وقت التهدئة المتبقي: ${cooldownSecondsLeft} ثانية`
+                : 'انتهت فترة التهدئة (60 ثانية) — يمكنك استكمال التحميل من حيث وقفت دون إعادة الناجح'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={cooldownSecondsLeft > 0 || importing}
+            onClick={handleResumeAfterCooldown}
+            className="w-full gold-button-navy rounded-xl py-2.5 px-3 text-xs font-black text-[#fbf0be] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+          >
+            <Play className="w-3.5 h-3.5 fill-[#fbf0be]" />
+            <span>
+              {cooldownSecondsLeft > 0
+                ? `أكمل من حيث وقفت بعد التهدئة (${cooldownSecondsLeft}ث)`
+                : 'أكمل من حيث وقفت بعد التهدئة'}
+            </span>
+          </button>
         </div>
       )}
 
@@ -582,14 +982,14 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
         {!running ? (
           <button
             type="button"
-            disabled={importing}
+            disabled={importing || cooldownSecondsLeft > 0}
             onClick={handleDownloadAll}
             className="flex-1 min-w-[160px] gold-button-navy rounded-2xl py-3 px-4 text-sm font-black text-[#fbf0be] flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] transition disabled:opacity-60"
           >
             {hasResumePoint ? <Play className="w-4 h-4 fill-[#fbf0be]" /> : <Download className="w-4 h-4" />}
             <span>
               {hasResumePoint
-                ? `متابعة التحميل (${processedCount} / ${totalSlots})`
+                ? `متابعة التحميل (فاضل ${remainingSlotsCount})`
                 : 'تحميل الكل'}
             </span>
           </button>
@@ -614,14 +1014,17 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
           <span>استيراد دفعة PDF/TXT</span>
         </button>
 
-        {!running && missingList.length > 0 && (
+        {!running && missingList.some((m) => !COMMERCIAL_SERIES.has(m.series)) && (
           <button
             type="button"
+            disabled={cooldownSecondsLeft > 0}
             onClick={handleRetryMissing}
-            className="rounded-2xl border border-[#057a55] bg-emerald-50 text-[#057a55] py-3 px-3 text-xs font-black flex items-center gap-1 cursor-pointer"
+            className="rounded-2xl border border-[#057a55] bg-emerald-50 text-[#057a55] py-3 px-3 text-xs font-black flex items-center gap-1 cursor-pointer disabled:opacity-60"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>إعادة الناقص ({missingList.length})</span>
+            <span>
+              إعادة الناقص ({missingList.filter((m) => !COMMERCIAL_SERIES.has(m.series)).length})
+            </span>
           </button>
         )}
 
@@ -643,8 +1046,12 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
           <div className="flex items-center justify-between text-[11px] font-black text-[#0c2246]">
             <span>
               {running || importing
-                ? 'جاري الفحص والفهرسة مباشرة...'
-                : processedCount >= totalSlots
+                ? cooldownSecondsLeft > 0
+                  ? `فترة تهدئة ${cooldownSecondsLeft} ثانية...`
+                  : 'جاري الفحص على دفعات (5 ملفات)...'
+                : batchState.pausedOn429
+                ? 'متوقف بعد 429 — التقدم محفوظ'
+                : remainingSlotsCount === 0
                 ? 'اكتمل الفحص والفهرسة'
                 : 'متوقف مؤقتاً — جاهز للاستكمال'}
             </span>
@@ -667,22 +1074,27 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
             </div>
           )}
 
-          {/* 4 Honest Counters */}
+          {/* Batch Counters: Succeeded in this batch, Remaining, Skipped/Existing, Missing, Cooldown */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
             <div className="rounded-2xl bg-emerald-50 border border-emerald-200 py-2 px-1">
-              <p className="text-[9.5px] font-bold text-emerald-700">اتحمّل واترفع (إجمالي)</p>
-              <p className="text-base font-black text-[#057a55]">{totalUploadedCount}</p>
+              <p className="text-[9.5px] font-bold text-emerald-700">نجح في الدفعة دي</p>
+              <p className="text-base font-black text-[#057a55]">
+                {batchState.currentBatchSuccessCount}
+                <span className="text-[10px] font-bold text-emerald-700"> (إجمالي {totalUploadedCount})</span>
+              </p>
             </div>
             <div className="rounded-2xl bg-teal-50 border border-teal-200 py-2 px-1">
-              <p className="text-[9.5px] font-bold text-teal-700">فهرس رسمي مجاني</p>
-              <p className="text-base font-black text-teal-900">{syllabusCount}</p>
+              <p className="text-[9.5px] font-bold text-teal-700">اللي فاضل</p>
+              <p className="text-base font-black text-teal-900">{remainingSlotsCount}</p>
             </div>
             <div className="rounded-2xl bg-sky-50 border border-sky-200 py-2 px-1">
               <p className="text-[9.5px] font-bold text-sky-700">موجود مسبقاً</p>
               <p className="text-base font-black text-sky-900">{skippedCount}</p>
             </div>
             <div className="rounded-2xl bg-amber-50 border border-amber-200 py-2 px-1">
-              <p className="text-[9.5px] font-bold text-amber-800">ناقص / CORS / محمي</p>
+              <p className="text-[9.5px] font-bold text-amber-800">
+                {cooldownSecondsLeft > 0 ? `ناقص (تهدئة ${cooldownSecondsLeft}ث)` : 'ناقص / رفع يدوي'}
+              </p>
               <p className="text-base font-black text-amber-900">{missingList.length}</p>
             </div>
           </div>
@@ -769,6 +1181,11 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
                                     <p className="text-[9.5px] font-semibold text-amber-900 leading-snug break-words">
                                       السبب: {m.reason}
                                     </p>
+                                    {m.lastAttemptAt && (
+                                      <p className="text-[9px] font-semibold text-slate-500">
+                                        آخر محاولة: {formatArabicDateTime(m.lastAttemptAt)}
+                                      </p>
+                                    )}
                                   </div>
                                 </div>
                                 {slotObj && (

@@ -191,7 +191,28 @@ export interface CurriculumPlanSlot {
   lesson: string;
   label: string;
   fileType: 'كتاب الوزارة' | 'مذكرة شرح' | 'مراجعة نهائية' | 'بنك أسئلة' | 'نموذج امتحان';
+  staticOfficialUrl?: string;
 }
+
+// Fixed official MOE URLs saved directly in curriculum config (never triggers fresh search per book)
+export const MINISTRY_STATIC_URLS: Record<string, string> = {
+  arabic_term1: 'https://elearning.moe.gov.eg/',
+  arabic_term2: 'https://elearning.moe.gov.eg/',
+  math_term1: 'https://elearning.moe.gov.eg/',
+  math_term2: 'https://elearning.moe.gov.eg/',
+  science_term1: 'https://elearning.moe.gov.eg/',
+  science_term2: 'https://elearning.moe.gov.eg/',
+  social_term1: 'https://elearning.moe.gov.eg/',
+  social_term2: 'https://elearning.moe.gov.eg/',
+  english_term1: 'https://elearning.moe.gov.eg/',
+  english_term2: 'https://elearning.moe.gov.eg/',
+  religion_term1: 'https://elearning.moe.gov.eg/',
+  religion_term2: 'https://elearning.moe.gov.eg/',
+  art_term1: 'https://elearning.moe.gov.eg/',
+  art_term2: 'https://elearning.moe.gov.eg/',
+  ict_term1: 'https://elearning.moe.gov.eg/',
+  ict_term2: 'https://elearning.moe.gov.eg/',
+};
 
 const COMMERCIAL_SERIES_BY_SUBJECT: Partial<Record<SubjectId, string[]>> = {
   arabic: ['الأستاذ', 'الأضواء', 'الامتحان', 'الشاطر'],
@@ -201,6 +222,26 @@ const COMMERCIAL_SERIES_BY_SUBJECT: Partial<Record<SubjectId, string[]>> = {
   english: ['المعاصر', 'الأضواء'],
 };
 
+const SERIES_ASCII_SLUG: Record<string, string> = {
+  'الأستاذ': 'alostaz',
+  'الامتحان': 'elemtehan',
+  'المعاصر': 'elmoasser',
+  'الأضواء': 'eladwaa',
+  'الشاطر': 'elshater',
+  'المتفوق': 'elmotafawik',
+  'الإنقاذ': 'elinqaz',
+};
+
+export function toFirestoreSlotDocId(slotId: string): string {
+  let out = slotId;
+  for (const [ar, slug] of Object.entries(SERIES_ASCII_SLUG)) {
+    out = out.replace(ar, slug);
+  }
+  return out
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+}
+
 export const CURRICULUM_PLAN_SLOTS: CurriculumPlanSlot[] = GOVERNMENT_SUBJECTS.flatMap((sub) => {
   const slots: CurriculumPlanSlot[] = [];
 
@@ -208,7 +249,7 @@ export const CURRICULUM_PLAN_SLOTS: CurriculumPlanSlot[] = GOVERNMENT_SUBJECTS.f
     const termArabic = term === 'term1' ? 'الترم الأول' : 'الترم الثاني';
     const firstUnit = (term === 'term1' ? sub.term1Units[0] : sub.term2Units[0]) || 'الوحدة الأولى';
 
-    // 1. Official Ministry Book
+    // 1. Official Ministry Book (uses fixed static official URL — no repeated Google search)
     slots.push({
       id: `${sub.id}_${term}_ministry`,
       subjectId: sub.id,
@@ -218,6 +259,7 @@ export const CURRICULUM_PLAN_SLOTS: CurriculumPlanSlot[] = GOVERNMENT_SUBJECTS.f
       lesson: 'الكتاب المدرسي الكامل',
       label: `كتاب الوزارة — ${sub.name} (${termArabic} 2026/2027)`,
       fileType: 'كتاب الوزارة',
+      staticOfficialUrl: MINISTRY_STATIC_URLS[`${sub.id}_${term}`] || 'https://elearning.moe.gov.eg/',
     });
 
     // 2. Teacher notes / explanation summary
@@ -268,7 +310,7 @@ export const CURRICULUM_PLAN_SLOTS: CurriculumPlanSlot[] = GOVERNMENT_SUBJECTS.f
       fileType: 'نموذج امتحان',
     });
 
-    // 6. External commercial series tracked explicitly for honest reporting
+    // 6. External commercial series tracked explicitly for honest reporting (manual upload only)
     for (const ser of COMMERCIAL_SERIES_BY_SUBJECT[sub.id] || []) {
       slots.push({
         id: `${sub.id}_${term}_ser_${ser}`,

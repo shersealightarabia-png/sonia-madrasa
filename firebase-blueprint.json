@@ -110,6 +110,27 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "targetSentence", "spokenText", "accuracyPercent", "createdAt"]
+    },
+    "CurriculumSyncStatus": {
+      "title": "CurriculumSyncStatus",
+      "description": "Tracks per-slot batch fetch/index status, literal failure reason, and last attempt timestamp for 2nd Prep curriculum.",
+      "type": "object",
+      "properties": {
+        "slotId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "term": { "type": "string", "enum": ["term1", "term2"] },
+        "fileType": { "type": "string", "enum": ["كتاب الوزارة", "مذكرة شرح", "مراجعة نهائية", "بنك أسئلة", "نموذج امتحان"] },
+        "series": { "type": "string", "maxLength": 80 },
+        "label": { "type": "string", "maxLength": 220 },
+        "status": { "type": "string", "enum": ["succeeded", "skipped", "missing"] },
+        "failureReason": { "type": "string", "maxLength": 600 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "fileSize": { "type": "string", "maxLength": 40 },
+        "lastAttemptAt": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slotId", "subjectId", "term", "fileType", "status", "lastAttemptAt", "ownerId", "updatedAt"]
     }
   },
   "firestore": {
@@ -136,6 +157,10 @@
     "/curriculum_files/{fileId}": {
       "schema": { "$ref": "#/entities/CurriculumFile" },
       "description": "Shared indexed curriculum library for 2nd Prep Government Arabic."
+    },
+    "/curriculum_sync_status/{slotKey}": {
+      "schema": { "$ref": "#/entities/CurriculumSyncStatus" },
+      "description": "Owner-only batch sync status (succeeded, missing, literal failure reason, lastAttemptAt) per curriculum slot."
     }
   }
 }

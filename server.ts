@@ -853,7 +853,7 @@ async function getOfficialMoeCandidateLinks(): Promise<{
 
 async function handleOwnerCurriculumFetch(req: express.Request, res: express.Response) {
   try {
-    const { slotId, subjectId, term, fileType, series, label, url: explicitUrl } = req.body || {};
+    const { slotId, subjectId, term, fileType, series, label, url: explicitUrl, skipSearch } = req.body || {};
     const subjectName = ALLOWED_SUBJECTS[String(subjectId || '')];
     if (!subjectName) {
       return res.status(400).json({
@@ -875,7 +875,7 @@ async function handleOwnerCurriculumFetch(req: express.Request, res: express.Res
       });
     }
 
-    // Copyrighted commercial books: never attempt bypass, mark clearly for manual owner upload
+    // Copyrighted commercial books: never search or bypass, mark clearly for manual owner upload
     if (COMMERCIAL_SERIES.has(cleanSeries)) {
       return res.json({
         status: 'missing',
@@ -897,51 +897,71 @@ async function handleOwnerCurriculumFetch(req: express.Request, res: express.Res
       addCandidate(explicitUrl.trim(), label || subjectName);
     }
 
+    // Official Ministry books use static fixed links from curriculum list — NEVER trigger Gemini search
+    const shouldUseSearch =
+      cleanSeries !== 'كتاب الوزارة' &&
+      !Boolean(skipSearch) &&
+      candidateSources.length === 0;
+
     let searchFailureReason = '';
-    if (candidateSources.length === 0 && ai && Date.now() >= geminiSearchCooldownUntil) {
-      const searchQuery =
-        cleanSeries === 'كتاب الوزارة'
-          ? `ابحث عن رابط PDF مباشر ورسمي من وزارة التربية والتعليم المصرية (moe.gov.eg أو elearning.moe.gov.eg أو ellibrary.moe.gov.eg) لـ "${cleanType} - ${subjectName} الصف الثاني الإعدادي ${termLabel} 2026/2027" عربي حكومي فقط (ممنوع لغات أو تجريبي أو خاص أو أزهري).`
-          : `ابحث عن رابط PDF مباشر مجاني ومفتوح لـ "${cleanType} ${subjectName} الصف الثاني الإعدادي ${termLabel} 2026/2027" تعليم حكومي عربي مصري فقط.`;
-
-      try {
-        const interaction = await ai.interactions.create({
-          model: 'gemini-helium',
-          input: searchQuery,
-          tools: [{ type: 'google_search' }],
-          store: false,
+    if (shouldUseSearch) {
+      if (Date.now() < geminiSearchCooldownUntil) {
+        const remainingSec = Math.max(1, Math.ceil((geminiSearchCooldownUntil - Date.now()) / 1000));
+        return res.status(429).json({
+          status: 'missing',
+          rateLimited: true,
+          code: 'QUOTA_429',
+          retryAfterSeconds: remainingSec,
+          reason: `HTTP 429 — فترة تهدئة البحث التلقائي المؤقت (${remainingSec} ثانية)`,
+          referenceUrls: [],
         });
+      }
 
-        for (const step of interaction.steps ?? []) {
-          if (step.type === 'model_output') {
-            for (const block of step.content ?? []) {
-              if (block.type === 'text') {
-                for (const ann of block.annotations ?? []) {
-                  if (ann.type === 'url_citation' && ann.url) {
-                    addCandidate(ann.url, ann.title || ann.url);
+      if (!ai) {
+        searchFailureReason = 'GEMINI_API_KEY غير مُعد على السيرفر للبحث التلقائي';
+      } else {
+        const searchQuery = `ابحث عن رابط PDF مباشر مجاني ومفتوح لـ "${cleanType} ${subjectName} الصف الثاني الإعدادي ${termLabel} 2026/2027" تعليم حكومي عربي مصري فقط.`;
+        try {
+          const interaction = await ai.interactions.create({
+            model: 'gemini-helium',
+            input: searchQuery,
+            tools: [{ type: 'google_search' }],
+            store: false,
+          });
+
+          for (const step of interaction.steps ?? []) {
+            if (step.type === 'model_output') {
+              for (const block of step.content ?? []) {
+                if (block.type === 'text') {
+                  for (const ann of block.annotations ?? []) {
+                    if (ann.type === 'url_citation' && ann.url) {
+                      addCandidate(ann.url, ann.title || ann.url);
+                    }
                   }
                 }
               }
             }
           }
-        }
-      } catch (searchErr: any) {
-        const errText = String(searchErr?.message || '');
-        const isQuota = errText.includes('429') || searchErr?.status === 429;
-        if (isQuota) {
-          geminiSearchCooldownUntil = Date.now() + 45_000;
-          searchFailureReason = 'HTTP 429 — تم تجاوز حد البحث المؤقت على الخادم';
-        } else {
+        } catch (searchErr: any) {
+          const errText = String(searchErr?.message || '');
+          const isQuota = errText.includes('429') || searchErr?.status === 429;
+          if (isQuota) {
+            geminiSearchCooldownUntil = Date.now() + 60_000;
+            return res.status(429).json({
+              status: 'missing',
+              rateLimited: true,
+              code: 'QUOTA_429',
+              retryAfterSeconds: 60,
+              reason: 'HTTP 429 — تم تجاوز حد البحث التلقائي المؤقت (فترة تهدئة 60 ثانية)',
+              referenceUrls: [],
+            });
+          }
           searchFailureReason = `خطأ في البحث: ${errText || 'SEARCH_ERROR'}`;
         }
       }
-    } else if (!ai && candidateSources.length === 0) {
-      searchFailureReason = 'GEMINI_API_KEY غير مُعد على السيرفر للبحث التلقائي';
-    } else if (Date.now() < geminiSearchCooldownUntil && candidateSources.length === 0) {
-      searchFailureReason = 'HTTP 429 — فترة تهدئة البحث التلقائي المؤقت';
     }
 
-    // For Ministry books, also scan official MOE portals for direct PDF links or probe the portal URL directly
+    // For Ministry books, use fixed static URL(s) + official MOE library link extraction (no Gemini Search)
     let moePortalError = '';
     if (cleanSeries === 'كتاب الوزارة') {
       const moe = await getOfficialMoeCandidateLinks();
@@ -994,6 +1014,17 @@ async function handleOwnerCurriculumFetch(req: express.Request, res: express.Res
           mimeType: 'application/pdf',
           pdfBase64: probe.pdfBase64,
           summaryNote: `تم الفحص والتحميل من: ${probe.finalUrl || candidate.url}`,
+          referenceUrls: orderedSources.slice(0, 2),
+        });
+      }
+      if (probe.status === 429) {
+        geminiSearchCooldownUntil = Math.max(geminiSearchCooldownUntil, Date.now() + 60_000);
+        return res.status(429).json({
+          status: 'missing',
+          rateLimited: true,
+          code: 'QUOTA_429',
+          retryAfterSeconds: 60,
+          reason: `HTTP 429 (${candidate.url})`,
           referenceUrls: orderedSources.slice(0, 2),
         });
       }

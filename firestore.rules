@@ -224,6 +224,30 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidCurriculumSyncStatus(data) {
+      return data.keys().hasAll([
+        'slotId', 'subjectId', 'term', 'fileType', 'status', 'lastAttemptAt', 'ownerId', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'slotId', 'subjectId', 'term', 'fileType', 'series', 'label',
+          'status', 'failureReason', 'fileName', 'fileSize',
+          'lastAttemptAt', 'ownerId', 'updatedAt'
+        ])
+        && data.slotId is string && data.slotId.size() >= 1 && data.slotId.size() <= 160
+        && isValidSubject(data.subjectId)
+        && data.term in ['term1', 'term2']
+        && data.fileType in ['كتاب الوزارة', 'مذكرة شرح', 'مراجعة نهائية', 'بنك أسئلة', 'نموذج امتحان']
+        && data.status in ['succeeded', 'skipped', 'missing']
+        && data.lastAttemptAt is string && data.lastAttemptAt.size() >= 1 && data.lastAttemptAt.size() <= 60
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && (!('series' in data) || (data.series is string && data.series.size() <= 80))
+        && (!('label' in data) || (data.label is string && data.label.size() <= 220))
+        && (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 600))
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 180))
+        && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 40))
+        && data.updatedAt is timestamp;
+    }
+
     // Student Profile & Private Subcollections
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -352,6 +376,26 @@ service cloud.firestore {
           'series', 'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath'
         ]);
       allow delete: if isValidId(fileId) && isAdmin();
+    }
+
+    // Curriculum Batch Sync Status (Strictly Owner-only tracking of succeeded/missing/reason/lastAttemptAt)
+    match /curriculum_sync_status/{slotKey} {
+      allow get: if isValidId(slotKey) && isAdmin();
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(slotKey) && isAdmin()
+        && isValidCurriculumSyncStatus(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(slotKey) && isAdmin()
+        && isValidCurriculumSyncStatus(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().slotId == existing().slotId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'subjectId', 'term', 'fileType', 'series', 'label',
+          'status', 'failureReason', 'fileName', 'fileSize',
+          'lastAttemptAt', 'updatedAt'
+        ]);
+      allow delete: if isValidId(slotKey) && isAdmin();
     }
   }
 }
