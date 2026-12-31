@@ -36,6 +36,7 @@ import {
 import {
   initializeAppCheck,
   ReCaptchaEnterpriseProvider,
+  getToken,
   type AppCheck,
 } from 'firebase/app-check';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -71,6 +72,22 @@ export function ensureFirebaseAppCheck(): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function checkAppCheckTokenStatus(): Promise<string> {
+  const ok = ensureFirebaseAppCheck();
+  if (!appCheckInstance || !ok) {
+    return 'App Check: تعذر تهيئة ReCaptcha Enterprise (مفتاح Site Key مفقود)';
+  }
+  try {
+    const tokenResult = await getToken(appCheckInstance, false);
+    if (tokenResult && tokenResult.token) {
+      return 'App Check: نجح الحصول على التوكن ✅';
+    }
+    return 'App Check: فشل الحصول على التوكن (فارغ)';
+  } catch (err: any) {
+    return `App Check خطأ: ${err?.message || err}`;
   }
 }
 

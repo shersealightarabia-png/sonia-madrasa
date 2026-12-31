@@ -50,6 +50,7 @@ import {
   connectFirebaseLiveSonia,
   type FirebaseLiveSessionHandle,
 } from '../lib/firebaseLiveClient';
+import { checkAppCheckTokenStatus } from '../lib/firebase';
 
 interface ClassroomProps {
   student: StudentProfile;
@@ -1068,8 +1069,16 @@ export const Classroom: React.FC<ClassroomProps> = ({
         }
       }
 
-      // TIER 2: Static Firebase Hosting Spark — direct Firebase AI Logic (gemini-4-live, voice Kore, App Check)
+      // TIER 2: Static Firebase Hosting Spark — direct Firebase AI Logic (gemini-2.0-flash-exp, voice Kore, App Check)
       if (!health.available && !isOffline && !isBreakRef.current) {
+        setVoiceDiagnostic('جاري التحقق من App Check والتوكن...');
+        try {
+          const appCheckStatus = await checkAppCheckTokenStatus();
+          setVoiceDiagnostic(appCheckStatus);
+        } catch (appCheckErr: any) {
+          setVoiceDiagnostic(`App Check خطأ: ${appCheckErr?.message || appCheckErr}`);
+        }
+
         setVoiceDiagnostic('جاري الاتصال بـ Firebase AI Logic (مباشر من المتصفح)...');
         try {
           const ctxText = buildCurriculumContext(curriculumFilesRef.current, subjectId);
@@ -1113,11 +1122,12 @@ export const Classroom: React.FC<ClassroomProps> = ({
                   'لتشغيل صوت كوري الطبيعي على رابط Firebase Spark: افتحي Firebase Console > AI Logic > Get started (Gemini Developer API).'
                 );
               }
-              fallbackFromLive(fresh.spokenText);
+              teardownLiveSession();
             },
             onClose: () => {
               if (!cancelled && mountedRef.current && voiceModeRef.current === 'live') {
-                fallbackFromLive(fresh.spokenText);
+                setVoiceDiagnostic('انقطع اتصال Firebase AI Logic المباشر.');
+                teardownLiveSession();
               }
             },
           });
@@ -1142,7 +1152,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
               'لتشغيل صوت كوري الطبيعي على رابط Firebase Spark: افتحي Firebase Console > AI Logic > Get started (Gemini Developer API).'
             );
           }
-          fallbackFromLive(fresh.spokenText);
+          teardownLiveSession();
         }
       }
 

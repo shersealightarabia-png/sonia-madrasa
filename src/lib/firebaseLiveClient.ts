@@ -134,9 +134,9 @@ export async function connectFirebaseLiveSonia(
   };
 
   const candidateModels = [
+    'gemini-2.0-flash-exp',
+    'gemini-2.0-flash',
     'gemini-live-2.5-flash-preview',
-    'gemini-4-live',
-    'gemini-3.8-live',
     'gemini-2.5-flash',
   ];
 
