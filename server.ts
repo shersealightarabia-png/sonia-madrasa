@@ -3,7 +3,15 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, LiveServerMessage, Modality, Type } from '@google/genai';
+import {
+  GoogleGenAI,
+  LiveServerMessage,
+  Modality,
+  Type,
+  ActivityHandling,
+  StartSensitivity,
+  EndSensitivity,
+} from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import dotenv from 'dotenv';
 
@@ -650,12 +658,30 @@ async function startServer() {
     let initialized = false;
     let closed = false;
 
+    const findLessonExcerpt = (sourceText: string, lessonQuery: string): string => {
+      const cleanQuery = lessonQuery.trim();
+      if (!sourceText || !cleanQuery) return '';
+      const words = cleanQuery.split(/\s+/).filter((w) => w.length >= 2);
+      const blocks = sourceText.split(/\n{2,}|(?=###\s)/).map((b) => b.trim()).filter(Boolean);
+      const scored = blocks
+        .map((block) => {
+          let score = block.includes(cleanQuery) ? 10 : 0;
+          for (const w of words) {
+            if (block.includes(w)) score += 2;
+          }
+          return { block, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score);
+      return scored.slice(0, 3).map((x) => x.block).join('\n\n').slice(0, 2200);
+    };
+
     const connectLiveSession = async (contextText: string) => {
       if (closed) return;
       try {
         const updateBoardTool = {
           name: 'update_whiteboard',
-          description: 'تحديث السبورة الذكية أمام الطالب بالنقاط والعنوان أثناء الشرح',
+          description: 'تحديث السبورة الذكية أمام الطالب بالنقاط والعنوان أثناء النقاش',
           parameters: {
             type: Type.OBJECT,
             properties: {
@@ -671,6 +697,25 @@ async function startServer() {
           },
         };
 
+        const switchLessonTool = {
+          name: 'switch_lesson',
+          description:
+            'الانتقال فوراً إلى درس آخر يطلبه الطالب بصوته أو كتابته في أي وقت حتى أثناء مقاطعة المعلمة (مثل: استني عايز درس النعت، افتحي درس المعرب والمبني).',
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              lessonTitle: { type: Type.STRING, description: 'اسم الدرس الذي طلبه الطالب' },
+              bullets: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '3 إلى 4 نقاط قصيرة ومرتبة لبدء النقاش في الدرس الجديد',
+              },
+              reason: { type: Type.STRING, description: 'ملخص قصير لطلب الطالب' },
+            },
+            required: ['lessonTitle'],
+          },
+        };
+
         session = await liveAi.live.connect({
           model: 'gemini-4-live',
           config: {
@@ -682,7 +727,17 @@ async function startServer() {
                 prebuiltVoiceConfig: { voiceName: 'Kore' },
               },
             },
-            tools: [{ functionDeclarations: [updateBoardTool] }],
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                disabled: false,
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                prefixPaddingMs: 120,
+                silenceDurationMs: 420,
+              },
+              activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+            },
+            tools: [{ functionDeclarations: [updateBoardTool, switchLessonTool] }],
             systemInstruction:
               buildSoniaSystemInstruction({
                 studentName,
@@ -690,7 +745,12 @@ async function startServer() {
                 curriculumContext: contextText,
                 secondStudentName: secondStudentName || undefined,
               }) +
-              '\n\nعند بداية الحصة، رحّبي بالطالب بإيجاز شديد ودافئ واسأليه عن الدرس الذي يريد البدء به، واستخدمي أداة update_whiteboard دائماً لكتابة 3 إلى 4 أسطر قصيرة وواضحة ومرتبة (كل سطر جملة واحدة مختصرة) تقرئينها بالترتيب نفسه أثناء حديثك.',
+              `\n\nقواعد النقاش المباشر (صارمة جداً):
+1) الحصة نقاش طبيعي مباشر بالعامية المصرية البسيطة، وليست أوامر أو محاضرة طويلة.
+2) ممنوع تكرار كلامك أبداً: لا تقولي نفس الترحيب أو نفس الجملة مرتين، ولا تعيدي الشرح بعد استدعاء update_whiteboard أو switch_lesson.
+3) عند بداية الحصة، حدّثي السبورة بـ update_whiteboard أولاً ثم رحّبي بالطالب مرة واحدة فقط بجملتين قصيرتين واسأليه عن الدرس الذي يريد مناقشته.
+4) إذا قاطعك الطالب في منتصف كلامك، توقفي فوراً واسمعي كلامه الجديد وردي عليه مباشرة ولا تكملي أو تعيدي كلامك القديم.
+5) إذا طلب الطالب درساً بصوته في أي وقت (مثل: "استني، عايز درس النعت")، استدعي switch_lesson فوراً باسم الدرس وانتقلي للنقاش فيه مباشرة.`,
           },
           callbacks: {
             onopen: () => {
@@ -718,19 +778,60 @@ async function startServer() {
               for (const call of message.toolCall?.functionCalls ?? []) {
                 if (call.name === 'update_whiteboard' && call.args) {
                   sendSafe({ type: 'board_update', args: call.args });
-                }
-                try {
-                  session?.sendToolResponse({
-                    functionResponses: [
-                      {
-                        id: call.id,
-                        name: call.name,
-                        response: { result: 'تم التحديث على السبورة بنجاح' },
-                      },
-                    ],
+                  try {
+                    session?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            result: 'تم تحديث السبورة بصمت. لا تكرري أي جملة أو ترحيب قلته بالفعل.',
+                          },
+                        },
+                      ],
+                    });
+                  } catch (toolErr) {
+                    console.error('sendToolResponse error:', toolErr);
+                  }
+                } else if (call.name === 'switch_lesson' && call.args) {
+                  const lessonTitle = String((call.args as any)?.lessonTitle || '').trim();
+                  const excerpt = findLessonExcerpt(curriculumContext, lessonTitle);
+                  sendSafe({
+                    type: 'switch_lesson',
+                    args: call.args,
+                    matchedExcerpt: excerpt || null,
                   });
-                } catch (toolErr) {
-                  console.error('sendToolResponse error:', toolErr);
+                  try {
+                    session?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            result: excerpt
+                              ? `تم فتح درس «${lessonTitle}». ابدئي النقاش فيه مباشرة دون تكرار الكلام السابق اعتماداً على النص التالي من المكتبة:\n${excerpt}`
+                              : `تم فتح درس «${lessonTitle}» على السبورة. ابدئي النقاش فيه بإيجاز طبيعي، ولو احتجتِ نص الكتاب نفسه اطلبي بلطف رفعه من المكتبة دون اختراع صفحات.`,
+                          },
+                        },
+                      ],
+                    });
+                  } catch (toolErr) {
+                    console.error('sendToolResponse error:', toolErr);
+                  }
+                } else {
+                  try {
+                    session?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: call.name,
+                          response: { result: 'تم.' },
+                        },
+                      ],
+                    });
+                  } catch (toolErr) {
+                    console.error('sendToolResponse error:', toolErr);
+                  }
                 }
               }
             },
@@ -754,11 +855,11 @@ async function startServer() {
           },
         });
 
-        // Immediately kick off Sonia's warm voice greeting + whiteboard sync
+        // Immediately kick off Sonia's warm voice greeting ONCE (board first, then 1 short greeting)
         if (session && !closed) {
           try {
             session.sendRealtimeInput({
-              text: `ابدئي الحصة الآن يا أستاذة سونيا بالترحيب بالطالب (${studentName}) في مادة (${subjectName}) بجملتين دافئتين بصوتك المصري، واسأليه عن الدرس الذي يريد البدء به، وحدثي السبورة فوراً باستخدام أداة update_whiteboard.`,
+              text: `ابدئي الآن: استدعي update_whiteboard مرة واحدة أولاً بعنوان بداية حصة ${subjectName}، ثم رحّبي بالطالب (${studentName}) مرة واحدة فقط بجملتين دافئتين واسأليه عن الدرس اللي حابب نبدأه. لا تكرري الترحيب أبداً.`,
             });
           } catch (greetErr) {
             console.error('Initial greeting trigger error:', greetErr);
@@ -803,6 +904,23 @@ async function startServer() {
                 secondStudentName: secondStudentName || undefined,
               }),
             });
+          }
+          return;
+        }
+        if (msg.type === 'lesson_context' && typeof msg.contextText === 'string') {
+          const extra = msg.contextText.trim().slice(0, 6000);
+          if (extra && !curriculumContext.includes(extra.slice(0, 120))) {
+            curriculumContext = `${extra}\n\n${curriculumContext}`.slice(0, 28000);
+            if (session?.sendContextUpdate) {
+              session.sendContextUpdate({
+                systemInstruction: buildSoniaSystemInstruction({
+                  studentName,
+                  subjectName,
+                  curriculumContext,
+                  secondStudentName: secondStudentName || undefined,
+                }),
+              });
+            }
           }
           return;
         }

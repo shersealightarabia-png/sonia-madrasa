@@ -12,6 +12,7 @@ import {
   Search,
   WifiOff,
   FileCheck2,
+  ExternalLink,
 } from 'lucide-react';
 import {
   StudentProfile,
@@ -37,12 +38,21 @@ import {
   pcm16Base64ToFloat32,
 } from '../lib/koreVoiceClient';
 import { getOrCreateOutputAudioContext, unlockAudioPlayback } from '../lib/audioUnlock';
+import {
+  MicAcquireResult,
+  MicFailureInfo,
+  buildMicFailureInfo,
+  isRunningInIframe,
+  requestMicStreamOnGesture,
+  stopMediaStreamSafely,
+} from '../lib/micPermission';
 
 interface ClassroomProps {
   student: StudentProfile;
   subjectId: SubjectId;
   curriculumFiles: CurriculumFileRecord[];
   initialLessonPage?: LessonPageContext | null;
+  micAcquirePromiseRef?: React.MutableRefObject<Promise<MicAcquireResult> | null>;
   onClearInitialLessonPage?: () => void;
   onExplainPage?: (lesson: LessonPageContext) => void;
   onSaveSessionReport?: (report: Omit<SessionReport, 'id' | 'createdAt' | 'savedInFirebase'>) => Promise<void>;
@@ -126,6 +136,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
   subjectId,
   curriculumFiles,
   initialLessonPage,
+  micAcquirePromiseRef,
   onClearInitialLessonPage,
   onExplainPage,
   onSaveSessionReport,
@@ -164,7 +175,13 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const [isBreak, setIsBreak] = useState(false);
   const [showOfflineSearch, setShowOfflineSearch] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string>('');
+  const [micFailure, setMicFailure] = useState<MicFailureInfo | null>(null);
   const [highlightInput, setHighlightInput] = useState(false);
+  const inIframe = useMemo(() => isRunningInIframe(), []);
+  const fullPageUrl = useMemo(
+    () => (typeof window !== 'undefined' ? window.location.href : ''),
+    []
+  );
   const [questionInput, setQuestionInput] = useState('');
   const [chatLog, setChatLog] = useState<ChatMessage[]>([
     {
@@ -211,6 +228,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speakSeqRef = useRef(0);
   const liveGreetingReceivedRef = useRef(false);
+  const liveActiveRef = useRef(false);
+  const didFallbackRef = useRef(false);
+  const hasSpokenGreetingRef = useRef(false);
   const curriculumFilesRef = useRef(curriculumFiles);
   const boardRef = useRef(board);
 
@@ -300,15 +320,14 @@ export const Classroom: React.FC<ClassroomProps> = ({
       liveMicCtxRef.current?.close();
     } catch {}
     liveMicCtxRef.current = null;
-    if (liveMicStreamRef.current) {
-      for (const track of liveMicStreamRef.current.getTracks()) {
-        try {
-          track.stop();
-        } catch {}
-      }
-      liveMicStreamRef.current = null;
-    }
+    // Note: keep liveMicStreamRef alive across subject switches when releasing nodes only
   }, []);
+
+  const releaseAllMicTracks = useCallback(() => {
+    stopLiveMicCapture();
+    stopMediaStreamSafely(liveMicStreamRef.current);
+    liveMicStreamRef.current = null;
+  }, [stopLiveMicCapture]);
 
   const teardownLiveSession = useCallback(() => {
     liveConnectedRef.current = false;
@@ -393,6 +412,11 @@ export const Classroom: React.FC<ClassroomProps> = ({
   // and silently falls back to browser speechSynthesis on static Spark hosting or failure.
   const speakArabic = useCallback(
     (text: string) => {
+      // Strictly forbid TTS / browser speechSynthesis whenever Live WS owns audio!
+      if (voiceModeRef.current === 'live' || liveActiveRef.current) {
+        return;
+      }
+
       const seq = ++speakSeqRef.current;
       stopKoreTtsClip();
       stopBrowserTts();
@@ -402,6 +426,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
         controllerRef.current?.notifyTeacherSpeakingEnd();
         return;
       }
+
+      hasSpokenGreetingRef.current = true;
 
       const clean = text.replace(/\s+/g, ' ').trim();
       if (!clean) {
@@ -467,6 +493,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       createRecognition: () => new recognitionCtor(),
       onTranscript: (finalText) => {
         setVoiceNotice('');
+        setMicFailure(null);
         setHighlightInput(false);
         handleStudentTurnRef.current(finalText, 'voice');
       },
@@ -474,10 +501,18 @@ export const Classroom: React.FC<ClassroomProps> = ({
       onStatusChange: (status) => {
         if (voiceModeRef.current !== 'live') setCallStatus(status);
       },
-      onPermissionDenied: () => {
-        setVoiceNotice('إذن الميكروفون مرفوض — اسمح به من المتصفح أو اكتب سؤالك في المربع بالأسفل.');
-        setHighlightInput(true);
-        window.setTimeout(() => inputRef.current?.focus(), 100);
+      onPermissionDenied: (errorCode) => {
+        void (async () => {
+          const info = await buildMicFailureInfo({
+            name: errorCode || 'not-allowed',
+            message: 'SpeechRecognition permission rejected',
+          });
+          if (!mountedRef.current) return;
+          setMicFailure(info);
+          setVoiceNotice(info.shortMessage);
+          setHighlightInput(true);
+          window.setTimeout(() => inputRef.current?.focus(), 100);
+        })();
       },
       restartDelayMs: 450,
       afterSpeakDelayMs: 380,
@@ -504,9 +539,18 @@ export const Classroom: React.FC<ClassroomProps> = ({
         setInterimText('');
       }
       setChatLog((prev) => {
-        const last = prev[prev.length - 1];
+        // Replace initial placeholder bubble when Live WS emits Sonia's actual first spoken words
+        const cleanedPrev =
+          sender === 'sonia' && prev.length === 1 && prev[0].id.startsWith('init_')
+            ? []
+            : prev;
+        const last = cleanedPrev[cleanedPrev.length - 1];
         if (last && last.sender === sender && last.streaming) {
-          const next = prev.slice(0, -1);
+          // Guard against exact duplicate chunk echo
+          if (last.text.trim() && last.text.trim().endsWith(piece.trim()) && piece.trim().length > 8) {
+            return cleanedPrev;
+          }
+          const next = cleanedPrev.slice(0, -1);
           next.push({
             ...last,
             text: `${last.text}${last.text.endsWith(' ') || piece.startsWith(' ') ? '' : ' '}${piece}`.trim(),
@@ -514,7 +558,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
           return next;
         }
         return [
-          ...prev.slice(-14),
+          ...cleanedPrev.slice(-14),
           {
             id: `${sender}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             sender,
@@ -594,20 +638,44 @@ export const Classroom: React.FC<ClassroomProps> = ({
     }
   }, []);
 
+  const consumeGestureMicResult = useCallback(async (): Promise<MicAcquireResult> => {
+    const existing = liveMicStreamRef.current;
+    if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live')) {
+      return { stream: existing, error: null };
+    }
+    const pending = micAcquirePromiseRef?.current;
+    if (pending) {
+      if (micAcquirePromiseRef) micAcquirePromiseRef.current = null;
+      return await pending;
+    }
+    return await requestMicStreamOnGesture();
+  }, [micAcquirePromiseRef]);
+
   const startLiveMicCapture = useCallback(async () => {
-    if (liveMicStreamRef.current || !navigator.mediaDevices?.getUserMedia) return;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      if (!mountedRef.current || voiceModeRef.current !== 'live') {
-        stream.getTracks().forEach((t) => t.stop());
+      const result = await consumeGestureMicResult();
+      if (!mountedRef.current) {
+        if (result.stream && result.stream !== liveMicStreamRef.current) {
+          stopMediaStreamSafely(result.stream);
+        }
         return;
       }
+      if (!result.stream) {
+        const info =
+          result.error ||
+          (await buildMicFailureInfo({ name: 'NotAllowedError', message: 'No mic stream returned' }));
+        setCallStatus('denied');
+        setMicFailure(info);
+        setVoiceNotice(info.shortMessage);
+        setHighlightInput(true);
+        return;
+      }
+      if (voiceModeRef.current !== 'live') {
+        liveMicStreamRef.current = result.stream;
+        return;
+      }
+
+      const stream = result.stream;
       liveMicStreamRef.current = stream;
 
       const AudioCtx =
@@ -615,16 +683,21 @@ export const Classroom: React.FC<ClassroomProps> = ({
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
       liveMicCtxRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
       const source = ctx.createMediaStreamSource(stream);
       const processor = ctx.createScriptProcessor(2048, 1, 1);
       liveMicNodeRef.current = processor;
 
       processor.onaudioprocess = (ev) => {
+        // FULL-DUPLEX: Keep mic streaming continuously EVEN while Sonia is speaking!
+        // Hardware echoCancellation + Gemini Live START_OF_ACTIVITY_INTERRUPTS enable real barge-in
+        // without Sonia hearing or interrupting herself.
         if (
           voiceModeRef.current !== 'live' ||
           !liveConnectedRef.current ||
-          isBreakRef.current ||
-          liveSpeakingRef.current
+          isBreakRef.current
         ) {
           return;
         }
@@ -648,27 +721,35 @@ export const Classroom: React.FC<ClassroomProps> = ({
       if (!liveSpeakingRef.current && !isBreakRef.current) {
         setCallStatus('listening');
       }
+      setMicFailure(null);
       setVoiceNotice('');
       setHighlightInput(false);
-    } catch {
-      // Mic denied or unavailable: keep Live WS open for text input & let student type
+    } catch (err) {
+      const info = await buildMicFailureInfo(err);
       setCallStatus('denied');
-      setVoiceNotice('إذن الميكروفون مرفوض — اسمح به من المتصفح أو اكتب سؤالك في المربع بالأسفل.');
+      setMicFailure(info);
+      setVoiceNotice(info.shortMessage);
       setHighlightInput(true);
     }
-  }, []);
+  }, [consumeGestureMicResult]);
 
   const fallbackFromLive = useCallback(
     (greetingText?: string) => {
+      if (didFallbackRef.current) return;
+      didFallbackRef.current = true;
+      liveActiveRef.current = false;
       teardownLiveSession();
+      // Release raw MediaStream so SpeechRecognition can take exclusive ownership of mic
+      releaseAllMicTracks();
       const nextMode: VoiceMode = backendTtsAvailableRef.current ? 'tts' : 'local';
       voiceModeRef.current = nextMode;
       ensureHandsFreeController();
-      if (greetingText && !liveGreetingReceivedRef.current) {
+      // Never repeat greeting if Live or TTS already spoke it
+      if (greetingText && !liveGreetingReceivedRef.current && !hasSpokenGreetingRef.current) {
         speakArabic(greetingText);
       }
     },
-    [ensureHandsFreeController, speakArabic, teardownLiveSession]
+    [ensureHandsFreeController, releaseAllMicTracks, speakArabic, teardownLiveSession]
   );
 
   // Build & save real Lesson Report into Firestore + localStorage for Parent
@@ -712,6 +793,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
     stopSpeech();
     stopHandsFreeController();
     teardownLiveSession();
+    releaseAllMicTracks();
     await saveLessonReportNow(false);
     onBack();
   };
@@ -735,6 +817,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
     stopSpeech();
     teardownLiveSession();
     liveGreetingReceivedRef.current = false;
+    liveActiveRef.current = false;
+    didFallbackRef.current = false;
+    hasSpokenGreetingRef.current = false;
 
     const fresh = buildInitialLocalLesson({
       studentName: student.name,
@@ -758,10 +843,31 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       backendTtsAvailableRef.current = health.available && health.geminiConfigured;
 
+      // Check gesture-acquired mic result early if we won't use live WS, so real error surfaces immediately
+      let localMicFailed = false;
+      if (!health.available || !health.liveConfigured) {
+        const micRes = await consumeGestureMicResult();
+        if (cancelled || !mountedRef.current) {
+          if (micRes.stream) stopMediaStreamSafely(micRes.stream);
+          return;
+        }
+        if (micRes.stream) {
+          // Release raw MediaStream before browser SpeechRecognition takes the mic
+          stopMediaStreamSafely(micRes.stream);
+          liveMicStreamRef.current = null;
+        } else if (micRes.error) {
+          localMicFailed = true;
+          setCallStatus('denied');
+          setMicFailure(micRes.error);
+          setVoiceNotice(micRes.error.shortMessage);
+          setHighlightInput(true);
+        }
+      }
+
       // Case 1: Static Firebase Hosting Spark (no server.ts) or offline → pure local hands-free voice
       if (!health.available || (!health.liveConfigured && !health.geminiConfigured)) {
         voiceModeRef.current = 'local';
-        ensureHandsFreeController();
+        if (!localMicFailed) ensureHandsFreeController();
         if (!isBreakRef.current) {
           speakArabic(fresh.spokenText);
         }
@@ -804,8 +910,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
               if (msg.type === 'status' && msg.status === 'connected') {
                 window.clearTimeout(connectWatchdog);
                 liveConnectedRef.current = true;
+                liveActiveRef.current = true;
                 voiceModeRef.current = 'live';
-                // Release browser SpeechRecognition so live mic stream owns the microphone cleanly
+                // Guarantee single voice path: cancel any local/TTS playback immediately!
                 stopHandsFreeController();
                 stopKoreTtsClip();
                 stopBrowserTts();
@@ -813,12 +920,22 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 return;
               }
               if (msg.type === 'input_transcript' && msg.text) {
+                // Instant client-side barge-in: cut Sonia's remaining audio the moment student speech arrives!
+                if (liveSpeakingRef.current || liveActiveSourcesRef.current.size > 0) {
+                  clearLiveAudioQueue();
+                  liveTurnCompleteRef.current = true;
+                  setIsSpeaking(false);
+                  if (!isBreakRef.current) {
+                    setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+                  }
+                }
                 sealLiveTranscripts('sonia');
                 appendLiveTranscript('student', String(msg.text));
                 return;
               }
               if (msg.type === 'output_transcript' && msg.text) {
                 liveGreetingReceivedRef.current = true;
+                hasSpokenGreetingRef.current = true;
                 liveTurnCompleteRef.current = false;
                 sealLiveTranscripts('student');
                 appendLiveTranscript('sonia', String(msg.text));
@@ -826,8 +943,55 @@ export const Classroom: React.FC<ClassroomProps> = ({
               }
               if (msg.type === 'audio' && msg.data) {
                 liveGreetingReceivedRef.current = true;
+                hasSpokenGreetingRef.current = true;
                 liveTurnCompleteRef.current = false;
                 scheduleLivePcmChunk(String(msg.data));
+                return;
+              }
+              if (msg.type === 'switch_lesson' && msg.args) {
+                const args = msg.args;
+                const requestedLesson = String(args.lessonTitle || '').trim();
+                const matchedExcerpt = typeof msg.matchedExcerpt === 'string' ? msg.matchedExcerpt.trim() : '';
+                const localMatch = generateLocalTutorReply({
+                  studentName: student.name,
+                  subjectId,
+                  userText: requestedLesson,
+                  curriculumFiles: curriculumFilesRef.current,
+                  currentCursor: 0,
+                  currentBoard: boardRef.current,
+                });
+                const argBullets = Array.isArray(args.bullets)
+                  ? args.bullets.map((b: unknown) => String(b || '').trim()).filter(Boolean)
+                  : [];
+                const bulletsToShow =
+                  argBullets.length > 0
+                    ? argBullets
+                    : matchedExcerpt
+                      ? splitPageIntoLines(matchedExcerpt, 5)
+                      : localMatch.board.bullets;
+                setBoard({
+                  title: requestedLesson || localMatch.board.title,
+                  subtitle: `${subject.name} • انتقال صوتي مباشر مع الأستاذة سونيا`,
+                  bullets: bulletsToShow.length > 0 ? bulletsToShow : [`بدء نقاش درس: ${requestedLesson}`],
+                  sourceNote: matchedExcerpt
+                    ? `${subject.name} • من الملفات المفهرسة`
+                    : localMatch.board.sourceNote || `${subject.name} • نقاش مباشر`,
+                  inCurriculum: Boolean(matchedExcerpt || localMatch.board.inCurriculum),
+                });
+                setRevealedCount(Math.max(1, bulletsToShow.length));
+                setActiveLineIndex(0);
+                setActiveWordIndex(0);
+                if (localMatch.board.inCurriculum && ws.readyState === WebSocket.OPEN) {
+                  try {
+                    ws.send(
+                      JSON.stringify({
+                        type: 'lesson_context',
+                        lessonTitle: requestedLesson,
+                        contextText: localMatch.board.bullets.join('\n'),
+                      })
+                    );
+                  } catch {}
+                }
                 return;
               }
               if (msg.type === 'board_update' && msg.args) {
@@ -850,7 +1014,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 return;
               }
               if (msg.type === 'interrupted') {
+                // Server confirmed barge-in: drop remaining queued audio immediately!
                 clearLiveAudioQueue();
+                liveTurnCompleteRef.current = true;
                 sealLiveTranscripts('sonia');
                 setIsSpeaking(false);
                 if (voiceModeRef.current === 'live' && !isBreakRef.current) {
@@ -899,7 +1065,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       // Case 3: POST /api/sonia-tts (Kore) + hands-free SpeechRecognition
       voiceModeRef.current = 'tts';
-      ensureHandsFreeController();
+      if (!localMicFailed) ensureHandsFreeController();
       if (!isBreakRef.current) {
         speakArabic(fresh.spokenText);
       }
@@ -916,6 +1082,13 @@ export const Classroom: React.FC<ClassroomProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subjectId]);
+
+  // Release hardware microphone tracks strictly when leaving/unmounting Classroom
+  useEffect(() => {
+    return () => {
+      releaseAllMicTracks();
+    };
+  }, [releaseAllMicTracks]);
 
   // Progressive line/word highlight while Sonia is speaking
   useEffect(() => {
@@ -1000,8 +1173,10 @@ export const Classroom: React.FC<ClassroomProps> = ({
       setHighlightInput(false);
       questionsAskedRef.current.push(cleaned);
 
-      // In live Kore WS mode, send typed text straight to الأستاذة سونيا!
+      // In live Kore WS mode, stop Sonia immediately and send message straight to her!
       if (voiceModeRef.current === 'live' && liveWsRef.current?.readyState === WebSocket.OPEN) {
+        clearLiveAudioQueue();
+        setIsSpeaking(false);
         sealLiveTranscripts();
         setChatLog((prev) => [
           ...prev.slice(-14),
@@ -1380,9 +1555,27 @@ export const Classroom: React.FC<ClassroomProps> = ({
               </div>
 
               {voiceNotice && (
-                <p className="text-[9.5px] font-bold text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2 py-0.5 truncate">
-                  {voiceNotice}
-                </p>
+                <div className="text-[9.5px] font-bold text-amber-950 bg-amber-50 border border-amber-300 rounded-xl px-2.5 py-1.5 space-y-1">
+                  <p className="leading-snug">{voiceNotice}</p>
+                  {micFailure && (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="text-[8.5px] font-extrabold text-amber-800/90" dir="ltr">
+                        code={micFailure.code} • perm={micFailure.permissionState} • iframe={String(micFailure.inIframe)} • policy={String(micFailure.policyAllowsMic)}
+                      </span>
+                      {(micFailure.blockedByFrame || inIframe) && fullPageUrl && (
+                        <a
+                          href={fullPageUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-full bg-[#0d254c] border border-[#e6c257] text-[#fbf0be] px-2.5 py-0.5 text-[9.5px] font-black hover:brightness-110 transition"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>افتح الحصة في صفحة كاملة</span>
+                        </a>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
 
               <form

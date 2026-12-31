@@ -19,7 +19,7 @@ export interface HandsFreeControllerOptions {
   onTranscript: (finalText: string) => void;
   onInterim?: (interimText: string) => void;
   onStatusChange: (status: CallStatus) => void;
-  onPermissionDenied?: () => void;
+  onPermissionDenied?: (errorCode?: string) => void;
   restartDelayMs?: number;
   afterSpeakDelayMs?: number;
   setTimeoutFn?: (cb: () => void, ms: number) => any;
@@ -146,7 +146,7 @@ export function createHandsFreeVoiceController(opts: HandsFreeControllerOptions)
           clearRestartTimer();
           destroyCurrentRec();
           opts.onStatusChange('denied');
-          opts.onPermissionDenied?.();
+          opts.onPermissionDenied?.(code);
           return;
         }
         if (code === 'aborted') {

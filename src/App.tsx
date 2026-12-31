@@ -18,6 +18,7 @@ import {
 import { createInitialProgress, getSubjectById } from './data/curriculumData';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { unlockAudioPlayback } from './lib/audioUnlock';
+import { MicAcquireResult, requestMicStreamOnGesture } from './lib/micPermission';
 import { loadOfflineFiles, syncOfflineFiles } from './lib/offlineSearchDB';
 import {
   saveAnswerLocally,
@@ -163,6 +164,13 @@ export default function App() {
   const [selectedSubjectId, setSelectedSubjectId] = useState<SubjectId>('arabic');
   const [activeLessonPage, setActiveLessonPage] = useState<LessonPageContext | null>(null);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const micAcquirePromiseRef = React.useRef<Promise<MicAcquireResult> | null>(null);
+
+  // Trigger getUserMedia + audio unlock synchronously inside the click gesture entering Classroom
+  const prepareMicForClassroom = useCallback(() => {
+    void unlockAudioPlayback();
+    micAcquirePromiseRef.current = requestMicStreamOnGesture();
+  }, []);
 
   // Persist local cache cleanly
   useEffect(() => {
@@ -592,7 +600,7 @@ export default function App() {
       return;
     }
     if (target === 'classroom') {
-      void unlockAudioPlayback();
+      prepareMicForClassroom();
       navigateTo('classroom');
       return;
     }
@@ -613,7 +621,7 @@ export default function App() {
 
   const handleStartLocal = (studentName: string) => {
     setAuthError(null);
-    void unlockAudioPlayback();
+    prepareMicForClassroom();
     if (student && student.name === studentName) {
       navigateTo('classroom');
       return;
@@ -1252,6 +1260,7 @@ export default function App() {
           subjectId={selectedSubjectId}
           curriculumFiles={curriculumFiles}
           initialLessonPage={activeLessonPage}
+          micAcquirePromiseRef={micAcquirePromiseRef}
           onClearInitialLessonPage={() => setActiveLessonPage(null)}
           onExplainPage={(lesson) => {
             void unlockAudioPlayback();
@@ -1283,7 +1292,7 @@ export default function App() {
             curriculumFiles={curriculumFiles}
             onBack={goBack}
             onOpenSubject={(subId) => {
-              void unlockAudioPlayback();
+              prepareMicForClassroom();
               setSelectedSubjectId(subId);
               navigateTo('classroom');
             }}
@@ -1316,7 +1325,7 @@ export default function App() {
             }}
             onUpdateProfile={handleUpdateProfile}
             onOpenSubject={(subId) => {
-              void unlockAudioPlayback();
+              prepareMicForClassroom();
               setSelectedSubjectId(subId);
               navigateTo('classroom');
             }}
@@ -1350,7 +1359,7 @@ export default function App() {
             onSelectSubject={(id, enterClass) => {
               setSelectedSubjectId(id);
               if (enterClass) {
-                void unlockAudioPlayback();
+                prepareMicForClassroom();
                 navigateTo('classroom');
               }
             }}
@@ -1365,7 +1374,7 @@ export default function App() {
             onInstallPWA={handleInstallClick}
             onSignOut={handleSignOut}
             onExplainPage={(lesson) => {
-              void unlockAudioPlayback();
+              prepareMicForClassroom();
               setSelectedSubjectId(lesson.subjectId);
               setActiveLessonPage(lesson);
               navigateTo('classroom');
