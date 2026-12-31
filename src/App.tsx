@@ -734,13 +734,17 @@ export default function App() {
 
   const handleAddCurriculumFile = async (
     data: Omit<CurriculumFileRecord, 'id' | 'ownerId' | 'createdAt' | 'downloadUrl' | 'storagePath' | 'savedInFirebase'>,
-    rawFile: File | null
+    rawFile: File | null,
+    fallbackDownloadUrl?: string
   ): Promise<AddCurriculumFileResult> => {
     if (!isOwner) {
       throw new Error('هذه الميزة متاحة لحساب المالك فقط (soniaalmodaresa@gmail.com).');
     }
     const fileId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    let downloadUrl = '#';
+    let downloadUrl =
+      fallbackDownloadUrl && /^https?:\/\//i.test(fallbackDownloadUrl)
+        ? fallbackDownloadUrl.slice(0, 1000)
+        : '#';
     let storagePath = '';
     let savedInFirebase = false;
     let storageUploaded = false;

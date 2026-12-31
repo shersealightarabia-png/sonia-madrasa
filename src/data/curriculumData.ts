@@ -328,6 +328,16 @@ export const CURRICULUM_PLAN_SLOTS: CurriculumPlanSlot[] = GOVERNMENT_SUBJECTS.f
   return slots;
 });
 
+export const COMMERCIAL_SERIES_SET = new Set<string>([
+  'الأستاذ',
+  'الامتحان',
+  'المعاصر',
+  'الأضواء',
+  'الشاطر',
+  'المتفوق',
+  'الإنقاذ',
+]);
+
 export function getSlotDedupeKey(slot: {
   subjectId: SubjectId;
   term: 'term1' | 'term2';
@@ -335,6 +345,31 @@ export function getSlotDedupeKey(slot: {
   series: string;
 }): string {
   return `${slot.subjectId}::${slot.term}::${slot.fileType.trim()}::${slot.series.trim()}`;
+}
+
+export function isSlotFulfilled(
+  slot: CurriculumPlanSlot,
+  files: Array<{
+    subjectId: SubjectId;
+    term: 'term1' | 'term2';
+    fileType: string;
+    series: string;
+  }>
+): boolean {
+  const targetKey = getSlotDedupeKey(slot);
+  return files.some((f) => {
+    if (getSlotDedupeKey(f) === targetKey) return true;
+    if (
+      !COMMERCIAL_SERIES_SET.has(slot.series.trim()) &&
+      !COMMERCIAL_SERIES_SET.has((f.series || '').trim()) &&
+      f.subjectId === slot.subjectId &&
+      f.term === slot.term &&
+      f.fileType.trim() === slot.fileType.trim()
+    ) {
+      return true;
+    }
+    return false;
+  });
 }
 
 export function createInitialProgress(): Record<SubjectId, SubjectProgress> {

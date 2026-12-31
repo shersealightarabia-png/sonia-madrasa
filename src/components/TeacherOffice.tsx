@@ -48,7 +48,9 @@ import {
   CURRICULUM_PLAN_SLOTS,
   CurriculumPlanSlot,
   PRONUNCIATION_SENTENCES,
+  COMMERCIAL_SERIES_SET,
   getSubjectById,
+  isSlotFulfilled,
 } from '../data/curriculumData';
 import { BatchCurriculumDownloader, AddCurriculumFileResult } from './BatchCurriculumDownloader';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
@@ -87,7 +89,8 @@ interface TeacherOfficeProps {
   onUpdateSecondStudent: (name: string) => Promise<void>;
   onAddCurriculumFile: (
     data: Omit<CurriculumFileRecord, 'id' | 'ownerId' | 'createdAt' | 'downloadUrl' | 'storagePath' | 'savedInFirebase'>,
-    rawFile: File | null
+    rawFile: File | null,
+    fallbackDownloadUrl?: string
   ) => Promise<AddCurriculumFileResult | void>;
   onDeleteCurriculumFile: (file: CurriculumFileRecord) => Promise<void>;
   onSaveQuizAttempt: (attempt: Omit<QuizAttempt, 'id' | 'createdAt'>) => Promise<void>;
@@ -775,9 +778,8 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
               <h3 className="text-sm font-black text-[#0d254c]">متابعة الملفات (المرفوع والناقص)</h3>
               <div className="space-y-1.5 max-h-[320px] overflow-y-auto pr-0.5">
                 {CURRICULUM_PLAN_SLOTS.map((slot) => {
-                  const found = curriculumFiles.some(
-                    (f) => f.subjectId === slot.subjectId && f.term === slot.term && f.fileType === slot.fileType
-                  );
+                  const found = isSlotFulfilled(slot, curriculumFiles);
+                  const isCommercialManual = COMMERCIAL_SERIES_SET.has(slot.series);
                   return (
                     <div
                       key={slot.id}
@@ -793,7 +795,10 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                         ) : (
                           <Clock className="w-4 h-4 text-amber-600 shrink-0" />
                         )}
-                        <span className="font-bold truncate">{slot.label}</span>
+                        <span className="font-bold truncate">
+                          {slot.label}
+                          {!found && isCommercialManual ? ' (رفع يدوي)' : ''}
+                        </span>
                       </div>
                       {!found && (
                         <button
@@ -802,6 +807,9 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                             setLibSubject(slot.subjectId);
                             setLibTerm(slot.term);
                             setLibType(slot.fileType);
+                            setLibSeries(slot.series);
+                            setLibUnit(slot.unit);
+                            setLibLesson(slot.lesson);
                             setLibTitle(slot.label);
                             setActiveTab('library');
                           }}
@@ -883,7 +891,13 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 </select>
                 <select
                   value={libType}
-                  onChange={(e) => setLibType(e.target.value as CurriculumFileType)}
+                  onChange={(e) => {
+                    const nextType = e.target.value as CurriculumFileType;
+                    setLibType(nextType);
+                    if (!COMMERCIAL_SERIES_SET.has(libSeries)) {
+                      setLibSeries(nextType === 'كتاب الوزارة' ? 'كتاب الوزارة' : 'مذكرات المدرسين');
+                    }
+                  }}
                   className="rounded-xl border border-slate-300 bg-white px-2.5 py-2.5 text-xs font-bold text-[#0d254c]"
                 >
                   {FILE_TYPES.map((t) => (

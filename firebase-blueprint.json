@@ -131,6 +131,93 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["slotId", "subjectId", "term", "fileType", "status", "lastAttemptAt", "ownerId", "updatedAt"]
+    },
+    "CurriculumSource": {
+      "title": "CurriculumSource",
+      "description": "Public Egyptian educational portal source scanned up to depth 2 by the background engine.",
+      "type": "object",
+      "properties": {
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "baseUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "scanning", "completed", "error"] },
+        "pagesScanned": { "type": "integer" },
+        "pdfLinksFound": { "type": "integer" },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "lastCrawledAt": { "type": "string", "maxLength": 60 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sourceId", "name", "baseUrl", "status", "pagesScanned", "pdfLinksFound", "ownerId", "updatedAt"]
+    },
+    "CurriculumPdfLink": {
+      "title": "CurriculumPdfLink",
+      "description": "Catalog of discovered public PDF URLs with inferred subject/term/type and confidence matching status.",
+      "type": "object",
+      "properties": {
+        "linkId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "url": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "fileName": { "type": "string", "maxLength": 220 },
+        "expectedSubject": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict", "unknown"] },
+        "expectedTerm": { "type": "string", "enum": ["term1", "term2", "unknown"] },
+        "expectedFileType": { "type": "string", "enum": ["كتاب الوزارة", "مذكرة شرح", "مراجعة نهائية", "بنك أسئلة", "نموذج امتحان", "unknown"] },
+        "year": { "type": "string", "maxLength": 40 },
+        "sourceName": { "type": "string", "maxLength": 140 },
+        "confidence": { "type": "integer" },
+        "matchedSlotId": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["discovered", "matched_high", "matched_medium", "unmatched", "probed_ok", "probed_failed", "uploaded", "rejected"] },
+        "failureReason": { "type": "string", "maxLength": 500 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["linkId", "url", "expectedSubject", "expectedTerm", "expectedFileType", "confidence", "status", "ownerId", "updatedAt"]
+    },
+    "CurriculumEngineJob": {
+      "title": "CurriculumEngineJob",
+      "description": "Persistent background crawler/matcher/uploader job queue state and overall engine metrics.",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["engine_state", "verify_job", "search_job"] },
+        "status": { "type": "string", "enum": ["running", "stopped", "cooldown", "idle", "queued", "verifying", "done", "failed", "needs_review"] },
+        "currentStep": { "type": "string", "maxLength": 300 },
+        "slotId": { "type": "string", "maxLength": 160 },
+        "sourceUrl": { "type": "string", "maxLength": 1000 },
+        "confidence": { "type": "integer" },
+        "failureReason": { "type": "string", "maxLength": 500 },
+        "lastRunAt": { "type": "string", "maxLength": 60 },
+        "sourcesScanned": { "type": "integer" },
+        "linksCollected": { "type": "integer" },
+        "highMatchesCount": { "type": "integer" },
+        "mediumReviewCount": { "type": "integer" },
+        "uploadedCount": { "type": "integer" },
+        "remainingCount": { "type": "integer" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jobId", "kind", "status", "currentStep", "ownerId", "updatedAt"]
+    },
+    "CurriculumMatchReview": {
+      "title": "CurriculumMatchReview",
+      "description": "Medium-confidence PDF matches awaiting owner accept/reject confirmation.",
+      "type": "object",
+      "properties": {
+        "reviewId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slotId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "term": { "type": "string", "enum": ["term1", "term2"] },
+        "fileType": { "type": "string", "enum": ["كتاب الوزارة", "مذكرة شرح", "مراجعة نهائية", "بنك أسئلة", "نموذج امتحان"] },
+        "slotLabel": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "candidateUrl": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "candidateTitle": { "type": "string", "maxLength": 240 },
+        "sourceName": { "type": "string", "maxLength": 140 },
+        "confidence": { "type": "integer" },
+        "decision": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+        "failureReason": { "type": "string", "maxLength": 500 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reviewId", "slotId", "subjectId", "term", "fileType", "slotLabel", "candidateUrl", "confidence", "decision", "ownerId", "updatedAt"]
     }
   },
   "firestore": {
@@ -161,6 +248,22 @@
     "/curriculum_sync_status/{slotKey}": {
       "schema": { "$ref": "#/entities/CurriculumSyncStatus" },
       "description": "Owner-only batch sync status (succeeded, missing, literal failure reason, lastAttemptAt) per curriculum slot."
+    },
+    "/curriculum_sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/CurriculumSource" },
+      "description": "Owner-only crawled open Egyptian educational sources map."
+    },
+    "/curriculum_pdf_links/{linkId}": {
+      "schema": { "$ref": "#/entities/CurriculumPdfLink" },
+      "description": "Owner-only catalog of discovered PDF links and smart Arabic match metadata."
+    },
+    "/curriculum_engine_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/CurriculumEngineJob" },
+      "description": "Owner-only background engine state and delta job queue."
+    },
+    "/curriculum_match_reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/CurriculumMatchReview" },
+      "description": "Owner-only medium-confidence match review queue (accept/reject)."
     }
   }
 }

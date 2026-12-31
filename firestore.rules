@@ -248,6 +248,104 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCurriculumSource(data) {
+      return data.keys().hasAll([
+        'sourceId', 'name', 'baseUrl', 'status', 'pagesScanned', 'pdfLinksFound', 'ownerId', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'sourceId', 'name', 'baseUrl', 'status', 'pagesScanned', 'pdfLinksFound',
+          'lastError', 'lastCrawledAt', 'ownerId', 'updatedAt'
+        ])
+        && isValidId(data.sourceId) && data.sourceId.size() <= 80
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.baseUrl is string && data.baseUrl.size() >= 1 && data.baseUrl.size() <= 500
+        && data.status in ['pending', 'scanning', 'completed', 'error']
+        && data.pagesScanned is int && data.pagesScanned >= 0 && data.pagesScanned <= 10000
+        && data.pdfLinksFound is int && data.pdfLinksFound >= 0 && data.pdfLinksFound <= 50000
+        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500))
+        && (!('lastCrawledAt' in data) || (data.lastCrawledAt is string && data.lastCrawledAt.size() <= 60))
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCurriculumPdfLink(data) {
+      return data.keys().hasAll([
+        'linkId', 'url', 'expectedSubject', 'expectedTerm', 'expectedFileType',
+        'confidence', 'status', 'ownerId', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'linkId', 'url', 'fileName', 'expectedSubject', 'expectedTerm', 'expectedFileType',
+          'year', 'sourceName', 'confidence', 'matchedSlotId', 'status', 'failureReason',
+          'ownerId', 'updatedAt'
+        ])
+        && isValidId(data.linkId)
+        && data.url is string && data.url.size() >= 1 && data.url.size() <= 1000
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 220))
+        && data.expectedSubject in ['arabic', 'math', 'science', 'social', 'english', 'religion', 'art', 'ict', 'unknown']
+        && data.expectedTerm in ['term1', 'term2', 'unknown']
+        && data.expectedFileType in ['كتاب الوزارة', 'مذكرة شرح', 'مراجعة نهائية', 'بنك أسئلة', 'نموذج امتحان', 'unknown']
+        && (!('year' in data) || (data.year is string && data.year.size() <= 40))
+        && (!('sourceName' in data) || (data.sourceName is string && data.sourceName.size() <= 140))
+        && data.confidence is int && data.confidence >= 0 && data.confidence <= 100
+        && (!('matchedSlotId' in data) || (data.matchedSlotId is string && data.matchedSlotId.size() <= 160))
+        && data.status in ['discovered', 'matched_high', 'matched_medium', 'unmatched', 'probed_ok', 'probed_failed', 'uploaded', 'rejected']
+        && (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 500))
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCurriculumEngineJob(data) {
+      return data.keys().hasAll(['jobId', 'kind', 'status', 'currentStep', 'ownerId', 'updatedAt'])
+        && data.keys().hasOnly([
+          'jobId', 'kind', 'status', 'currentStep', 'slotId', 'sourceUrl', 'confidence',
+          'failureReason', 'lastRunAt', 'sourcesScanned', 'linksCollected', 'highMatchesCount',
+          'mediumReviewCount', 'uploadedCount', 'remainingCount', 'ownerId', 'updatedAt'
+        ])
+        && isValidId(data.jobId)
+        && data.kind in ['engine_state', 'verify_job', 'search_job']
+        && data.status in ['running', 'stopped', 'cooldown', 'idle', 'queued', 'verifying', 'done', 'failed', 'needs_review']
+        && data.currentStep is string && data.currentStep.size() <= 300
+        && (!('slotId' in data) || (data.slotId is string && data.slotId.size() <= 160))
+        && (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 1000))
+        && (!('confidence' in data) || (data.confidence is int && data.confidence >= 0 && data.confidence <= 100))
+        && (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 500))
+        && (!('lastRunAt' in data) || (data.lastRunAt is string && data.lastRunAt.size() <= 60))
+        && (!('sourcesScanned' in data) || (data.sourcesScanned is int && data.sourcesScanned >= 0 && data.sourcesScanned <= 1000))
+        && (!('linksCollected' in data) || (data.linksCollected is int && data.linksCollected >= 0 && data.linksCollected <= 50000))
+        && (!('highMatchesCount' in data) || (data.highMatchesCount is int && data.highMatchesCount >= 0 && data.highMatchesCount <= 10000))
+        && (!('mediumReviewCount' in data) || (data.mediumReviewCount is int && data.mediumReviewCount >= 0 && data.mediumReviewCount <= 10000))
+        && (!('uploadedCount' in data) || (data.uploadedCount is int && data.uploadedCount >= 0 && data.uploadedCount <= 10000))
+        && (!('remainingCount' in data) || (data.remainingCount is int && data.remainingCount >= 0 && data.remainingCount <= 10000))
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCurriculumMatchReview(data) {
+      return data.keys().hasAll([
+        'reviewId', 'slotId', 'subjectId', 'term', 'fileType',
+        'slotLabel', 'candidateUrl', 'confidence', 'decision', 'ownerId', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'reviewId', 'slotId', 'subjectId', 'term', 'fileType', 'slotLabel',
+          'candidateUrl', 'candidateTitle', 'sourceName', 'confidence',
+          'decision', 'failureReason', 'ownerId', 'updatedAt'
+        ])
+        && isValidId(data.reviewId)
+        && data.slotId is string && data.slotId.size() >= 1 && data.slotId.size() <= 160
+        && isValidSubject(data.subjectId)
+        && data.term in ['term1', 'term2']
+        && data.fileType in ['كتاب الوزارة', 'مذكرة شرح', 'مراجعة نهائية', 'بنك أسئلة', 'نموذج امتحان']
+        && data.slotLabel is string && data.slotLabel.size() >= 1 && data.slotLabel.size() <= 220
+        && data.candidateUrl is string && data.candidateUrl.size() >= 1 && data.candidateUrl.size() <= 1000
+        && (!('candidateTitle' in data) || (data.candidateTitle is string && data.candidateTitle.size() <= 240))
+        && (!('sourceName' in data) || (data.sourceName is string && data.sourceName.size() <= 140))
+        && data.confidence is int && data.confidence >= 0 && data.confidence <= 100
+        && data.decision in ['pending', 'accepted', 'rejected']
+        && (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 500))
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
     // Student Profile & Private Subcollections
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -396,6 +494,88 @@ service cloud.firestore {
           'lastAttemptAt', 'updatedAt'
         ]);
       allow delete: if isValidId(slotKey) && isAdmin();
+    }
+
+    // Background Engine: Crawled Open Educational Sources Map (Owner-only)
+    match /curriculum_sources/{sourceId} {
+      allow get: if isValidId(sourceId) && isAdmin();
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(sourceId) && isAdmin()
+        && isValidCurriculumSource(incoming())
+        && incoming().sourceId == sourceId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sourceId) && isAdmin()
+        && isValidCurriculumSource(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().sourceId == existing().sourceId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'baseUrl', 'status', 'pagesScanned', 'pdfLinksFound',
+          'lastError', 'lastCrawledAt', 'updatedAt'
+        ]);
+      allow delete: if isValidId(sourceId) && isAdmin();
+    }
+
+    // Background Engine: Discovered PDF Links Catalog (Owner-only)
+    match /curriculum_pdf_links/{linkId} {
+      allow get: if isValidId(linkId) && isAdmin();
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(linkId) && isAdmin()
+        && isValidCurriculumPdfLink(incoming())
+        && incoming().linkId == linkId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(linkId) && isAdmin()
+        && isValidCurriculumPdfLink(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().linkId == existing().linkId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'url', 'fileName', 'expectedSubject', 'expectedTerm', 'expectedFileType',
+          'year', 'sourceName', 'confidence', 'matchedSlotId', 'status', 'failureReason', 'updatedAt'
+        ]);
+      allow delete: if isValidId(linkId) && isAdmin();
+    }
+
+    // Background Engine: Persistent Jobs & Engine Status (Owner-only)
+    match /curriculum_engine_jobs/{jobId} {
+      allow get: if isValidId(jobId) && isAdmin();
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(jobId) && isAdmin()
+        && isValidCurriculumEngineJob(incoming())
+        && incoming().jobId == jobId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(jobId) && isAdmin()
+        && isValidCurriculumEngineJob(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().jobId == existing().jobId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'kind', 'status', 'currentStep', 'slotId', 'sourceUrl', 'confidence',
+          'failureReason', 'lastRunAt', 'sourcesScanned', 'linksCollected',
+          'highMatchesCount', 'mediumReviewCount', 'uploadedCount', 'remainingCount', 'updatedAt'
+        ]);
+      allow delete: if isValidId(jobId) && isAdmin();
+    }
+
+    // Background Engine: Medium-Confidence Owner Review Queue (Owner-only)
+    match /curriculum_match_reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && isAdmin();
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(reviewId) && isAdmin()
+        && isValidCurriculumMatchReview(incoming())
+        && incoming().reviewId == reviewId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(reviewId) && isAdmin()
+        && isValidCurriculumMatchReview(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().reviewId == existing().reviewId
+        && incoming().slotId == existing().slotId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'candidateUrl', 'candidateTitle', 'sourceName', 'confidence',
+          'decision', 'failureReason', 'updatedAt'
+        ]);
+      allow delete: if isValidId(reviewId) && isAdmin();
     }
   }
 }

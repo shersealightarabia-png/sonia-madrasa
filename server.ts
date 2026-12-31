@@ -16,6 +16,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { initializeApp as initializeAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import dotenv from 'dotenv';
+import { CurriculumBackgroundEngine } from './server/curriculumEngine';
 
 dotenv.config();
 
@@ -74,7 +75,7 @@ app.use((req, res, next) => {
       res.header('Vary', 'Origin');
       res.header('Access-Control-Allow-Credentials', 'true');
     }
-    res.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
     if (req.method === 'OPTIONS') {
       return !origin || isAllowedOwnerOrigin(origin) ? res.sendStatus(204) : res.sendStatus(403);
@@ -468,7 +469,7 @@ const OFFICIAL_MOE_PORTALS = [
   'https://elearning.moe.gov.eg/',
   'https://ellibrary.moe.gov.eg/',
 ];
-const MAX_FETCH_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_FETCH_PDF_BYTES = 15 * 1024 * 1024;
 let geminiSearchCooldownUntil = 0;
 
 async function requireOwnerAuth(
@@ -598,7 +599,7 @@ async function fetchWithSafeRedirects(
   return { finalUrl: currentUrl, errorReason: 'عدد التحويلات (Redirects) تجاوز الحد المسموح' };
 }
 
-async function probePdfUrl(url: string): Promise<{
+async function probePdfUrl(url: string, timeoutMs = 9000): Promise<{
   ok: boolean;
   status: number;
   contentType: string;
@@ -609,7 +610,7 @@ async function probePdfUrl(url: string): Promise<{
 }> {
   const fetched = await fetchWithSafeRedirects(
     url,
-    9000,
+    timeoutMs,
     'application/pdf,application/octet-stream,*/*;q=0.5'
   );
   if (!fetched.resp) {
@@ -635,7 +636,7 @@ async function probePdfUrl(url: string): Promise<{
       contentType: ct,
       sizeBytes: 0,
       finalUrl: fetched.finalUrl,
-      reason: `HTTP ${resp.status}`,
+      reason: `HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''} (content-type: ${ct || 'غير معروف'})`,
     };
   }
 
@@ -655,7 +656,7 @@ async function probePdfUrl(url: string): Promise<{
       contentType: ct,
       sizeBytes: 0,
       finalUrl: fetched.finalUrl,
-      reason: `content-type غلط: ${ct}`,
+      reason: `HTTP ${resp.status} — content-type غلط: ${ct} (الصفحة HTML/نص وليست PDF)`,
     };
   }
 
@@ -670,7 +671,7 @@ async function probePdfUrl(url: string): Promise<{
       contentType: ct,
       sizeBytes: contentLen,
       finalUrl: fetched.finalUrl,
-      reason: `حجم الملف يتجاوز 10MB (${(contentLen / (1024 * 1024)).toFixed(2)} MB)`,
+      reason: `حجم الملف يتجاوز 15MB (${(contentLen / (1024 * 1024)).toFixed(2)} MB)`,
     };
   }
 
@@ -693,7 +694,7 @@ async function probePdfUrl(url: string): Promise<{
               contentType: ct,
               sizeBytes: totalBytes,
               finalUrl: fetched.finalUrl,
-              reason: 'حجم الملف يتجاوز 10MB للرفع التلقائي',
+              reason: 'حجم الملف يتجاوز 15MB للرفع المباشر',
             };
           }
           chunks.push(value);
@@ -709,7 +710,7 @@ async function probePdfUrl(url: string): Promise<{
           contentType: ct,
           sizeBytes: totalBytes,
           finalUrl: fetched.finalUrl,
-          reason: 'حجم الملف يتجاوز 10MB للرفع التلقائي',
+          reason: 'حجم الملف يتجاوز 15MB للرفع المباشر',
         };
       }
       chunks.push(buf);
@@ -754,8 +755,8 @@ async function probePdfUrl(url: string): Promise<{
         sizeBytes: bytes.length,
         finalUrl: fetched.finalUrl,
         reason: looksHtml
-          ? `content-type غلط: ${ct || 'text/html'} (صفحة HTML/خطأ وليست PDF)`
-          : `content-type غلط: ${ct || 'unknown'} (لا يبدأ بتوقيع %PDF-)`,
+          ? `HTTP ${resp.status} — content-type غلط: ${ct || 'text/html'} (صفحة HTML/خطأ لا تبدأ بتوقيع %PDF-)`
+          : `HTTP ${resp.status} — لا يبدأ بتوقيع %PDF- (content-type: ${ct || 'unknown'}, الحجم: ${bytes.length} بايت)`,
       };
     }
 
@@ -763,7 +764,8 @@ async function probePdfUrl(url: string): Promise<{
       !ct ||
       ct.includes('application/pdf') ||
       ct.includes('application/x-pdf') ||
-      ct.includes('octet-stream');
+      ct.includes('octet-stream') ||
+      ct.includes('force-download');
     if (!acceptableCt) {
       return {
         ok: false,
@@ -771,7 +773,7 @@ async function probePdfUrl(url: string): Promise<{
         contentType: ct,
         sizeBytes: bytes.length,
         finalUrl: fetched.finalUrl,
-        reason: `content-type غلط: ${ct}`,
+        reason: `HTTP ${resp.status} — content-type غلط: ${ct}`,
       };
     }
 
@@ -897,13 +899,17 @@ async function handleOwnerCurriculumFetch(req: express.Request, res: express.Res
       addCandidate(explicitUrl.trim(), label || subjectName);
     }
 
-    // Official Ministry books use static fixed links from curriculum list — NEVER trigger Gemini search
+    // Automatic search disabled by default due to HTTP 429 limits unless explicitly enabled
     const shouldUseSearch =
+      Boolean(req.body?.allowSearch) &&
       cleanSeries !== 'كتاب الوزارة' &&
       !Boolean(skipSearch) &&
       candidateSources.length === 0;
 
-    let searchFailureReason = '';
+    let searchFailureReason =
+      !shouldUseSearch && cleanSeries !== 'كتاب الوزارة' && candidateSources.length === 0
+        ? 'تم إيقاف البحث التلقائي (HTTP 429) — استخدم الاستيراد برابط مباشر أو الرفع اليدوي'
+        : '';
     if (shouldUseSearch) {
       if (Date.now() < geminiSearchCooldownUntil) {
         const remainingSec = Math.max(1, Math.ceil((geminiSearchCooldownUntil - Date.now()) / 1000));
@@ -1060,6 +1066,152 @@ async function handleOwnerCurriculumFetch(req: express.Request, res: express.Res
   }
 }
 
+async function handleOwnerDirectUrlImport(req: express.Request, res: express.Response) {
+  try {
+    const { url, subjectId, term, fileType, slotId, title } = req.body || {};
+    const cleanUrl = typeof url === 'string' ? url.trim() : '';
+    if (!cleanUrl || !isSafePublicHttpsUrl(cleanUrl)) {
+      return res.status(400).json({
+        ok: false,
+        status: 'missing',
+        code: 'INVALID_URL',
+        reason: 'يرجى إدخال رابط PDF مباشر وصالح يبدأ بـ https:// أو http://',
+      });
+    }
+
+    const subjectName = ALLOWED_SUBJECTS[String(subjectId || '')];
+    if (!subjectName) {
+      return res.status(400).json({
+        ok: false,
+        status: 'missing',
+        code: 'INVALID_SUBJECT',
+        reason: 'المادة المختارة غير صالحة (الـ 8 مواد الحكومية العربية فقط).',
+      });
+    }
+
+    const cleanTerm = term === 'term2' ? 'term2' : 'term1';
+    const cleanType = String(fileType || 'مذكرة شرح').trim();
+    if (!ALLOWED_FILE_TYPES.has(cleanType)) {
+      return res.status(400).json({
+        ok: false,
+        status: 'missing',
+        code: 'INVALID_FILE_TYPE',
+        reason: 'نوع الملف المختار غير مدعوم.',
+      });
+    }
+
+    const probe = await probePdfUrl(cleanUrl, 18000);
+    if (!probe.ok || !probe.pdfBase64) {
+      return res.status(422).json({
+        ok: false,
+        status: 'missing',
+        httpStatus: probe.status,
+        contentType: probe.contentType,
+        finalUrl: probe.finalUrl || cleanUrl,
+        reason: probe.reason || `HTTP ${probe.status || 404} — تعذر التحقق من ملف PDF من الرابط المباشر`,
+      });
+    }
+
+    let derivedName = '';
+    try {
+      const parsedPath = new URL(probe.finalUrl || cleanUrl).pathname;
+      const base = path.basename(parsedPath || '').replace(/[^a-zA-Z0-9_.-]/g, '_');
+      if (base && base.toLowerCase().endsWith('.pdf') && base.length >= 6) {
+        derivedName = base.slice(0, 80);
+      }
+    } catch {}
+    if (!derivedName) {
+      const safeSlot = String(slotId || `${subjectId}_${cleanTerm}_direct`).replace(/[^a-zA-Z0-9_-]/g, '_');
+      derivedName = `${safeSlot}.pdf`;
+    }
+
+    const sizeMB = probe.sizeBytes / (1024 * 1024);
+    const fileSizeLabel =
+      sizeMB >= 0.1
+        ? `${sizeMB.toFixed(2)} MB`
+        : `${Math.max(1, Math.round(probe.sizeBytes / 1024))} KB`;
+
+    return res.json({
+      ok: true,
+      status: 'downloaded',
+      url: probe.finalUrl || cleanUrl,
+      title: typeof title === 'string' && title.trim() ? title.trim() : derivedName.replace(/\.pdf$/i, ''),
+      fileName: derivedName,
+      fileSize: fileSizeLabel,
+      sizeBytes: probe.sizeBytes,
+      mimeType: 'application/pdf',
+      pdfHeaderVerified: true,
+      pdfBase64: probe.pdfBase64,
+    });
+  } catch (err: any) {
+    console.error('owner/import-url error:', err);
+    return res.status(500).json({
+      ok: false,
+      status: 'missing',
+      code: 'DIRECT_IMPORT_ERROR',
+      reason: `HTTP 500 — خطأ في الخادم أثناء جلب الرابط (${err?.message || 'INTERNAL_ERROR'})`,
+    });
+  }
+}
+
+const curriculumEngine = new CurriculumBackgroundEngine({
+  probePdf: probePdfUrl,
+  safeFetch: fetchWithSafeRedirects,
+  isSafeUrl: isSafePublicHttpsUrl,
+  getAi: () => ai,
+});
+
+app.get('/api/owner/engine/status', requireOwnerAuth, (_req, res) => {
+  return res.json(curriculumEngine.getSnapshot());
+});
+
+app.post('/api/owner/engine/status', requireOwnerAuth, (req, res) => {
+  const keys = Array.isArray(req.body?.fulfilledKeys) ? req.body.fulfilledKeys : undefined;
+  return res.json(curriculumEngine.getSnapshot(keys));
+});
+
+app.post('/api/owner/engine/start', requireOwnerAuth, (req, res) => {
+  const keys = Array.isArray(req.body?.fulfilledKeys) ? req.body.fulfilledKeys : undefined;
+  const forceRescan = Boolean(req.body?.forceRescan);
+  curriculumEngine.start({ fulfilledKeys: keys, forceRescan });
+  return res.json(curriculumEngine.getSnapshot());
+});
+
+app.post('/api/owner/engine/stop', requireOwnerAuth, (_req, res) => {
+  curriculumEngine.stop();
+  return res.json(curriculumEngine.getSnapshot());
+});
+
+app.post('/api/owner/engine/review', requireOwnerAuth, (req, res) => {
+  const reviewId = String(req.body?.reviewId || '');
+  const decision = req.body?.decision === 'rejected' ? 'rejected' : 'accepted';
+  const result = curriculumEngine.handleOwnerReviewDecision(reviewId, decision);
+  if (!result.ok) {
+    return res.status(404).json({ ok: false, reason: result.reason || 'REVIEW_NOT_FOUND' });
+  }
+  return res.json({
+    ok: true,
+    review: result.review,
+    snapshot: curriculumEngine.getSnapshot(),
+  });
+});
+
+app.get('/api/owner/engine/staged/:stagedId', requireOwnerAuth, (req, res) => {
+  const item = curriculumEngine.getStagedPdfWithBase64(String(req.params.stagedId || ''));
+  if (!item) {
+    return res.status(404).json({ ok: false, reason: 'STAGED_FILE_NOT_FOUND' });
+  }
+  return res.json({ ok: true, ...item });
+});
+
+app.post('/api/owner/engine/ack-synced', requireOwnerAuth, (req, res) => {
+  const stagedId = String(req.body?.stagedId || '');
+  const slotId = req.body?.slotId ? String(req.body.slotId) : undefined;
+  curriculumEngine.markStagedSynced(stagedId, slotId);
+  return res.json({ ok: true, snapshot: curriculumEngine.getSnapshot() });
+});
+
+app.post('/api/owner/import-url', requireOwnerAuth, handleOwnerDirectUrlImport);
 app.post('/api/owner/curriculum-fetch', requireOwnerAuth, handleOwnerCurriculumFetch);
 app.post('/api/curriculum-auto-fetch', requireOwnerAuth, handleOwnerCurriculumFetch);
 
@@ -1454,6 +1606,7 @@ async function startServer() {
   const PORT = Number(process.env.PORT || 3000);
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running at http://localhost:${PORT}`);
+    curriculumEngine.resumeOnStartupIfNeeded();
   });
 }
 
