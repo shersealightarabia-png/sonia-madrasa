@@ -4,18 +4,48 @@ export interface SoniaBackendHealth {
   liveConfigured: boolean;
 }
 
+export const SHARED_BACKEND_ORIGIN =
+  'https://ais-pre-m3znfhs3i2gyf4fj756vny-1014985027099.europe-west2.run.app';
+export const SHARED_BACKEND_WSS =
+  'wss://ais-pre-m3znfhs3i2gyf4fj756vny-1014985027099.europe-west2.run.app';
+
+/**
+ * Resolves the active backend server URL.
+ * When running on Firebase Hosting (e.g. gen-lang-client-0290388268.web.app or firebaseapp.com)
+ * or any client origin without server.ts, routes all voice and API requests to the shared backend server!
+ */
+export function resolveBackendBaseUrl(): string {
+  if (typeof window === 'undefined') return SHARED_BACKEND_ORIGIN;
+  const host = window.location.hostname.toLowerCase();
+  if (host.includes('web.app') || host.includes('firebaseapp.com') || host.includes('github.io')) {
+    return SHARED_BACKEND_ORIGIN;
+  }
+  return window.location.origin;
+}
+
+/**
+ * Resolves the WebSocket URL for live full-duplex session with Kore.
+ */
+export function resolveLiveWsUrl(subjectId: string, studentName: string): string {
+  const base = resolveBackendBaseUrl();
+  const wsProto = base.startsWith('https:') ? 'wss:' : 'ws:';
+  const wsHost = base.replace(/^https?:\/\//, '');
+  return `${wsProto}//${wsHost}/api/live-sonia?subjectId=${encodeURIComponent(
+    subjectId
+  )}&studentName=${encodeURIComponent(studentName)}`;
+}
+
 let cachedHealth: SoniaBackendHealth | null = null;
 let cachedAt = 0;
 const HEALTH_CACHE_MS = 60_000;
 
 /**
  * Safely probes GET /api/sonia-health with strict content-type checking.
- * On static Firebase Hosting Spark (where SPA rewrite returns 200 text/html),
- * returns { available: false } silently without throwing or calling .json().
+ * On static Firebase Hosting, queries the shared backend server directly via CORS!
  */
 export async function probeSoniaBackend(
-  baseUrl = '',
-  timeoutMs = 2200,
+  baseUrl = resolveBackendBaseUrl(),
+  timeoutMs = 3500,
   forceRefresh = false
 ): Promise<SoniaBackendHealth> {
   const now = Date.now();
@@ -78,16 +108,16 @@ export interface KoreTtsAudio {
 
 /**
  * Requests natural Egyptian Arabic female voice ("Kore") from server.ts POST /api/sonia-tts.
- * Returns null cleanly on any non-JSON (HTML rewrite) or network failure.
  */
 export async function requestKoreTts(
   text: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  baseUrl = resolveBackendBaseUrl()
 ): Promise<KoreTtsAudio | null> {
   const clean = text.trim();
   if (!clean) return null;
   try {
-    const res = await fetch('/api/sonia-tts', {
+    const res = await fetch(`${baseUrl}/api/sonia-tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ text: clean.slice(0, 1100) }),

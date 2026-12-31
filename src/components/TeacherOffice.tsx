@@ -57,6 +57,7 @@ import {
   buildReportPlainText,
   formatDurationArabic,
 } from '../lib/reportUtils';
+import { resolveBackendBaseUrl } from '../lib/koreVoiceClient';
 import {
   buildAdaptiveQuestions,
   computePointsForOutcome,
@@ -485,7 +486,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
       setListening(false);
       const target = PRONUNCIATION_SENTENCES[sentenceIdx];
       try {
-        const resp = await fetch('/api/sonia-pronunciation', {
+        const resp = await fetch(`${resolveBackendBaseUrl()}/api/sonia-pronunciation`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ targetSentence: target, spokenText }),

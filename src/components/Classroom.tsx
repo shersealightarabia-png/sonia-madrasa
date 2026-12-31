@@ -36,6 +36,8 @@ import {
   playBase64AudioClip,
   float32ToPcm16Base64,
   pcm16Base64ToFloat32,
+  resolveBackendBaseUrl,
+  resolveLiveWsUrl,
 } from '../lib/koreVoiceClient';
 import { getOrCreateOutputAudioContext, unlockAudioPlayback } from '../lib/audioUnlock';
 import {
@@ -165,11 +167,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
     return (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition || null;
   }, []);
 
-  const ttsSupported =
-    typeof window !== 'undefined' &&
-    'speechSynthesis' in window &&
-    typeof SpeechSynthesisUtterance !== 'undefined';
-
   // Hands-free call state (NO mic button!)
   const [callStatus, setCallStatus] = useState<CallStatus>(
     recognitionCtor ? 'starting' : 'unsupported'
@@ -197,7 +194,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
     },
   ]);
   const [reportSavedBanner, setReportSavedBanner] = useState('');
-  const [voiceDiagnostic, setVoiceDiagnostic] = useState<string>('جاري فحص مسار الصوت النشط...');
+  const [voiceDiagnostic, setVoiceDiagnostic] = useState<string>('نسخة Kore رقم 2 | جاري فحص مسار الصوت النشط...');
   const [pageCursor, setPageCursor] = useState(0);
   const [isOffline, setIsOffline] = useState(
     typeof navigator !== 'undefined' && navigator.onLine === false
@@ -218,18 +215,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const soniaCurrentTextRef = useRef('');
   const handleStudentTurnRef = useRef<(text: string, via?: 'voice' | 'text') => void>(() => {});
   const mountedRef = useRef(true);
-
-  useEffect(() => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const loadVoices = () => {
-        window.speechSynthesis.getVoices();
-      };
-      loadVoices();
-      if (typeof window.speechSynthesis.onvoiceschanged !== 'undefined') {
-        window.speechSynthesis.onvoiceschanged = loadVoices;
-      }
-    }
-  }, []);
 
   // Dual-mode natural Kore voice refs (auto-enabled only when server.ts responds JSON)
   const voiceModeRef = useRef<VoiceMode>('local');
@@ -745,9 +730,14 @@ export const Classroom: React.FC<ClassroomProps> = ({
       releaseAllMicTracks();
       const nextMode: VoiceMode = backendTtsAvailableRef.current ? 'tts' : 'local';
       voiceModeRef.current = nextMode;
+      if (backendTtsAvailableRef.current) {
+        setVoiceDiagnostic('نسخة Kore رقم 2 | المسار النشط: توليد صوت Kore الطبيعي ✅');
+      } else {
+        setVoiceDiagnostic('نسخة Kore رقم 2 | خطأ: تعذر الاتصال بخادم الصوت الطبيعي Kore.');
+      }
       ensureHandsFreeController();
       // Never repeat greeting if Live or TTS already spoke it
-      if (greetingText && !liveGreetingReceivedRef.current && !hasSpokenGreetingRef.current) {
+      if (greetingText && !liveGreetingReceivedRef.current && !hasSpokenGreetingRef.current && backendTtsAvailableRef.current) {
         speakArabic(greetingText);
       }
     },
@@ -840,10 +830,14 @@ export const Classroom: React.FC<ClassroomProps> = ({
     setActiveWordIndex(0);
 
     const startDualMode = async () => {
-      const health = await probeSoniaBackend('', 2200);
+      setVoiceDiagnostic('نسخة Kore رقم 2 | جاري فحص خادم الصوت الطبيعي...');
+      const health = await probeSoniaBackend(resolveBackendBaseUrl(), 3500);
       if (cancelled || !mountedRef.current) return;
 
       backendTtsAvailableRef.current = health.available && health.geminiConfigured;
+
+      // Request mic right away when entering Classroom so the student can speak immediately
+      void startLiveMicCapture();
 
       // Shared full-duplex live handlers (used by both server.ts WS & Firebase AI Logic Spark!)
       const sendContextUpdate = (lessonTitle: string, contextText: string) => {
@@ -978,27 +972,26 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       // TIER 1: AI Studio / server.ts WebSocket (WS /api/live-sonia)
       if (health.available && health.liveConfigured && !isBreakRef.current && typeof WebSocket !== 'undefined') {
-        setVoiceDiagnostic('المسار الشغال: خادم server.ts (WebSocket مباشر)');
+        setVoiceDiagnostic('نسخة Kore رقم 2 | جاري فتح المكالمة المباشرة مع الأستاذة سونيا...');
         try {
-          const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-          const wsUrl = `${proto}//${window.location.host}/api/live-sonia?subjectId=${encodeURIComponent(
-            subjectId
-          )}&studentName=${encodeURIComponent(student.name || 'البطل')}`;
+          const wsUrl = resolveLiveWsUrl(subjectId, student.name || 'البطل');
 
           const ws = new WebSocket(wsUrl);
           liveWsRef.current = ws;
 
           const connectWatchdog = window.setTimeout(() => {
             if (!cancelled && !liveConnectedRef.current) {
+              setVoiceDiagnostic('نسخة Kore رقم 2 | جاري التحويل لتوليد صوت Kore...');
               fallbackFromLive(fresh.spokenText);
             }
-          }, 5500);
+          }, 6500);
 
           ws.onopen = () => {
             if (cancelled || !mountedRef.current) {
               ws.close();
               return;
             }
+            setVoiceDiagnostic('نسخة Kore رقم 2 | متصل بخادم الصوت الطبيعي Kore (مباشر) ✅');
             const ctxText = buildCurriculumContext(curriculumFilesRef.current, subjectId);
             try {
               ws.send(JSON.stringify({ type: 'init', curriculumContext: ctxText }));
@@ -1011,6 +1004,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
               const msg = JSON.parse(String(ev.data || '{}'));
               if (msg.type === 'status' && msg.status === 'connected') {
                 window.clearTimeout(connectWatchdog);
+                setVoiceDiagnostic('نسخة Kore رقم 2 | متصل بخادم الصوت الطبيعي Kore (مباشر) ✅');
                 handleLiveConnected();
                 return;
               }
@@ -1044,6 +1038,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
               }
               if (msg.type === 'error' || msg.type === 'disconnected') {
                 window.clearTimeout(connectWatchdog);
+                setVoiceDiagnostic(`نسخة Kore رقم 2 | انقطع الخط (${msg.message || 'خطأ خادم'}).`);
                 fallbackFromLive(fresh.spokenText);
               }
             } catch {
@@ -1053,12 +1048,14 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
           ws.onerror = () => {
             window.clearTimeout(connectWatchdog);
+            setVoiceDiagnostic('نسخة Kore رقم 2 | تعذر فتح الخط الصوتي المباشر (خطأ شبكة).');
             if (!cancelled) fallbackFromLive(fresh.spokenText);
           };
 
-          ws.onclose = () => {
+          ws.onclose = (ev) => {
             window.clearTimeout(connectWatchdog);
             if (!cancelled && voiceModeRef.current === 'live') {
+              setVoiceDiagnostic(`نسخة Kore رقم 2 | انقطع الخط الصوتي (${ev.code || ''}).`);
               fallbackFromLive(fresh.spokenText);
             }
           };
@@ -1174,19 +1171,16 @@ export const Classroom: React.FC<ClassroomProps> = ({
         setHighlightInput(true);
       }
 
-      // TIER 3: Local / POST /api/sonia-tts fallback (never hangs on connecting!)
+      // TIER 3: Direct POST /api/sonia-tts fallback (Kore voice)
       if (!health.available || !health.geminiConfigured) {
         voiceModeRef.current = 'local';
-        setVoiceDiagnostic('المسار الشغال: صوت المتصفح البديل (محلي بدون خادم)');
+        setVoiceDiagnostic('نسخة Kore رقم 2 | خطأ: تعذر الوصول لخادم الصوت الطبيعي Kore.');
         if (!localMicFailed) ensureHandsFreeController();
-        if (!isBreakRef.current) {
-          speakArabic(fresh.spokenText);
-        }
         return;
       }
 
       voiceModeRef.current = 'tts';
-      setVoiceDiagnostic('المسار الشغال: توليد صوت POST /api/sonia-tts (Kore)');
+      setVoiceDiagnostic('نسخة Kore رقم 2 | المسار النشط: توليد صوت Kore الطبيعي (POST /api/sonia-tts) ✅');
       if (!localMicFailed) ensureHandsFreeController();
       if (!isBreakRef.current) {
         speakArabic(fresh.spokenText);

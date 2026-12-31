@@ -18,6 +18,15 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 const app = express();
+app.use((_req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Requested-With');
+  if (_req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
 app.use(express.json({ limit: '4mb' }));
 
 const apiKey = process.env.GEMINI_API_KEY;
@@ -369,6 +378,19 @@ app.post('/api/sonia-tts', async (req, res) => {
       code: err?.code || `HTTP_${status}`,
     });
   }
+});
+
+app.post('/api/send-parent-email', async (req, res) => {
+  const { parentEmail, studentName, reportTitle, reportSummary } = req.body || {};
+  if (!parentEmail || typeof parentEmail !== 'string') {
+    return res.status(400).json({ error: 'البريد الإلكتروني لولي الأمر مطلوب.', code: 'MISSING_EMAIL' });
+  }
+  console.log(`[ParentEmail] Notification recorded for ${parentEmail} (${studentName || 'طالب'}): ${reportTitle || 'تقرير'}`);
+  return res.json({
+    ok: true,
+    message: `تم توثيق إشعار التقرير بنجاح لـ ${parentEmail}`,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 const COMMERCIAL_SERIES = new Set(['الأستاذ', 'الامتحان', 'المعاصر', 'الأضواء', 'الشاطر', 'المتفوق', 'الإنقاذ']);
