@@ -46,6 +46,10 @@ import {
   requestMicStreamOnGesture,
   stopMediaStreamSafely,
 } from '../lib/micPermission';
+import {
+  connectFirebaseLiveSonia,
+  type FirebaseLiveSessionHandle,
+} from '../lib/firebaseLiveClient';
 
 interface ClassroomProps {
   student: StudentProfile;
@@ -215,6 +219,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const voiceModeRef = useRef<VoiceMode>('local');
   const backendTtsAvailableRef = useRef(false);
   const liveWsRef = useRef<WebSocket | null>(null);
+  const fbLiveSessionRef = useRef<FirebaseLiveSessionHandle | null>(null);
   const liveConnectedRef = useRef(false);
   const liveTurnCompleteRef = useRef(true);
   const liveSpeakingRef = useRef(false);
@@ -334,6 +339,13 @@ export const Classroom: React.FC<ClassroomProps> = ({
     liveTurnCompleteRef.current = true;
     clearLiveAudioQueue();
     stopLiveMicCapture();
+    const fbSession = fbLiveSessionRef.current;
+    fbLiveSessionRef.current = null;
+    if (fbSession) {
+      try {
+        fbSession.close();
+      } catch {}
+    }
     const ws = liveWsRef.current;
     liveWsRef.current = null;
     if (ws) {
@@ -701,14 +713,20 @@ export const Classroom: React.FC<ClassroomProps> = ({
         ) {
           return;
         }
-        const ws = liveWsRef.current;
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
         const raw = ev.inputBuffer.getChannelData(0);
         const down = downsampleTo16k(raw, ctx.sampleRate);
         const data = float32ToPcm16Base64(down);
-        try {
-          ws.send(JSON.stringify({ type: 'audio', data }));
-        } catch {}
+        const ws = liveWsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'audio', data }));
+          } catch {}
+          return;
+        }
+        const fbLive = fbLiveSessionRef.current;
+        if (fbLive) {
+          fbLive.sendAudioPcm16(data);
+        }
       };
 
       source.connect(processor);
@@ -843,39 +861,139 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       backendTtsAvailableRef.current = health.available && health.geminiConfigured;
 
-      // Check gesture-acquired mic result early if we won't use live WS, so real error surfaces immediately
-      let localMicFailed = false;
-      if (!health.available || !health.liveConfigured) {
-        const micRes = await consumeGestureMicResult();
-        if (cancelled || !mountedRef.current) {
-          if (micRes.stream) stopMediaStreamSafely(micRes.stream);
-          return;
+      // Shared full-duplex live handlers (used by both server.ts WS & Firebase AI Logic Spark!)
+      const sendContextUpdate = (lessonTitle: string, contextText: string) => {
+        if (liveWsRef.current?.readyState === WebSocket.OPEN) {
+          try {
+            liveWsRef.current.send(
+              JSON.stringify({ type: 'lesson_context', lessonTitle, contextText })
+            );
+          } catch {}
+        } else if (fbLiveSessionRef.current) {
+          fbLiveSessionRef.current.updateContext(contextText);
         }
-        if (micRes.stream) {
-          // Release raw MediaStream before browser SpeechRecognition takes the mic
-          stopMediaStreamSafely(micRes.stream);
-          liveMicStreamRef.current = null;
-        } else if (micRes.error) {
-          localMicFailed = true;
-          setCallStatus('denied');
-          setMicFailure(micRes.error);
-          setVoiceNotice(micRes.error.shortMessage);
-          setHighlightInput(true);
-        }
-      }
+      };
 
-      // Case 1: Static Firebase Hosting Spark (no server.ts) or offline → pure local hands-free voice
-      if (!health.available || (!health.liveConfigured && !health.geminiConfigured)) {
-        voiceModeRef.current = 'local';
-        if (!localMicFailed) ensureHandsFreeController();
-        if (!isBreakRef.current) {
-          speakArabic(fresh.spokenText);
-        }
-        return;
-      }
+      const handleLiveConnected = () => {
+        liveConnectedRef.current = true;
+        liveActiveRef.current = true;
+        voiceModeRef.current = 'live';
+        stopHandsFreeController();
+        stopKoreTtsClip();
+        stopBrowserTts();
+        void startLiveMicCapture();
+      };
 
-      // Case 2: Live WS voice (gemini-4-live, voice Kore) is available!
-      if (health.liveConfigured && !isBreakRef.current && typeof WebSocket !== 'undefined') {
+      const handleLiveInputTranscript = (text: string) => {
+        if (liveSpeakingRef.current || liveActiveSourcesRef.current.size > 0) {
+          clearLiveAudioQueue();
+          liveTurnCompleteRef.current = true;
+          setIsSpeaking(false);
+          if (!isBreakRef.current) {
+            setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+          }
+        }
+        sealLiveTranscripts('sonia');
+        appendLiveTranscript('student', text);
+      };
+
+      const handleLiveOutputTranscript = (text: string) => {
+        liveGreetingReceivedRef.current = true;
+        hasSpokenGreetingRef.current = true;
+        liveTurnCompleteRef.current = false;
+        sealLiveTranscripts('student');
+        appendLiveTranscript('sonia', text);
+      };
+
+      const handleLiveAudio = (base64Pcm: string) => {
+        liveGreetingReceivedRef.current = true;
+        hasSpokenGreetingRef.current = true;
+        liveTurnCompleteRef.current = false;
+        scheduleLivePcmChunk(base64Pcm);
+      };
+
+      const handleLiveSwitchLesson = (
+        args: { lessonTitle?: string; bullets?: string[]; reason?: string },
+        matchedExcerpt: string | null
+      ) => {
+        const requestedLesson = String(args.lessonTitle || '').trim();
+        const excerpt = (matchedExcerpt || '').trim();
+        const localMatch = generateLocalTutorReply({
+          studentName: student.name,
+          subjectId,
+          userText: requestedLesson,
+          curriculumFiles: curriculumFilesRef.current,
+          currentCursor: 0,
+          currentBoard: boardRef.current,
+        });
+        const argBullets = Array.isArray(args.bullets)
+          ? args.bullets.map((b) => String(b || '').trim()).filter(Boolean)
+          : [];
+        const bulletsToShow =
+          argBullets.length > 0
+            ? argBullets
+            : excerpt
+              ? splitPageIntoLines(excerpt, 5)
+              : localMatch.board.bullets;
+        setBoard({
+          title: requestedLesson || localMatch.board.title,
+          subtitle: `${subject.name} • انتقال صوتي مباشر مع الأستاذة سونيا`,
+          bullets: bulletsToShow.length > 0 ? bulletsToShow : [`بدء نقاش درس: ${requestedLesson}`],
+          sourceNote: excerpt
+            ? `${subject.name} • من الملفات المفهرسة`
+            : localMatch.board.sourceNote || `${subject.name} • نقاش مباشر`,
+          inCurriculum: Boolean(excerpt || localMatch.board.inCurriculum),
+        });
+        setRevealedCount(Math.max(1, bulletsToShow.length));
+        setActiveLineIndex(0);
+        setActiveWordIndex(0);
+        if (localMatch.board.inCurriculum) {
+          sendContextUpdate(requestedLesson, localMatch.board.bullets.join('\n'));
+        }
+      };
+
+      const handleLiveBoardUpdate = (args: { title?: string; bullets?: string[]; sourceNote?: string }) => {
+        const nextBullets = Array.isArray(args.bullets)
+          ? args.bullets.map((b) => String(b || '').trim()).filter(Boolean)
+          : [];
+        if (nextBullets.length > 0 || args.title) {
+          setBoard((prev) => ({
+            title: String(args.title || prev.title),
+            subtitle: `${subject.name} • حصة مباشرة مع الأستاذة سونيا`,
+            bullets: nextBullets.length > 0 ? nextBullets : prev.bullets,
+            sourceNote: String(args.sourceNote || prev.sourceNote || `${subject.name} • مباشر`),
+            inCurriculum: true,
+          }));
+          setRevealedCount(Math.max(1, nextBullets.length));
+          setActiveLineIndex(0);
+          setActiveWordIndex(0);
+        }
+      };
+
+      const handleLiveInterrupted = () => {
+        clearLiveAudioQueue();
+        liveTurnCompleteRef.current = true;
+        sealLiveTranscripts('sonia');
+        setIsSpeaking(false);
+        if (voiceModeRef.current === 'live' && !isBreakRef.current) {
+          setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+        }
+      };
+
+      const handleLiveTurnComplete = () => {
+        liveTurnCompleteRef.current = true;
+        sealLiveTranscripts();
+        if (liveActiveSourcesRef.current.size === 0) {
+          liveSpeakingRef.current = false;
+          setIsSpeaking(false);
+          if (voiceModeRef.current === 'live' && !isBreakRef.current) {
+            setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+          }
+        }
+      };
+
+      // TIER 1: AI Studio / server.ts WebSocket (WS /api/live-sonia)
+      if (health.available && health.liveConfigured && !isBreakRef.current && typeof WebSocket !== 'undefined') {
         try {
           const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
           const wsUrl = `${proto}//${window.location.host}/api/live-sonia?subjectId=${encodeURIComponent(
@@ -885,7 +1003,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
           const ws = new WebSocket(wsUrl);
           liveWsRef.current = ws;
 
-          // Safety timeout so we NEVER hang on connecting
           const connectWatchdog = window.setTimeout(() => {
             if (!cancelled && !liveConnectedRef.current) {
               fallbackFromLive(fresh.spokenText);
@@ -909,131 +1026,35 @@ export const Classroom: React.FC<ClassroomProps> = ({
               const msg = JSON.parse(String(ev.data || '{}'));
               if (msg.type === 'status' && msg.status === 'connected') {
                 window.clearTimeout(connectWatchdog);
-                liveConnectedRef.current = true;
-                liveActiveRef.current = true;
-                voiceModeRef.current = 'live';
-                // Guarantee single voice path: cancel any local/TTS playback immediately!
-                stopHandsFreeController();
-                stopKoreTtsClip();
-                stopBrowserTts();
-                void startLiveMicCapture();
+                handleLiveConnected();
                 return;
               }
               if (msg.type === 'input_transcript' && msg.text) {
-                // Instant client-side barge-in: cut Sonia's remaining audio the moment student speech arrives!
-                if (liveSpeakingRef.current || liveActiveSourcesRef.current.size > 0) {
-                  clearLiveAudioQueue();
-                  liveTurnCompleteRef.current = true;
-                  setIsSpeaking(false);
-                  if (!isBreakRef.current) {
-                    setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
-                  }
-                }
-                sealLiveTranscripts('sonia');
-                appendLiveTranscript('student', String(msg.text));
+                handleLiveInputTranscript(String(msg.text));
                 return;
               }
               if (msg.type === 'output_transcript' && msg.text) {
-                liveGreetingReceivedRef.current = true;
-                hasSpokenGreetingRef.current = true;
-                liveTurnCompleteRef.current = false;
-                sealLiveTranscripts('student');
-                appendLiveTranscript('sonia', String(msg.text));
+                handleLiveOutputTranscript(String(msg.text));
                 return;
               }
               if (msg.type === 'audio' && msg.data) {
-                liveGreetingReceivedRef.current = true;
-                hasSpokenGreetingRef.current = true;
-                liveTurnCompleteRef.current = false;
-                scheduleLivePcmChunk(String(msg.data));
+                handleLiveAudio(String(msg.data));
                 return;
               }
               if (msg.type === 'switch_lesson' && msg.args) {
-                const args = msg.args;
-                const requestedLesson = String(args.lessonTitle || '').trim();
-                const matchedExcerpt = typeof msg.matchedExcerpt === 'string' ? msg.matchedExcerpt.trim() : '';
-                const localMatch = generateLocalTutorReply({
-                  studentName: student.name,
-                  subjectId,
-                  userText: requestedLesson,
-                  curriculumFiles: curriculumFilesRef.current,
-                  currentCursor: 0,
-                  currentBoard: boardRef.current,
-                });
-                const argBullets = Array.isArray(args.bullets)
-                  ? args.bullets.map((b: unknown) => String(b || '').trim()).filter(Boolean)
-                  : [];
-                const bulletsToShow =
-                  argBullets.length > 0
-                    ? argBullets
-                    : matchedExcerpt
-                      ? splitPageIntoLines(matchedExcerpt, 5)
-                      : localMatch.board.bullets;
-                setBoard({
-                  title: requestedLesson || localMatch.board.title,
-                  subtitle: `${subject.name} • انتقال صوتي مباشر مع الأستاذة سونيا`,
-                  bullets: bulletsToShow.length > 0 ? bulletsToShow : [`بدء نقاش درس: ${requestedLesson}`],
-                  sourceNote: matchedExcerpt
-                    ? `${subject.name} • من الملفات المفهرسة`
-                    : localMatch.board.sourceNote || `${subject.name} • نقاش مباشر`,
-                  inCurriculum: Boolean(matchedExcerpt || localMatch.board.inCurriculum),
-                });
-                setRevealedCount(Math.max(1, bulletsToShow.length));
-                setActiveLineIndex(0);
-                setActiveWordIndex(0);
-                if (localMatch.board.inCurriculum && ws.readyState === WebSocket.OPEN) {
-                  try {
-                    ws.send(
-                      JSON.stringify({
-                        type: 'lesson_context',
-                        lessonTitle: requestedLesson,
-                        contextText: localMatch.board.bullets.join('\n'),
-                      })
-                    );
-                  } catch {}
-                }
+                handleLiveSwitchLesson(msg.args, typeof msg.matchedExcerpt === 'string' ? msg.matchedExcerpt : null);
                 return;
               }
               if (msg.type === 'board_update' && msg.args) {
-                const args = msg.args;
-                const nextBullets = Array.isArray(args.bullets)
-                  ? args.bullets.map((b: unknown) => String(b || '').trim()).filter(Boolean)
-                  : [];
-                if (nextBullets.length > 0 || args.title) {
-                  setBoard((prev) => ({
-                    title: String(args.title || prev.title),
-                    subtitle: `${subject.name} • حصة مباشرة مع الأستاذة سونيا`,
-                    bullets: nextBullets.length > 0 ? nextBullets : prev.bullets,
-                    sourceNote: String(args.sourceNote || prev.sourceNote || `${subject.name} • مباشر`),
-                    inCurriculum: true,
-                  }));
-                  setRevealedCount(Math.max(1, nextBullets.length));
-                  setActiveLineIndex(0);
-                  setActiveWordIndex(0);
-                }
+                handleLiveBoardUpdate(msg.args);
                 return;
               }
               if (msg.type === 'interrupted') {
-                // Server confirmed barge-in: drop remaining queued audio immediately!
-                clearLiveAudioQueue();
-                liveTurnCompleteRef.current = true;
-                sealLiveTranscripts('sonia');
-                setIsSpeaking(false);
-                if (voiceModeRef.current === 'live' && !isBreakRef.current) {
-                  setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
-                }
+                handleLiveInterrupted();
                 return;
               }
               if (msg.type === 'turn_complete') {
-                liveTurnCompleteRef.current = true;
-                sealLiveTranscripts();
-                if (liveActiveSourcesRef.current.size === 0) {
-                  liveSpeakingRef.current = false;
-                  setIsSpeaking(false);
-                  if (voiceModeRef.current === 'live' && !isBreakRef.current) {
-                    setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
-                  }
-                }
+                handleLiveTurnComplete();
                 return;
               }
               if (msg.type === 'error' || msg.type === 'disconnected') {
@@ -1063,7 +1084,101 @@ export const Classroom: React.FC<ClassroomProps> = ({
         }
       }
 
-      // Case 3: POST /api/sonia-tts (Kore) + hands-free SpeechRecognition
+      // TIER 2: Static Firebase Hosting Spark — direct Firebase AI Logic (gemini-4-live, voice Kore, App Check)
+      if (!health.available && !isOffline && !isBreakRef.current) {
+        try {
+          const ctxText = buildCurriculumContext(curriculumFilesRef.current, subjectId);
+          const sessionHandle = await connectFirebaseLiveSonia({
+            subjectName: subject.name,
+            studentName: student.name || 'البطل',
+            curriculumContext: ctxText,
+            onConnected: () => {
+              if (!cancelled && mountedRef.current) handleLiveConnected();
+            },
+            onInputTranscript: (t) => {
+              if (!cancelled && mountedRef.current) handleLiveInputTranscript(t);
+            },
+            onOutputTranscript: (t) => {
+              if (!cancelled && mountedRef.current) handleLiveOutputTranscript(t);
+            },
+            onAudioPcm: (b64) => {
+              if (!cancelled && mountedRef.current) handleLiveAudio(b64);
+            },
+            onBoardUpdate: (args) => {
+              if (!cancelled && mountedRef.current) handleLiveBoardUpdate(args);
+            },
+            onSwitchLesson: (args, excerpt) => {
+              if (!cancelled && mountedRef.current) handleLiveSwitchLesson(args, excerpt);
+            },
+            onInterrupted: () => {
+              if (!cancelled && mountedRef.current) handleLiveInterrupted();
+            },
+            onTurnComplete: () => {
+              if (!cancelled && mountedRef.current) handleLiveTurnComplete();
+            },
+            onError: (_code, _msg, needsConsoleEnable) => {
+              if (cancelled || !mountedRef.current) return;
+              if (needsConsoleEnable && isOwner) {
+                setVoiceNotice(
+                  'لتشغيل صوت كوري الطبيعي على رابط Firebase Spark: افتحي Firebase Console > AI Logic > Get started (Gemini Developer API).'
+                );
+              }
+              fallbackFromLive(fresh.spokenText);
+            },
+            onClose: () => {
+              if (!cancelled && mountedRef.current && voiceModeRef.current === 'live') {
+                fallbackFromLive(fresh.spokenText);
+              }
+            },
+          });
+          if (cancelled || !mountedRef.current) {
+            sessionHandle.close();
+            return;
+          }
+          fbLiveSessionRef.current = sessionHandle;
+          return;
+        } catch (err: unknown) {
+          const raw = String((err as { message?: string } | null)?.message || err || '').toLowerCase();
+          if (
+            isOwner &&
+            (raw.includes('permission denied') || raw.includes('firebasevertexai') || raw.includes('app check'))
+          ) {
+            setVoiceNotice(
+              'لتشغيل صوت كوري الطبيعي على رابط Firebase Spark: افتحي Firebase Console > AI Logic > Get started (Gemini Developer API).'
+            );
+          }
+          // Fall cleanly through to Tier 3 local browser voice!
+        }
+      }
+
+      // Check gesture-acquired mic result early before falling back to local SpeechRecognition
+      let localMicFailed = false;
+      const micRes = await consumeGestureMicResult();
+      if (cancelled || !mountedRef.current) {
+        if (micRes.stream) stopMediaStreamSafely(micRes.stream);
+        return;
+      }
+      if (micRes.stream) {
+        stopMediaStreamSafely(micRes.stream);
+        liveMicStreamRef.current = null;
+      } else if (micRes.error) {
+        localMicFailed = true;
+        setCallStatus('denied');
+        setMicFailure(micRes.error);
+        setVoiceNotice(micRes.error.shortMessage);
+        setHighlightInput(true);
+      }
+
+      // TIER 3: Local / POST /api/sonia-tts fallback (never hangs on connecting!)
+      if (!health.available || !health.geminiConfigured) {
+        voiceModeRef.current = 'local';
+        if (!localMicFailed) ensureHandsFreeController();
+        if (!isBreakRef.current) {
+          speakArabic(fresh.spokenText);
+        }
+        return;
+      }
+
       voiceModeRef.current = 'tts';
       if (!localMicFailed) ensureHandsFreeController();
       if (!isBreakRef.current) {
@@ -1140,17 +1255,15 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
     const speech = `يلا نفتح سوا ${initialLessonPage.lesson}، ${initialLessonPage.pageLabel} من ${initialLessonPage.fileTitle}. ${safeBullets.slice(0, 3).join('. ')}`;
 
+    const explainPrompt = `اشرحي للطالب الآن من كتابه: ${initialLessonPage.lesson} (${initialLessonPage.pageLabel}) — المحتوى:\n${safeBullets.join('\n')}`;
     if (voiceModeRef.current === 'live' && liveWsRef.current?.readyState === WebSocket.OPEN) {
       try {
-        liveWsRef.current.send(
-          JSON.stringify({
-            type: 'text',
-            text: `اشرحي للطالب الآن من كتابه: ${initialLessonPage.lesson} (${initialLessonPage.pageLabel}) — المحتوى:\n${safeBullets.join('\n')}`,
-          })
-        );
+        liveWsRef.current.send(JSON.stringify({ type: 'text', text: explainPrompt }));
       } catch {
         speakArabic(speech);
       }
+    } else if (voiceModeRef.current === 'live' && fbLiveSessionRef.current) {
+      fbLiveSessionRef.current.sendText(explainPrompt);
     } else {
       setChatLog((prev) => [
         ...prev.slice(-10),
@@ -1173,8 +1286,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
       setHighlightInput(false);
       questionsAskedRef.current.push(cleaned);
 
-      // In live Kore WS mode, stop Sonia immediately and send message straight to her!
-      if (voiceModeRef.current === 'live' && liveWsRef.current?.readyState === WebSocket.OPEN) {
+      // In live Kore mode (server WS or Firebase AI Logic), stop Sonia immediately and send message straight to her!
+      if (voiceModeRef.current === 'live' && (liveWsRef.current?.readyState === WebSocket.OPEN || fbLiveSessionRef.current)) {
         clearLiveAudioQueue();
         setIsSpeaking(false);
         sealLiveTranscripts();
@@ -1182,12 +1295,16 @@ export const Classroom: React.FC<ClassroomProps> = ({
           ...prev.slice(-14),
           { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
         ]);
-        try {
-          liveWsRef.current.send(JSON.stringify({ type: 'text', text: cleaned }));
+        if (liveWsRef.current?.readyState === WebSocket.OPEN) {
+          try {
+            liveWsRef.current.send(JSON.stringify({ type: 'text', text: cleaned }));
+            return;
+          } catch {
+            fallbackFromLive();
+          }
+        } else if (fbLiveSessionRef.current) {
+          fbLiveSessionRef.current.sendText(cleaned);
           return;
-        } catch {
-          // Fall through to local/TTS reply if send fails
-          fallbackFromLive();
         }
       }
 

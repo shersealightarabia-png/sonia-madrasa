@@ -33,12 +33,42 @@ import {
   getDownloadURL,
   deleteObject,
 } from 'firebase/storage';
+import {
+  initializeAppCheck,
+  ReCaptchaEnterpriseProvider,
+  type AppCheck,
+} from 'firebase/app-check';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
+export const firebaseApp = app;
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
+
+let appCheckInstance: AppCheck | null = null;
+let appCheckTried = false;
+
+/**
+ * Safely initializes Firebase App Check with reCAPTCHA Enterprise on Spark/Web
+ * when VITE_RECAPTCHA_ENTERPRISE_SITE_KEY is configured (no secret key in client).
+ */
+export function ensureFirebaseAppCheck(): boolean {
+  if (appCheckInstance) return true;
+  if (appCheckTried || typeof window === 'undefined') return false;
+  appCheckTried = true;
+  const siteKey = String(import.meta.env?.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY || '').trim();
+  if (!siteKey) return false;
+  try {
+    appCheckInstance = initializeAppCheck(app, {
+      provider: new ReCaptchaEnterpriseProvider(siteKey),
+      isTokenAutoRefreshEnabled: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
