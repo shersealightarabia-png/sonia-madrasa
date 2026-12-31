@@ -319,7 +319,7 @@ export function generateLocalTutorReply(params: {
         indexedFilesCount === 0
           ? `لا توجد ملفات محملة لمادة ${subject.name} على جهازك حالياً.`
           : `الكلمة «${effectiveQuery}» مش موجودة في الـ ${indexedFilesCount} ملف المحملين لمادة ${subject.name}.`,
-        'المعلمة سونيا لا تخترع أي معلومة خارج ملفات المنهج.',
+        'الأستاذة سونيا لا تخترع أي معلومة خارج ملفات المنهج.',
         'اكتب «كملي» لتصفح الدروس المحملة أو استخدم أيقونة البحث بالأعلى.',
       ],
       sourceNote: `${subject.name} • بحث محلي بدون نت`,

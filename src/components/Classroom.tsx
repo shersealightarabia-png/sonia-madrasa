@@ -12,10 +12,6 @@ import {
   Search,
   WifiOff,
   FileCheck2,
-  Settings,
-  X,
-  Play,
-  AlertCircle,
 } from 'lucide-react';
 import {
   StudentProfile,
@@ -32,13 +28,15 @@ import {
   generateLocalTutorReply,
   splitPageIntoLines,
 } from '../lib/localTutorEngine';
-import {
-  EGYPTIAN_VOICE_INSTALL_STEPS,
-  PREFERRED_VOICE_STORAGE_KEY,
-  listArabicVoices,
-  pickBestArabicVoice,
-} from '../lib/egyptianVoice';
 import { CallStatus, createHandsFreeVoiceController } from '../lib/handsFreeVoice';
+import {
+  probeSoniaBackend,
+  requestKoreTts,
+  playBase64AudioClip,
+  float32ToPcm16Base64,
+  pcm16Base64ToFloat32,
+} from '../lib/koreVoiceClient';
+import { getOrCreateOutputAudioContext, unlockAudioPlayback } from '../lib/audioUnlock';
 
 interface ClassroomProps {
   student: StudentProfile;
@@ -62,10 +60,48 @@ interface ChatMessage {
   sender: 'student' | 'sonia';
   text: string;
   via?: 'voice' | 'text';
+  streaming?: boolean;
 }
+
+type VoiceMode = 'local' | 'tts' | 'live';
 
 function splitWords(line: string): string[] {
   return line.trim().split(/\s+/).filter(Boolean);
+}
+
+function downsampleTo16k(input: Float32Array, inputRate: number): Float32Array {
+  const targetRate = 16000;
+  if (!input.length || inputRate === targetRate) return input;
+  const ratio = inputRate / targetRate;
+  const outLength = Math.max(1, Math.round(input.length / ratio));
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += input[j];
+      count++;
+    }
+    out[i] = count > 0 ? sum / count : input[Math.min(start, input.length - 1)];
+  }
+  return out;
+}
+
+function buildCurriculumContext(files: CurriculumFileRecord[], subjectId: SubjectId): string {
+  const matched = files.filter((f) => f.subjectId === subjectId && f.contentText && f.contentText.trim().length > 10);
+  if (!matched.length) return '';
+  let combined = '';
+  for (const f of matched) {
+    const header = `\n### ${f.title || f.fileName} (${f.term === 'term2' ? 'الترم الثاني' : 'الترم الأول'})\n`;
+    const body = (f.contentText || '').trim();
+    if (!body) continue;
+    const remaining = 24000 - combined.length;
+    if (remaining <= 100) break;
+    combined += (header + body).slice(0, remaining);
+  }
+  return combined.trim();
 }
 
 const CornerFiligree: React.FC<{ pos: 'tl' | 'tr' | 'bl' | 'br'; light?: boolean }> = ({ pos, light }) => {
@@ -118,27 +154,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
     'speechSynthesis' in window &&
     typeof SpeechSynthesisUtterance !== 'undefined';
 
-  // Available TTS voices (loaded via getVoices + onvoiceschanged)
-  const [allVoices, setAllVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [preferredVoiceURI, setPreferredVoiceURI] = useState<string>(() => {
-    try {
-      return localStorage.getItem(PREFERRED_VOICE_STORAGE_KEY) || '';
-    } catch {
-      return '';
-    }
-  });
-  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
-
-  const arabicVoices = useMemo(() => listArabicVoices(allVoices), [allVoices]);
-  const selectedVoiceInfo = useMemo(
-    () => pickBestArabicVoice(allVoices, preferredVoiceURI || null),
-    [allVoices, preferredVoiceURI]
-  );
-  const hasAnyEgyptianVoice = useMemo(
-    () => pickBestArabicVoice(allVoices, null).isEgyptian,
-    [allVoices]
-  );
-
   // Hands-free call state (NO mic button!)
   const [callStatus, setCallStatus] = useState<CallStatus>(
     recognitionCtor ? 'starting' : 'unsupported'
@@ -148,12 +163,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [isBreak, setIsBreak] = useState(false);
   const [showOfflineSearch, setShowOfflineSearch] = useState(false);
-  const [voiceNotice, setVoiceNotice] = useState<string>(
-    recognitionCtor
-      ? ''
-      : 'المتصفح مش بيدعم السماع التلقائي — تقدر تكتب سؤالك مباشرة في المربع.'
-  );
-  const [highlightInput, setHighlightInput] = useState(!recognitionCtor);
+  const [voiceNotice, setVoiceNotice] = useState<string>('');
+  const [highlightInput, setHighlightInput] = useState(false);
   const [questionInput, setQuestionInput] = useState('');
   const [chatLog, setChatLog] = useState<ChatMessage[]>([
     {
@@ -180,14 +191,42 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const controllerRef = useRef<ReturnType<typeof createHandsFreeVoiceController> | null>(null);
   const isBreakRef = useRef(false);
   const voiceMutedRef = useRef(false);
-  const selectedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
   const handleStudentTurnRef = useRef<(text: string, via?: 'voice' | 'text') => void>(() => {});
+  const mountedRef = useRef(true);
+
+  // Dual-mode natural Kore voice refs (auto-enabled only when server.ts responds JSON)
+  const voiceModeRef = useRef<VoiceMode>('local');
+  const backendTtsAvailableRef = useRef(false);
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveConnectedRef = useRef(false);
+  const liveTurnCompleteRef = useRef(true);
+  const liveSpeakingRef = useRef(false);
+  const liveResumeMicTimerRef = useRef<number | null>(null);
+  const liveMicStreamRef = useRef<MediaStream | null>(null);
+  const liveMicCtxRef = useRef<AudioContext | null>(null);
+  const liveMicNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const liveActiveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const liveNextPlayTimeRef = useRef(0);
+  const activeTtsClipRef = useRef<{ stop: () => void } | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const speakSeqRef = useRef(0);
+  const liveGreetingReceivedRef = useRef(false);
+  const curriculumFilesRef = useRef(curriculumFiles);
+  const boardRef = useRef(board);
 
   // Real session tracking for automatic Parent Lesson Report
   const sessionStartRef = useRef<number>(Date.now());
   const questionsAskedRef = useRef<string[]>([]);
   const weakPointsRef = useRef<string[]>([]);
   const savedReportForSessionRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    curriculumFilesRef.current = curriculumFiles;
+  }, [curriculumFiles]);
+
+  useEffect(() => {
+    boardRef.current = board;
+  }, [board]);
 
   useEffect(() => {
     isBreakRef.current = isBreak;
@@ -198,42 +237,18 @@ export const Classroom: React.FC<ClassroomProps> = ({
   }, [voiceMuted]);
 
   useEffect(() => {
-    selectedVoiceRef.current = selectedVoiceInfo.voice;
-  }, [selectedVoiceInfo.voice]);
-
-  // Discover all installed voices via getVoices() + onvoiceschanged
-  useEffect(() => {
-    if (!ttsSupported) return;
-    const refreshVoices = () => {
-      try {
-        const list = window.speechSynthesis.getVoices() || [];
-        setAllVoices([...list]);
-      } catch {}
-    };
-    refreshVoices();
-    const synth = window.speechSynthesis;
-    if ('onvoiceschanged' in synth) {
-      synth.addEventListener('voiceschanged', refreshVoices);
-    }
-    const retry1 = window.setTimeout(refreshVoices, 400);
-    const retry2 = window.setTimeout(refreshVoices, 1400);
-    return () => {
-      if ('onvoiceschanged' in synth) {
-        synth.removeEventListener('voiceschanged', refreshVoices);
-      }
-      window.clearTimeout(retry1);
-      window.clearTimeout(retry2);
-    };
-  }, [ttsSupported]);
-
-  useEffect(() => {
     const onOnline = () => setIsOffline(false);
     const onOffline = () => setIsOffline(true);
+    const onFirstGesture = () => {
+      void unlockAudioPlayback();
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('pointerdown', onFirstGesture, { passive: true });
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('pointerdown', onFirstGesture);
     };
   }, []);
 
@@ -241,73 +256,125 @@ export const Classroom: React.FC<ClassroomProps> = ({
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [chatLog, interimText]);
 
-  const stopSpeech = useCallback(() => {
+  const stopBrowserTts = useCallback(() => {
     try {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     } catch {}
-    setIsSpeaking(false);
-    controllerRef.current?.notifyTeacherSpeakingEnd();
   }, []);
 
-  const speakArabic = useCallback(
-    (text: string, overrideVoice?: SpeechSynthesisVoice | null) => {
-      if (isBreakRef.current || voiceMutedRef.current) {
+  const stopKoreTtsClip = useCallback(() => {
+    try {
+      ttsAbortRef.current?.abort();
+    } catch {}
+    ttsAbortRef.current = null;
+    try {
+      activeTtsClipRef.current?.stop();
+    } catch {}
+    activeTtsClipRef.current = null;
+  }, []);
+
+  const clearLiveAudioQueue = useCallback(() => {
+    if (liveResumeMicTimerRef.current !== null) {
+      window.clearTimeout(liveResumeMicTimerRef.current);
+      liveResumeMicTimerRef.current = null;
+    }
+    for (const src of liveActiveSourcesRef.current) {
+      try {
+        src.onended = null;
+        src.stop();
+      } catch {}
+    }
+    liveActiveSourcesRef.current.clear();
+    liveNextPlayTimeRef.current = 0;
+    liveSpeakingRef.current = false;
+  }, []);
+
+  const stopLiveMicCapture = useCallback(() => {
+    try {
+      liveMicNodeRef.current?.disconnect();
+    } catch {}
+    liveMicNodeRef.current = null;
+    try {
+      liveMicCtxRef.current?.close();
+    } catch {}
+    liveMicCtxRef.current = null;
+    if (liveMicStreamRef.current) {
+      for (const track of liveMicStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {}
+      }
+      liveMicStreamRef.current = null;
+    }
+  }, []);
+
+  const teardownLiveSession = useCallback(() => {
+    liveConnectedRef.current = false;
+    liveTurnCompleteRef.current = true;
+    clearLiveAudioQueue();
+    stopLiveMicCapture();
+    const ws = liveWsRef.current;
+    liveWsRef.current = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        ws.close();
+      } catch {}
+    }
+  }, [clearLiveAudioQueue, stopLiveMicCapture]);
+
+  const stopSpeech = useCallback(() => {
+    speakSeqRef.current += 1;
+    stopKoreTtsClip();
+    stopBrowserTts();
+    clearLiveAudioQueue();
+    setIsSpeaking(false);
+    controllerRef.current?.notifyTeacherSpeakingEnd();
+  }, [clearLiveAudioQueue, stopBrowserTts, stopKoreTtsClip]);
+
+  const speakWithBrowserFallback = useCallback(
+    (clean: string, seq: number) => {
+      if (seq !== speakSeqRef.current || isBreakRef.current || voiceMutedRef.current) {
         controllerRef.current?.notifyTeacherSpeakingEnd();
         return;
       }
       if (!ttsSupported) {
-        setVoiceNotice('صوت المتصفح غير مدعوم على الجهاز ده — الرد مكتوب قدامك.');
+        setIsSpeaking(false);
         controllerRef.current?.notifyTeacherSpeakingEnd();
         return;
       }
-
-      const clean = text.replace(/\s+/g, ' ').trim();
-      if (!clean) {
-        controllerRef.current?.notifyTeacherSpeakingEnd();
-        return;
-      }
-
-      // Immediately pause continuous listening BEFORE Sonia speaks so she NEVER hears herself!
-      controllerRef.current?.notifyTeacherSpeakingStart();
 
       try {
         window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(clean);
-        const chosen = overrideVoice !== undefined ? overrideVoice : selectedVoiceRef.current;
-        if (chosen) {
-          utterance.voice = chosen;
-          utterance.lang = chosen.lang || 'ar-EG';
-        } else {
-          utterance.lang = 'ar-EG';
-        }
-        // Natural warm Egyptian teacher cadence
-        utterance.rate = 0.96;
-        utterance.pitch = 1.02;
+        utterance.lang = 'ar';
+        utterance.rate = 0.94;
+        utterance.pitch = 1.04;
 
         let settled = false;
         const finishSpeaking = () => {
           if (settled) return;
           settled = true;
-          setIsSpeaking(false);
-          // Automatically resume continuous listening right after Sonia finishes!
+          if (seq === speakSeqRef.current) {
+            setIsSpeaking(false);
+          }
           controllerRef.current?.notifyTeacherSpeakingEnd();
         };
 
-        utterance.onstart = () => setIsSpeaking(true);
-        utterance.onend = finishSpeaking;
-        utterance.onerror = (ev) => {
-          if (ev.error !== 'interrupted' && ev.error !== 'canceled') {
-            setVoiceNotice('الصوت مشتغلش تلقائي — تقدر تضغط «اسمعي الصوت» من إعدادات الصوت أو تقرأ الرد.');
-          }
-          finishSpeaking();
+        utterance.onstart = () => {
+          if (seq === speakSeqRef.current) setIsSpeaking(true);
         };
+        utterance.onend = finishSpeaking;
+        utterance.onerror = finishSpeaking;
 
         setIsSpeaking(true);
         window.speechSynthesis.speak(utterance);
 
-        // Safety watchdog in case a mobile browser swallows onend
         const estMs = Math.max(4000, Math.min(28000, clean.length * 105 + 2500));
         window.setTimeout(() => {
           if (!settled && !window.speechSynthesis.speaking) {
@@ -316,24 +383,97 @@ export const Classroom: React.FC<ClassroomProps> = ({
         }, estMs);
       } catch {
         setIsSpeaking(false);
-        setVoiceNotice('الصوت مش متاح دلوقتي — الرد المكتوب ظاهر قدامك.');
         controllerRef.current?.notifyTeacherSpeakingEnd();
       }
     },
     [ttsSupported]
   );
 
-  // Start hands-free continuous listening automatically when Classroom opens (NO talk button!)
-  useEffect(() => {
+  // Speaks with natural Kore voice via POST /api/sonia-tts when backend is available,
+  // and silently falls back to browser speechSynthesis on static Spark hosting or failure.
+  const speakArabic = useCallback(
+    (text: string) => {
+      const seq = ++speakSeqRef.current;
+      stopKoreTtsClip();
+      stopBrowserTts();
+
+      if (isBreakRef.current || voiceMutedRef.current) {
+        setIsSpeaking(false);
+        controllerRef.current?.notifyTeacherSpeakingEnd();
+        return;
+      }
+
+      const clean = text.replace(/\s+/g, ' ').trim();
+      if (!clean) {
+        setIsSpeaking(false);
+        controllerRef.current?.notifyTeacherSpeakingEnd();
+        return;
+      }
+
+      // Immediately pause continuous listening BEFORE Sonia speaks so she NEVER hears herself!
+      controllerRef.current?.notifyTeacherSpeakingStart();
+
+      if (backendTtsAvailableRef.current) {
+        const abort = new AbortController();
+        ttsAbortRef.current = abort;
+        setIsSpeaking(true);
+
+        void (async () => {
+          const clip = await requestKoreTts(clean, abort.signal);
+          if (seq !== speakSeqRef.current || abort.signal.aborted || isBreakRef.current || voiceMutedRef.current) {
+            return;
+          }
+          if (!clip) {
+            // Silent clean fallback — zero error popup or stuck UI!
+            speakWithBrowserFallback(clean, seq);
+            return;
+          }
+          activeTtsClipRef.current = playBase64AudioClip(clip.audioBase64, clip.mimeType, {
+            onStart: () => {
+              if (seq === speakSeqRef.current) setIsSpeaking(true);
+            },
+            onEnd: () => {
+              activeTtsClipRef.current = null;
+              if (seq === speakSeqRef.current) setIsSpeaking(false);
+              controllerRef.current?.notifyTeacherSpeakingEnd();
+            },
+            onError: () => {
+              activeTtsClipRef.current = null;
+              speakWithBrowserFallback(clean, seq);
+            },
+          });
+        })();
+        return;
+      }
+
+      speakWithBrowserFallback(clean, seq);
+    },
+    [speakWithBrowserFallback, stopBrowserTts, stopKoreTtsClip]
+  );
+
+  // Start local hands-free continuous SpeechRecognition (used in 'local' and 'tts' modes)
+  const ensureHandsFreeController = useCallback(() => {
+    if (controllerRef.current) {
+      if (!isBreakRef.current) controllerRef.current.start();
+      return;
+    }
+    if (!recognitionCtor) {
+      setCallStatus('unsupported');
+      setVoiceNotice('المتصفح مش بيدعم السماع التلقائي — تقدر تكتب سؤالك مباشرة في المربع.');
+      setHighlightInput(true);
+      return;
+    }
     const controller = createHandsFreeVoiceController({
-      createRecognition: recognitionCtor ? () => new recognitionCtor() : null,
+      createRecognition: () => new recognitionCtor(),
       onTranscript: (finalText) => {
         setVoiceNotice('');
         setHighlightInput(false);
         handleStudentTurnRef.current(finalText, 'voice');
       },
       onInterim: (text) => setInterimText(text),
-      onStatusChange: (status) => setCallStatus(status),
+      onStatusChange: (status) => {
+        if (voiceModeRef.current !== 'live') setCallStatus(status);
+      },
       onPermissionDenied: () => {
         setVoiceNotice('إذن الميكروفون مرفوض — اسمح به من المتصفح أو اكتب سؤالك في المربع بالأسفل.');
         setHighlightInput(true);
@@ -343,16 +483,193 @@ export const Classroom: React.FC<ClassroomProps> = ({
       afterSpeakDelayMs: 380,
     });
     controllerRef.current = controller;
-    controller.start();
-
-    return () => {
-      controller.stop();
-      controllerRef.current = null;
-      try {
-        window.speechSynthesis?.cancel();
-      } catch {}
-    };
+    if (!isBreakRef.current) {
+      controller.start();
+    }
   }, [recognitionCtor]);
+
+  const stopHandsFreeController = useCallback(() => {
+    if (controllerRef.current) {
+      controllerRef.current.stop();
+      controllerRef.current = null;
+    }
+    setInterimText('');
+  }, []);
+
+  const appendLiveTranscript = useCallback(
+    (sender: 'student' | 'sonia', chunk: string) => {
+      const piece = chunk.replace(/\s+/g, ' ');
+      if (!piece.trim()) return;
+      if (sender === 'student') {
+        setInterimText('');
+      }
+      setChatLog((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.sender === sender && last.streaming) {
+          const next = prev.slice(0, -1);
+          next.push({
+            ...last,
+            text: `${last.text}${last.text.endsWith(' ') || piece.startsWith(' ') ? '' : ' '}${piece}`.trim(),
+          });
+          return next;
+        }
+        return [
+          ...prev.slice(-14),
+          {
+            id: `${sender}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            sender,
+            text: piece.trim(),
+            via: sender === 'student' ? 'voice' : 'text',
+            streaming: true,
+          },
+        ];
+      });
+    },
+    []
+  );
+
+  const sealLiveTranscripts = useCallback((sender?: 'student' | 'sonia') => {
+    setChatLog((prev) => {
+      const last = prev[prev.length - 1];
+      if (!last || !last.streaming) return prev;
+      if (sender && last.sender !== sender) return prev;
+      if (last.sender === 'student' && last.text.trim()) {
+        questionsAskedRef.current.push(last.text.trim());
+      }
+      const next = prev.slice(0, -1);
+      next.push({ ...last, streaming: false });
+      return next;
+    });
+  }, []);
+
+  const scheduleLivePcmChunk = useCallback((base64Pcm: string) => {
+    if (voiceMutedRef.current || isBreakRef.current) return;
+    try {
+      const ctx = getOrCreateOutputAudioContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const samples = pcm16Base64ToFloat32(base64Pcm);
+      if (!samples.length) return;
+      const buf = ctx.createBuffer(1, samples.length, 24000);
+      buf.getChannelData(0).set(samples);
+
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+
+      const startAt = Math.max(ctx.currentTime + 0.02, liveNextPlayTimeRef.current);
+      liveNextPlayTimeRef.current = startAt + buf.duration;
+
+      if (liveResumeMicTimerRef.current !== null) {
+        window.clearTimeout(liveResumeMicTimerRef.current);
+        liveResumeMicTimerRef.current = null;
+      }
+
+      liveActiveSourcesRef.current.add(src);
+      liveSpeakingRef.current = true;
+      setIsSpeaking(true);
+      setCallStatus('speaking');
+
+      src.onended = () => {
+        liveActiveSourcesRef.current.delete(src);
+        if (liveActiveSourcesRef.current.size === 0 && liveTurnCompleteRef.current) {
+          // Small tail delay so room echo decays before streaming mic again
+          liveResumeMicTimerRef.current = window.setTimeout(() => {
+            liveResumeMicTimerRef.current = null;
+            if (liveActiveSourcesRef.current.size === 0) {
+              liveSpeakingRef.current = false;
+              setIsSpeaking(false);
+              if (voiceModeRef.current === 'live' && !isBreakRef.current) {
+                setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+              }
+            }
+          }, 280);
+        }
+      };
+
+      src.start(startAt);
+    } catch {
+      // Ignore individual playback decode failures
+    }
+  }, []);
+
+  const startLiveMicCapture = useCallback(async () => {
+    if (liveMicStreamRef.current || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!mountedRef.current || voiceModeRef.current !== 'live') {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      liveMicStreamRef.current = stream;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      liveMicCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(2048, 1, 1);
+      liveMicNodeRef.current = processor;
+
+      processor.onaudioprocess = (ev) => {
+        if (
+          voiceModeRef.current !== 'live' ||
+          !liveConnectedRef.current ||
+          isBreakRef.current ||
+          liveSpeakingRef.current
+        ) {
+          return;
+        }
+        const ws = liveWsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const raw = ev.inputBuffer.getChannelData(0);
+        const down = downsampleTo16k(raw, ctx.sampleRate);
+        const data = float32ToPcm16Base64(down);
+        try {
+          ws.send(JSON.stringify({ type: 'audio', data }));
+        } catch {}
+      };
+
+      source.connect(processor);
+      // Connect to a silent gain node so onaudioprocess fires without echoing mic to speakers
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+
+      if (!liveSpeakingRef.current && !isBreakRef.current) {
+        setCallStatus('listening');
+      }
+      setVoiceNotice('');
+      setHighlightInput(false);
+    } catch {
+      // Mic denied or unavailable: keep Live WS open for text input & let student type
+      setCallStatus('denied');
+      setVoiceNotice('إذن الميكروفون مرفوض — اسمح به من المتصفح أو اكتب سؤالك في المربع بالأسفل.');
+      setHighlightInput(true);
+    }
+  }, []);
+
+  const fallbackFromLive = useCallback(
+    (greetingText?: string) => {
+      teardownLiveSession();
+      const nextMode: VoiceMode = backendTtsAvailableRef.current ? 'tts' : 'local';
+      voiceModeRef.current = nextMode;
+      ensureHandsFreeController();
+      if (greetingText && !liveGreetingReceivedRef.current) {
+        speakArabic(greetingText);
+      }
+    },
+    [ensureHandsFreeController, speakArabic, teardownLiveSession]
+  );
 
   // Build & save real Lesson Report into Firestore + localStorage for Parent
   const saveLessonReportNow = useCallback(
@@ -392,11 +709,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
   );
 
   const handleLeaveClass = async () => {
-    controllerRef.current?.stop();
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {}
-    setIsSpeaking(false);
+    stopSpeech();
+    stopHandsFreeController();
+    teardownLiveSession();
     await saveLessonReportNow(false);
     onBack();
   };
@@ -411,16 +726,20 @@ export const Classroom: React.FC<ClassroomProps> = ({
     window.setTimeout(() => setReportSavedBanner(''), 3500);
   };
 
-  // Reset board cleanly whenever subject changes
+  // Auto-detect server.ts (natural Kore voice) on mount & whenever subject changes.
+  // On static Firebase Hosting Spark (HTML rewrite), fails silently with ZERO errors and runs locally!
   useEffect(() => {
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {}
-    setIsSpeaking(false);
+    mountedRef.current = true;
+    let cancelled = false;
+
+    stopSpeech();
+    teardownLiveSession();
+    liveGreetingReceivedRef.current = false;
+
     const fresh = buildInitialLocalLesson({
       studentName: student.name,
       subjectId,
-      curriculumFiles,
+      curriculumFiles: curriculumFilesRef.current,
     });
     sessionStartRef.current = Date.now();
     questionsAskedRef.current = [];
@@ -432,11 +751,173 @@ export const Classroom: React.FC<ClassroomProps> = ({
     setRevealedCount(fresh.board.bullets.length);
     setActiveLineIndex(0);
     setActiveWordIndex(0);
-    controllerRef.current?.notifyTeacherSpeakingEnd();
+
+    const startDualMode = async () => {
+      const health = await probeSoniaBackend('', 2200);
+      if (cancelled || !mountedRef.current) return;
+
+      backendTtsAvailableRef.current = health.available && health.geminiConfigured;
+
+      // Case 1: Static Firebase Hosting Spark (no server.ts) or offline → pure local hands-free voice
+      if (!health.available || (!health.liveConfigured && !health.geminiConfigured)) {
+        voiceModeRef.current = 'local';
+        ensureHandsFreeController();
+        if (!isBreakRef.current) {
+          speakArabic(fresh.spokenText);
+        }
+        return;
+      }
+
+      // Case 2: Live WS voice (gemini-4-live, voice Kore) is available!
+      if (health.liveConfigured && !isBreakRef.current && typeof WebSocket !== 'undefined') {
+        try {
+          const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+          const wsUrl = `${proto}//${window.location.host}/api/live-sonia?subjectId=${encodeURIComponent(
+            subjectId
+          )}&studentName=${encodeURIComponent(student.name || 'البطل')}`;
+
+          const ws = new WebSocket(wsUrl);
+          liveWsRef.current = ws;
+
+          // Safety timeout so we NEVER hang on connecting
+          const connectWatchdog = window.setTimeout(() => {
+            if (!cancelled && !liveConnectedRef.current) {
+              fallbackFromLive(fresh.spokenText);
+            }
+          }, 5500);
+
+          ws.onopen = () => {
+            if (cancelled || !mountedRef.current) {
+              ws.close();
+              return;
+            }
+            const ctxText = buildCurriculumContext(curriculumFilesRef.current, subjectId);
+            try {
+              ws.send(JSON.stringify({ type: 'init', curriculumContext: ctxText }));
+            } catch {}
+          };
+
+          ws.onmessage = (ev) => {
+            if (cancelled || !mountedRef.current) return;
+            try {
+              const msg = JSON.parse(String(ev.data || '{}'));
+              if (msg.type === 'status' && msg.status === 'connected') {
+                window.clearTimeout(connectWatchdog);
+                liveConnectedRef.current = true;
+                voiceModeRef.current = 'live';
+                // Release browser SpeechRecognition so live mic stream owns the microphone cleanly
+                stopHandsFreeController();
+                stopKoreTtsClip();
+                stopBrowserTts();
+                void startLiveMicCapture();
+                return;
+              }
+              if (msg.type === 'input_transcript' && msg.text) {
+                sealLiveTranscripts('sonia');
+                appendLiveTranscript('student', String(msg.text));
+                return;
+              }
+              if (msg.type === 'output_transcript' && msg.text) {
+                liveGreetingReceivedRef.current = true;
+                liveTurnCompleteRef.current = false;
+                sealLiveTranscripts('student');
+                appendLiveTranscript('sonia', String(msg.text));
+                return;
+              }
+              if (msg.type === 'audio' && msg.data) {
+                liveGreetingReceivedRef.current = true;
+                liveTurnCompleteRef.current = false;
+                scheduleLivePcmChunk(String(msg.data));
+                return;
+              }
+              if (msg.type === 'board_update' && msg.args) {
+                const args = msg.args;
+                const nextBullets = Array.isArray(args.bullets)
+                  ? args.bullets.map((b: unknown) => String(b || '').trim()).filter(Boolean)
+                  : [];
+                if (nextBullets.length > 0 || args.title) {
+                  setBoard((prev) => ({
+                    title: String(args.title || prev.title),
+                    subtitle: `${subject.name} • حصة مباشرة مع الأستاذة سونيا`,
+                    bullets: nextBullets.length > 0 ? nextBullets : prev.bullets,
+                    sourceNote: String(args.sourceNote || prev.sourceNote || `${subject.name} • مباشر`),
+                    inCurriculum: true,
+                  }));
+                  setRevealedCount(Math.max(1, nextBullets.length));
+                  setActiveLineIndex(0);
+                  setActiveWordIndex(0);
+                }
+                return;
+              }
+              if (msg.type === 'interrupted') {
+                clearLiveAudioQueue();
+                sealLiveTranscripts('sonia');
+                setIsSpeaking(false);
+                if (voiceModeRef.current === 'live' && !isBreakRef.current) {
+                  setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+                }
+                return;
+              }
+              if (msg.type === 'turn_complete') {
+                liveTurnCompleteRef.current = true;
+                sealLiveTranscripts();
+                if (liveActiveSourcesRef.current.size === 0) {
+                  liveSpeakingRef.current = false;
+                  setIsSpeaking(false);
+                  if (voiceModeRef.current === 'live' && !isBreakRef.current) {
+                    setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
+                  }
+                }
+                return;
+              }
+              if (msg.type === 'error' || msg.type === 'disconnected') {
+                window.clearTimeout(connectWatchdog);
+                fallbackFromLive(fresh.spokenText);
+              }
+            } catch {
+              // Ignore malformed message
+            }
+          };
+
+          ws.onerror = () => {
+            window.clearTimeout(connectWatchdog);
+            if (!cancelled) fallbackFromLive(fresh.spokenText);
+          };
+
+          ws.onclose = () => {
+            window.clearTimeout(connectWatchdog);
+            if (!cancelled && voiceModeRef.current === 'live') {
+              fallbackFromLive(fresh.spokenText);
+            }
+          };
+          return;
+        } catch {
+          fallbackFromLive(fresh.spokenText);
+          return;
+        }
+      }
+
+      // Case 3: POST /api/sonia-tts (Kore) + hands-free SpeechRecognition
+      voiceModeRef.current = 'tts';
+      ensureHandsFreeController();
+      if (!isBreakRef.current) {
+        speakArabic(fresh.spokenText);
+      }
+    };
+
+    void startDualMode();
+
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+      stopSpeech();
+      stopHandsFreeController();
+      teardownLiveSession();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subjectId]);
 
-  // Progressive line/word highlight while speechSynthesis is speaking
+  // Progressive line/word highlight while Sonia is speaking
   useEffect(() => {
     if (!isSpeaking || isBreak) return;
     const lines = board.bullets;
@@ -485,11 +966,25 @@ export const Classroom: React.FC<ClassroomProps> = ({
     setActiveWordIndex(0);
 
     const speech = `يلا نفتح سوا ${initialLessonPage.lesson}، ${initialLessonPage.pageLabel} من ${initialLessonPage.fileTitle}. ${safeBullets.slice(0, 3).join('. ')}`;
-    setChatLog((prev) => [
-      ...prev.slice(-10),
-      { id: `s_${Date.now()}`, sender: 'sonia', text: speech, via: 'text' },
-    ]);
-    speakArabic(speech);
+
+    if (voiceModeRef.current === 'live' && liveWsRef.current?.readyState === WebSocket.OPEN) {
+      try {
+        liveWsRef.current.send(
+          JSON.stringify({
+            type: 'text',
+            text: `اشرحي للطالب الآن من كتابه: ${initialLessonPage.lesson} (${initialLessonPage.pageLabel}) — المحتوى:\n${safeBullets.join('\n')}`,
+          })
+        );
+      } catch {
+        speakArabic(speech);
+      }
+    } else {
+      setChatLog((prev) => [
+        ...prev.slice(-10),
+        { id: `s_${Date.now()}`, sender: 'sonia', text: speech, via: 'text' },
+      ]);
+      speakArabic(speech);
+    }
     onClearInitialLessonPage?.();
   }, [initialLessonPage, onClearInitialLessonPage, speakArabic]);
 
@@ -498,19 +993,36 @@ export const Classroom: React.FC<ClassroomProps> = ({
       const cleaned = text.trim();
       if (!cleaned) return;
 
+      void unlockAudioPlayback();
       setIsBreak(false);
       controllerRef.current?.setBreak(false);
       setQuestionInput('');
       setHighlightInput(false);
       questionsAskedRef.current.push(cleaned);
 
+      // In live Kore WS mode, send typed text straight to الأستاذة سونيا!
+      if (voiceModeRef.current === 'live' && liveWsRef.current?.readyState === WebSocket.OPEN) {
+        sealLiveTranscripts();
+        setChatLog((prev) => [
+          ...prev.slice(-14),
+          { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
+        ]);
+        try {
+          liveWsRef.current.send(JSON.stringify({ type: 'text', text: cleaned }));
+          return;
+        } catch {
+          // Fall through to local/TTS reply if send fails
+          fallbackFromLive();
+        }
+      }
+
       const reply = generateLocalTutorReply({
         studentName: student.name,
         subjectId,
         userText: cleaned,
-        curriculumFiles,
+        curriculumFiles: curriculumFilesRef.current,
         currentCursor: pageCursor,
-        currentBoard: board,
+        currentBoard: boardRef.current,
       });
 
       if (!reply.board.inCurriculum && !/(اهلا|سلام|شكرا)/.test(cleaned)) {
@@ -531,33 +1043,22 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       speakArabic(reply.spokenText);
     },
-    [board, curriculumFiles, pageCursor, speakArabic, student.name, subjectId]
+    [fallbackFromLive, pageCursor, sealLiveTranscripts, speakArabic, student.name, subjectId]
   );
 
   useEffect(() => {
     handleStudentTurnRef.current = handleStudentTurn;
   }, [handleStudentTurn]);
 
-  const handleSelectVoice = (voiceURI: string) => {
-    setPreferredVoiceURI(voiceURI);
-    try {
-      if (voiceURI) localStorage.setItem(PREFERRED_VOICE_STORAGE_KEY, voiceURI);
-      else localStorage.removeItem(PREFERRED_VOICE_STORAGE_KEY);
-    } catch {}
-  };
-
-  const handleTestVoice = () => {
-    const sample = 'أهلاً بيك يا بطل! أنا الأستاذة سونيا، جاهزة أشرحلك المنهج ببساطة وبالعامية المصرية.';
-    const pick = pickBestArabicVoice(allVoices, preferredVoiceURI || null);
-    speakArabic(sample, pick.voice);
-  };
-
   const toggleVoiceMute = () => {
     if (voiceMuted) {
       setVoiceMuted(false);
       voiceMutedRef.current = false;
-      const lastSonia = [...chatLog].reverse().find((m) => m.sender === 'sonia');
-      if (lastSonia) speakArabic(lastSonia.text);
+      void unlockAudioPlayback();
+      if (voiceModeRef.current !== 'live') {
+        const lastSonia = [...chatLog].reverse().find((m) => m.sender === 'sonia');
+        if (lastSonia) speakArabic(lastSonia.text);
+      }
     } else {
       setVoiceMuted(true);
       voiceMutedRef.current = true;
@@ -570,10 +1071,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
       const next = !prev;
       controllerRef.current?.setBreak(next);
       if (next) {
-        try {
-          window.speechSynthesis?.cancel();
-        } catch {}
-        setIsSpeaking(false);
+        stopSpeech();
+      } else if (voiceModeRef.current === 'live' && liveConnectedRef.current) {
+        setCallStatus(liveMicStreamRef.current ? 'listening' : 'denied');
       }
       return next;
     });
@@ -759,17 +1259,8 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowVoiceSettings(true)}
-                  title="إعدادات صوت المعلمة"
-                  aria-label="إعدادات صوت المعلمة"
-                  className="w-8 h-8 rounded-full border border-[#d4af37]/80 bg-white/85 text-[#0c2246] flex items-center justify-center cursor-pointer"
-                >
-                  <Settings className="w-4 h-4 text-[#0c2246]" />
-                </button>
-                <button
-                  type="button"
                   onClick={toggleVoiceMute}
-                  aria-label={voiceMuted ? 'تشغيل صوت المعلمة' : 'كتم صوت المعلمة'}
+                  aria-label={voiceMuted ? 'تشغيل صوت الأستاذة سونيا' : 'كتم صوت الأستاذة سونيا'}
                   className="w-8 h-8 rounded-full border border-[#d4af37]/80 bg-white/85 text-[#0c2246] flex items-center justify-center cursor-pointer"
                 >
                   {voiceMuted ? (
@@ -781,20 +1272,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
               </div>
             </div>
             <div className="gold-divider mb-1.5 shrink-0" />
-
-            {/* Honest non-Egyptian voice hint bar if applicable */}
-            {!hasAnyEgyptianVoice && allVoices.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowVoiceSettings(true)}
-                className="shrink-0 mb-1.5 rounded-xl bg-amber-50 border border-amber-300 px-2.5 py-1 text-[9.5px] font-bold text-amber-950 flex items-center justify-between gap-2 text-right cursor-pointer"
-              >
-                <span className="truncate">
-                  الصوت الحالي: {selectedVoiceInfo.displayLabel} (ليس مصرياً)
-                </span>
-                <span className="shrink-0 underline font-black">تنزيل مصري</span>
-              </button>
-            )}
 
             {reportSavedBanner && (
               <div className="shrink-0 mb-1.5 rounded-xl bg-emerald-50 border border-emerald-300 px-2.5 py-1 text-[10px] font-bold text-emerald-900 flex items-center justify-between gap-2">
@@ -899,9 +1376,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
                   {isOffline && <WifiOff className="w-3 h-3 text-amber-700 shrink-0" />}
                   <span>{board.sourceNote || `${subject.name} • من المتصفح`}</span>
                 </span>
-                <span className="shrink-0 text-[#057a55]">
-                  {selectedVoiceInfo.isEgyptian ? 'صوت مصري ✓' : selectedVoiceInfo.voice ? 'صوت بديل' : 'حكومي عربي'}
-                </span>
+                <span className="shrink-0 text-[#057a55]">حكومي عربي</span>
               </div>
 
               {voiceNotice && (
@@ -923,7 +1398,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
                   value={questionInput}
                   onChange={(e) => setQuestionInput(e.target.value)}
                   placeholder="اتكلم مباشرة أو اكتب سؤالك هنا اختيارياً..."
-                  aria-label="اكتب سؤالك للمعلمة سونيا اختيارياً"
+                  aria-label="اكتب سؤالك للأستاذة سونيا اختيارياً"
                   className={`flex-1 min-w-0 rounded-full border-[1.8px] bg-white px-3 py-1.5 text-[11.5px] font-bold text-[#0c2246] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#d4af37] ${
                     highlightInput ? 'border-amber-500 ring-2 ring-amber-300' : 'border-[#d4af37]/80'
                   }`}
@@ -941,103 +1416,6 @@ export const Classroom: React.FC<ClassroomProps> = ({
           </div>
         </section>
       </main>
-
-      {/* Classroom Voice Settings Dialog (Egyptian Voice Selector + Honest Label + Test + Mobile Install Guide) */}
-      {showVoiceSettings && (
-        <div
-          className="fixed inset-0 z-50 bg-[#051126]/85 backdrop-blur-sm flex items-center justify-center p-4"
-          dir="rtl"
-          role="dialog"
-          aria-modal="true"
-          aria-label="إعدادات صوت المعلمة"
-        >
-          <div className="w-full max-w-md rounded-3xl bg-[#fdfaf0] border-2 border-[#e0b94b] text-[#0c2246] p-4 shadow-2xl space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-8 h-8 rounded-full bg-[#0c2246] text-[#f3d77c] flex items-center justify-center">
-                  <Volume2 className="w-4 h-4" />
-                </span>
-                <h3 className="text-sm font-black">إعدادات صوت الأستاذة سونيا</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowVoiceSettings(false)}
-                aria-label="إغلاق إعدادات الصوت"
-                className="p-1.5 rounded-full bg-slate-200 text-slate-700 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Honest Current Active Voice Box */}
-            <div
-              className={`rounded-2xl border p-3 text-xs space-y-1 ${
-                selectedVoiceInfo.isEgyptian
-                  ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
-                  : 'bg-amber-50 border-amber-300 text-amber-950'
-              }`}
-            >
-              <p className="font-black">
-                {selectedVoiceInfo.isEgyptian
-                  ? 'الصوت المختار فعلياً (مصري ✅):'
-                  : 'الصوت المختار فعلياً (مش مصري):'}
-              </p>
-              <p className="font-bold text-[11px] break-words">{selectedVoiceInfo.displayLabel}</p>
-              {selectedVoiceInfo.warningArabic && (
-                <p className="text-[10.5px] font-semibold flex items-start gap-1.5 pt-1">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                  <span>{selectedVoiceInfo.warningArabic}</span>
-                </p>
-              )}
-            </div>
-
-            {/* Dropdown of ALL available Arabic voices on this device */}
-            <div className="space-y-1.5">
-              <label className="block text-xs font-black text-[#0c2246]">
-                اختر صوت المعلمة من الأصوات العربية المتاحة ({arabicVoices.length})
-                <select
-                  value={preferredVoiceURI || selectedVoiceInfo.voice?.voiceURI || ''}
-                  onChange={(e) => handleSelectVoice(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-[#d4af37] bg-white px-3 py-2 text-xs font-bold text-[#0c2246]"
-                >
-                  {arabicVoices.length === 0 ? (
-                    <option value="">لا توجد أصوات عربية متاحة على هذا الجهاز</option>
-                  ) : (
-                    arabicVoices.map((v) => (
-                      <option key={v.voiceURI} value={v.voiceURI}>
-                        {v.name} — {v.lang}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </label>
-
-              <button
-                type="button"
-                onClick={handleTestVoice}
-                className="w-full rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white py-2.5 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Play className="w-4 h-4 fill-white" />
-                <span>اسمعي الصوت للتجربة</span>
-              </button>
-            </div>
-
-            {/* Clear Egyptian Voice Installation Guide if missing */}
-            {!hasAnyEgyptianVoice && (
-              <div className="rounded-2xl bg-white border border-slate-200 p-3 space-y-1.5">
-                <p className="text-[11px] font-black text-[#0c2246]">
-                  خطوات تنزيل صوت عربي مصري (ar-EG) على الموبايل:
-                </p>
-                <ol className="list-decimal pr-4 text-[10.5px] font-semibold text-slate-700 space-y-1 leading-relaxed">
-                  {EGYPTIAN_VOICE_INSTALL_STEPS.map((step, i) => (
-                    <li key={i}>{step}</li>
-                  ))}
-                </ol>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
 
       {showOfflineSearch && (
         <div
