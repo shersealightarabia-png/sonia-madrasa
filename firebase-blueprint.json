@@ -1,0 +1,141 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student profile strictly for 2nd Prep Egyptian Government Arabic education (2026/2027).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "age": { "type": "integer" },
+        "schoolName": { "type": "string", "maxLength": 160 },
+        "governorate": { "type": "string", "maxLength": 80 },
+        "grade": { "type": "string", "enum": ["الصف الثاني الإعدادي"] },
+        "educationType": { "type": "string", "enum": ["حكومي عربي"] },
+        "academicYear": { "type": "string", "maxLength": 20 },
+        "favoriteSubject": { "type": "string", "maxLength": 60 },
+        "weakSubject": { "type": "string", "maxLength": 60 },
+        "totalStars": { "type": "integer" },
+        "completedQuizzesCount": { "type": "integer" },
+        "secondStudentName": { "type": "string", "maxLength": 120 },
+        "secondStudentStars": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "grade", "educationType", "createdAt", "updatedAt"]
+    },
+    "CurriculumFile": {
+      "title": "CurriculumFile",
+      "description": "Indexed curriculum file (textbook, external note, review, exam bank) stored for 2nd Prep Government Arabic.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "term": { "type": "string", "enum": ["term1", "term2"] },
+        "unit": { "type": "string", "maxLength": 120 },
+        "lesson": { "type": "string", "maxLength": 160 },
+        "pageRange": { "type": "string", "maxLength": 60 },
+        "fileType": { "type": "string", "enum": ["كتاب الوزارة", "مذكرة شرح", "مراجعة نهائية", "بنك أسئلة", "نموذج امتحان"] },
+        "series": { "type": "string", "maxLength": 80 },
+        "contentText": { "type": "string", "maxLength": 200000 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "fileSize": { "type": "string", "maxLength": 40 },
+        "downloadUrl": { "type": "string", "maxLength": 1000 },
+        "storagePath": { "type": "string", "maxLength": 400 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "subjectId", "term", "fileType", "ownerId", "createdAt"]
+    },
+    "SubjectProgress": {
+      "title": "SubjectProgress",
+      "description": "Real measured progress per subject for a student; starts at 0% until tested.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "percent": { "type": "integer" },
+        "lastTopic": { "type": "string", "maxLength": 180 },
+        "lessonsCompleted": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "subjectId", "percent", "updatedAt"]
+    },
+    "QuizAttempt": {
+      "title": "QuizAttempt",
+      "description": "Verified quiz or exam attempt measuring intelligence, memory, and focus.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "title": { "type": "string", "maxLength": 180 },
+        "totalQuestions": { "type": "integer" },
+        "correctCount": { "type": "integer" },
+        "scorePercent": { "type": "integer" },
+        "intelligenceScore": { "type": "integer" },
+        "memoryScore": { "type": "integer" },
+        "focusScore": { "type": "integer" },
+        "durationSeconds": { "type": "integer" },
+        "quizType": { "type": "string", "enum": ["lesson", "monthly", "subject", "timed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "subjectId", "totalQuestions", "correctCount", "scorePercent", "quizType", "createdAt"]
+    },
+    "HomeworkItem": {
+      "title": "HomeworkItem",
+      "description": "Homework assignment created or completed by the student.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "title": { "type": "string", "maxLength": 180 },
+        "instructions": { "type": "string", "maxLength": 2000 },
+        "completed": { "type": "boolean" },
+        "studentAnswer": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "subjectId", "title", "completed", "createdAt", "updatedAt"]
+    },
+    "PronunciationLog": {
+      "title": "PronunciationLog",
+      "description": "Reading and pronunciation practice result.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetSentence": { "type": "string", "maxLength": 500 },
+        "spokenText": { "type": "string", "maxLength": 500 },
+        "accuracyPercent": { "type": "integer" },
+        "feedback": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "targetSentence", "spokenText", "accuracyPercent", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated student profile data."
+    },
+    "/users/{userId}/progress/{subjectId}": {
+      "schema": { "$ref": "#/entities/SubjectProgress" },
+      "description": "Real measured progress per subject for the student."
+    },
+    "/users/{userId}/quizzes/{quizId}": {
+      "schema": { "$ref": "#/entities/QuizAttempt" },
+      "description": "Completed quizzes and cognitive evaluations."
+    },
+    "/users/{userId}/homework/{hwId}": {
+      "schema": { "$ref": "#/entities/HomeworkItem" },
+      "description": "Student homework items."
+    },
+    "/users/{userId}/pronunciation/{logId}": {
+      "schema": { "$ref": "#/entities/PronunciationLog" },
+      "description": "Reading and pronunciation practice logs."
+    },
+    "/curriculum_files/{fileId}": {
+      "schema": { "$ref": "#/entities/CurriculumFile" },
+      "description": "Shared indexed curriculum library for 2nd Prep Government Arabic."
+    }
+  }
+}

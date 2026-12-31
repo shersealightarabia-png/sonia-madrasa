@@ -1,0 +1,313 @@
+import { SubjectInfo, SubjectId, SubjectProgress } from '../types';
+
+export const MARKET_SERIES = [
+  'كتاب الوزارة',
+  'الأستاذ',
+  'الامتحان',
+  'المعاصر',
+  'الأضواء',
+  'الشاطر',
+  'المتفوق',
+  'الإنقاذ',
+  'مذكرات المدرسين',
+] as const;
+
+export const FILE_TYPES = [
+  'كتاب الوزارة',
+  'مذكرة شرح',
+  'مراجعة نهائية',
+  'بنك أسئلة',
+  'نموذج امتحان',
+] as const;
+
+// Strictly 8 subjects for 2nd Prep Egyptian Government Arabic (2026/2027)
+// No languages schools, experimental, private, Azhari, or French.
+export const GOVERNMENT_SUBJECTS: SubjectInfo[] = [
+  {
+    id: 'arabic',
+    name: 'اللغة العربية',
+    shortGlyph: 'ع',
+    colorClass: 'text-[#0b5ec9]',
+    badgeBg: 'bg-[#0b5ec9]',
+    term1Units: [
+      'الوحدة الأولى: القراءة والنصوص (نصائح غالية)',
+      'الوحدة الثانية: عهد الطفولة وملك حفني ناصف',
+      'الوحدة الثالثة: النحو (المعرب والمبني - النعت - العطف - الحال)',
+      'قصة كفاح شعب مصر (الفصول 1 - 6)',
+    ],
+    term2Units: [
+      'الوحدة الأولى: القراءة والنصوص (الخلق كنز لا يفنى)',
+      'الوحدة الثانية: عالم من ذهب - اختراعات عربية',
+      'الوحدة الثالثة: النحو (التمييز - كم الاستفهامية والخبرية - المجرد والمزيد)',
+      'قصة كفاح شعب مصر (الفصول 7 - 13)',
+    ],
+  },
+  {
+    id: 'math',
+    name: 'الرياضيات',
+    shortGlyph: '±',
+    colorClass: 'text-[#e06a00]',
+    badgeBg: 'bg-[#e06a00]',
+    term1Units: [
+      'الجبر: الأعداد الحقيقية والجذور التربيعية والتكعيبية',
+      'الجبر: الفترات والعمليات عليها والعلاقات والدوال الخطية',
+      'الهندسة: متوسطات المثلث والمثلث المتساوي الساقين',
+      'الهندسة: التباين ومقارنة أطوال أضلاع المثلث وزواياه',
+    ],
+    term2Units: [
+      'الجبر: التحليل (الثلاثي - الفرق بين مربعين - مجموع وفرق مكعبين)',
+      'الجبر: القوى الصحيحة غير السالبة والسالبة والمعادلات الأسية',
+      'الهندسة: تساوي مساحتي متوازي أضلاع ومثلثين',
+      'الهندسة: التشابه وعكس نظرية فيثاغورس وإقليدس',
+    ],
+  },
+  {
+    id: 'science',
+    name: 'العلوم',
+    shortGlyph: 'عـ',
+    colorClass: 'text-[#0d8b56]',
+    badgeBg: 'bg-[#0d8b56]',
+    term1Units: [
+      'الوحدة الأولى: دورية العناصر وخواصها (مندليف وموزلي والجدول الحديث)',
+      'الوحدة الأولى: تدرج خواص العناصر والماء والمركبات',
+      'الوحدة الثانية: طبقات الغلاف الجوي وتآكل طبقة الأوزون والاحترار العالمي',
+      'الوحدة الثالثة: الحفريات وحماية الأنواع من الانقراض',
+    ],
+    term2Units: [
+      'الوحدة الأولى: الحركة الدورية (الاهتزازية والموجية)',
+      'الوحدة الثانية: الصوت والضوء (خصائص الموجات الصوتية وانعكاس وانكسار الضوء)',
+      'الوحدة الثالثة: التكاثر واستمرار النوع في النبات والإنسان',
+    ],
+  },
+  {
+    id: 'social',
+    name: 'الدراسات الاجتماعية',
+    shortGlyph: 'ج',
+    colorClass: 'text-[#b55a07]',
+    badgeBg: 'bg-[#b55a07]',
+    term1Units: [
+      'جغرافيا: وطننا العربي (الموقع والمساحة والتضاريس والمناخ)',
+      'جغرافيا: سكان وطننا العربي وتوزيعهم وخصائصهم',
+      'تاريخ: أحوال شبه الجزيرة العربية ومولد وبعثة النبي ﷺ',
+      'تاريخ: الهجرة وبناء الدولة الإسلامية والغزوات والخلفاء الراشدون',
+    ],
+    term2Units: [
+      'جغرافيا: خيرات وطننا العربي (الزراعة والثروة الحيوانية والمعادن والصناعة والسياحة)',
+      'تاريخ: الدولة الأموية والدولة العباسية',
+      'تاريخ: الدولة الفاطمية والأيوبية والمملوكية وروائع الحضارة الإسلامية',
+    ],
+  },
+  {
+    id: 'english',
+    name: 'اللغة الإنجليزية',
+    shortGlyph: 'E',
+    colorClass: 'text-[#6c3bb8]',
+    badgeBg: 'bg-[#6c3bb8]',
+    term1Units: [
+      'Unit 1: Coming home',
+      'Unit 2: How are you feeling?',
+      'Unit 3: Great jobs',
+      'Unit 4: Into the past',
+      'Unit 5: Helping you, helping me',
+      'Unit 6: Different environments',
+    ],
+    term2Units: [
+      'Unit 7: Technology and the future',
+      'Unit 8: You are what you eat',
+      'Unit 9: Watch, listen and make',
+      'Unit 10: We are what we wear',
+      'Unit 11: The future of our planet',
+      'Unit 12: Languages and learning',
+    ],
+  },
+  {
+    id: 'religion',
+    name: 'التربية الدينية',
+    shortGlyph: 'د',
+    colorClass: 'text-[#0a6d49]',
+    badgeBg: 'bg-[#0a6d49]',
+    term1Units: [
+      'القرآن الكريم: سورة الفرقان والتجويد وأحكام المد',
+      'العقيدة: مفهوم الدين والتوحيد ونعم الله',
+      'العبادات: الطهارة والصلاة وأهمية الجماعة',
+      'السيرة والشخصيات: غزوتا بدر وأحد وأسامة بن زيد',
+    ],
+    term2Units: [
+      'القرآن الكريم: تكملة سورة الفرقان',
+      'العقيدة: الإيمان بالله ورسله وملائكته',
+      'العبادات: مفهوم العبادة والعمل والإتقان',
+      'السيرة والشخصيات: الخندق وفتح مكة وخالد بن الوليد',
+    ],
+  },
+  {
+    id: 'art',
+    name: 'التربية الفنية',
+    shortGlyph: 'ف',
+    colorClass: 'text-[#c0366c]',
+    badgeBg: 'bg-[#c0366c]',
+    term1Units: [
+      'الثقافة الفنية: الفن الإسلامي والزخرفة الهندسية والنباتية',
+      'التعبير الفني: التكوين والظل والنور وتدرجات الألوان',
+      'التصميم الفني والأشغال الفنية',
+    ],
+    term2Units: [
+      'الثقافة الفنية: الفن الشعبي وتراث المحافظات المصرية',
+      'الأشغال الفنية والتشكيل بالورق والمعادن والطين',
+      'الخط العربي والزخارف التراثية',
+    ],
+  },
+  {
+    id: 'ict',
+    name: 'الحاسب الآلي',
+    shortGlyph: '💻',
+    colorClass: 'text-[#0f5c8a]',
+    badgeBg: 'bg-[#0f5c8a]',
+    term1Units: [
+      'الوحدة الأولى: مواقع الويب (صفحة الويب الثابتة والتفاعلية ومراحل التصميم)',
+      'الوحدة الثانية: إنشاء ومعالجة ملفات الصوت والفيديو',
+      'الوحدة الثالثة: إنشاء صفحات ويب بلغة HTML (النصوص والصور والروابط)',
+    ],
+    term2Units: [
+      'الوحدة الأولى: تصميم موقع باستخدام لغة JavaScript',
+      'الوحدة الثانية: التعامل مع الأحداث والدوال والتحقق من صحة البيانات',
+      'الوحدة الثالثة: الأمان على الإنترنت وحماية البيانات الشخصية',
+    ],
+  },
+];
+
+export const PRONUNCIATION_SENTENCES = [
+  'الْعِلْمُ نُورٌ يُضِيءُ طَرِيقَ الْإِنْسَانِ وَيَرْفَعُ شَأْنَ الْأَوْطَانِ.',
+  'مَنْ جَدَّ وَجَدَ، وَمَنْ سَارَ عَلَى الدَّرْبِ وَصَلَ بِإِذْنِ اللَّهِ.',
+  'مِصْرُ بَلَدُ الْحَضَارَةِ وَالتَّارِيخِ، نَحْمِيهَا بِالْعِلْمِ وَالْعَمَلِ وَالْإِخْلَاصِ.',
+];
+
+// Complete 2nd Prep Egyptian Government Arabic (2026/2027) automated download/index checklist
+export interface CurriculumPlanSlot {
+  id: string;
+  subjectId: SubjectId;
+  term: 'term1' | 'term2';
+  series: string;
+  unit: string;
+  lesson: string;
+  label: string;
+  fileType: 'كتاب الوزارة' | 'مذكرة شرح' | 'مراجعة نهائية' | 'بنك أسئلة' | 'نموذج امتحان';
+}
+
+const COMMERCIAL_SERIES_BY_SUBJECT: Partial<Record<SubjectId, string[]>> = {
+  arabic: ['الأستاذ', 'الأضواء', 'الامتحان', 'الشاطر'],
+  math: ['المعاصر', 'الأضواء', 'الشاطر'],
+  science: ['الامتحان', 'الأضواء', 'الشاطر'],
+  social: ['الامتحان', 'الأضواء', 'الأستاذ'],
+  english: ['المعاصر', 'الأضواء'],
+};
+
+export const CURRICULUM_PLAN_SLOTS: CurriculumPlanSlot[] = GOVERNMENT_SUBJECTS.flatMap((sub) => {
+  const slots: CurriculumPlanSlot[] = [];
+
+  for (const term of ['term1', 'term2'] as const) {
+    const termArabic = term === 'term1' ? 'الترم الأول' : 'الترم الثاني';
+    const firstUnit = (term === 'term1' ? sub.term1Units[0] : sub.term2Units[0]) || 'الوحدة الأولى';
+
+    // 1. Official Ministry Book
+    slots.push({
+      id: `${sub.id}_${term}_ministry`,
+      subjectId: sub.id,
+      term,
+      series: 'كتاب الوزارة',
+      unit: firstUnit,
+      lesson: 'الكتاب المدرسي الكامل',
+      label: `كتاب الوزارة — ${sub.name} (${termArabic} 2026/2027)`,
+      fileType: 'كتاب الوزارة',
+    });
+
+    // 2. Teacher notes / explanation summary
+    slots.push({
+      id: `${sub.id}_${term}_notes`,
+      subjectId: sub.id,
+      term,
+      series: 'مذكرات المدرسين',
+      unit: firstUnit,
+      lesson: 'شرح وتلخيص شامل',
+      label: `مذكرات المدرسين — ${sub.name} (${termArabic})`,
+      fileType: 'مذكرة شرح',
+    });
+
+    // 3. Final revision & summary
+    slots.push({
+      id: `${sub.id}_${term}_revision`,
+      subjectId: sub.id,
+      term,
+      series: 'مذكرات المدرسين',
+      unit: 'المراجعة العامة',
+      lesson: 'ملخص ومراجعة نهائية',
+      label: `ملخص ومراجعة نهائية — ${sub.name} (${termArabic})`,
+      fileType: 'مراجعة نهائية',
+    });
+
+    // 4. Question bank
+    slots.push({
+      id: `${sub.id}_${term}_bank`,
+      subjectId: sub.id,
+      term,
+      series: 'مذكرات المدرسين',
+      unit: 'بنك الأسئلة',
+      lesson: 'تدريبات وأسئلة متنوعة',
+      label: `بنك أسئلة — ${sub.name} (${termArabic})`,
+      fileType: 'بنك أسئلة',
+    });
+
+    // 5. Solved Exam Models
+    slots.push({
+      id: `${sub.id}_${term}_exam`,
+      subjectId: sub.id,
+      term,
+      series: 'مذكرات المدرسين',
+      unit: 'نماذج الامتحانات',
+      lesson: 'نماذج امتحانات بالإجابات',
+      label: `نماذج امتحانات بالإجابات — ${sub.name} (${termArabic})`,
+      fileType: 'نموذج امتحان',
+    });
+
+    // 6. External commercial series tracked explicitly for honest reporting
+    for (const ser of COMMERCIAL_SERIES_BY_SUBJECT[sub.id] || []) {
+      slots.push({
+        id: `${sub.id}_${term}_ser_${ser}`,
+        subjectId: sub.id,
+        term,
+        series: ser,
+        unit: firstUnit,
+        lesson: 'كتاب خارجي ومراجعة',
+        label: `كتاب ${ser} — ${sub.name} (${termArabic} 2026/2027)`,
+        fileType: 'مذكرة شرح',
+      });
+    }
+  }
+
+  return slots;
+});
+
+export function getSlotDedupeKey(slot: {
+  subjectId: SubjectId;
+  term: 'term1' | 'term2';
+  fileType: string;
+  series: string;
+}): string {
+  return `${slot.subjectId}::${slot.term}::${slot.fileType.trim()}::${slot.series.trim()}`;
+}
+
+export function createInitialProgress(): Record<SubjectId, SubjectProgress> {
+  const result = {} as Record<SubjectId, SubjectProgress>;
+  for (const sub of GOVERNMENT_SUBJECTS) {
+    result[sub.id] = {
+      subjectId: sub.id,
+      percent: 0,
+      lastTopic: 'اضغط لبدء الشرح مع الأستاذة سونيا',
+      lessonsCompleted: 0,
+    };
+  }
+  return result;
+}
+
+export function getSubjectById(id: SubjectId): SubjectInfo {
+  return GOVERNMENT_SUBJECTS.find((s) => s.id === id) || GOVERNMENT_SUBJECTS[0];
+}

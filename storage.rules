@@ -1,0 +1,44 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default-deny safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'soniaalmodaresa@gmail.com';
+    }
+
+    function isValidSubject(sub) {
+      return sub in ['arabic', 'math', 'science', 'social', 'english', 'religion', 'art', 'ict'];
+    }
+
+    function isValidTerm(term) {
+      return term in ['term1', 'term2'];
+    }
+
+    // 2nd Prep Egyptian Government Arabic 2026/2027 curriculum files
+    // Signed-in students can read/download offline; ONLY verified owner can upload/replace/delete.
+    match /curriculum/prep_2/{subjectId}/{term}/{fileName} {
+      allow read: if isSignedIn() && isValidSubject(subjectId) && isValidTerm(term);
+      allow create, update: if isAdmin()
+        && isValidSubject(subjectId)
+        && isValidTerm(term)
+        && request.resource.size > 0
+        && request.resource.size <= 50 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('application/pdf')
+          || request.resource.contentType.matches('text/.*')
+          || request.resource.contentType.matches('image/.*')
+        );
+      allow delete: if isAdmin();
+    }
+  }
+}

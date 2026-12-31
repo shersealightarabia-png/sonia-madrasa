@@ -1,0 +1,7 @@
+{
+  "name": "المدرّسة سونيا للتعليم الحكومي العربي",
+  "description": "تطبيق تعليمي حكومي عربي متكامل للصف الثاني الإعدادي مع الأستاذة سونيا",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+
