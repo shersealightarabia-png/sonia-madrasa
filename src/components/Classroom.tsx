@@ -82,31 +82,44 @@ type VoiceMode = 'local' | 'tts' | 'live';
 function getStableArabicFemaleVoice(): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
   const voices = window.speechSynthesis.getVoices() || [];
-  const arVoices = voices.filter(v => v.lang.startsWith('ar') || v.lang.includes('AR') || v.lang.includes('ar'));
-  if (arVoices.length === 0) return voices[0] || null;
+  if (voices.length === 0) return null;
+
+  const arVoices = voices.filter(v => v.lang && (v.lang.toLowerCase().startsWith('ar') || v.lang.toLowerCase().includes('ar')));
 
   const cachedName = localStorage.getItem('sonia_stable_voice');
   if (cachedName) {
-    const found = arVoices.find(v => v.name === cachedName);
+    const found = voices.find(v => v.name === cachedName);
     if (found) return found;
   }
 
-  const female = arVoices.find(v =>
+  const femaleAr = arVoices.find(v =>
     v.name.toLowerCase().includes('female') ||
     v.name.toLowerCase().includes('zahra') ||
     v.name.toLowerCase().includes('salma') ||
     v.name.toLowerCase().includes('mariam') ||
     v.name.toLowerCase().includes('leila') ||
+    v.name.includes('مريم') ||
+    v.name.includes('سلوى') ||
+    v.name.includes('فاطمة') ||
     v.lang.toLowerCase().includes('ar-eg') ||
     v.lang.toLowerCase().includes('ar-sa')
-  ) || arVoices[0];
+  );
 
-  if (female) {
+  if (femaleAr) {
     try {
-      localStorage.setItem('sonia_stable_voice', female.name);
+      localStorage.setItem('sonia_stable_voice', femaleAr.name);
     } catch {}
+    return femaleAr;
   }
-  return female;
+
+  if (arVoices.length > 0) {
+    try {
+      localStorage.setItem('sonia_stable_voice', arVoices[0].name);
+    } catch {}
+    return arVoices[0];
+  }
+
+  return voices[0] || null;
 }
 
 function splitWords(line: string): string[] {
@@ -243,8 +256,22 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const controllerRef = useRef<ReturnType<typeof createHandsFreeVoiceController> | null>(null);
   const isBreakRef = useRef(false);
   const voiceMutedRef = useRef(false);
+  const soniaSpeechStartedAtRef = useRef(0);
+  const soniaCurrentTextRef = useRef('');
   const handleStudentTurnRef = useRef<(text: string, via?: 'voice' | 'text') => void>(() => {});
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const loadVoices = () => {
+        window.speechSynthesis.getVoices();
+      };
+      loadVoices();
+      if (typeof window.speechSynthesis.onvoiceschanged !== 'undefined') {
+        window.speechSynthesis.onvoiceschanged = loadVoices;
+      }
+    }
+  }, []);
 
   // Dual-mode natural Kore voice refs (auto-enabled only when server.ts responds JSON)
   const voiceModeRef = useRef<VoiceMode>('local');
@@ -485,6 +512,9 @@ export const Classroom: React.FC<ClassroomProps> = ({
         return;
       }
 
+      soniaSpeechStartedAtRef.current = Date.now();
+      soniaCurrentTextRef.current = clean;
+
       controllerRef.current?.notifyTeacherSpeakingStart();
 
       if (backendTtsAvailableRef.current) {
@@ -540,11 +570,31 @@ export const Classroom: React.FC<ClassroomProps> = ({
     const controller = createHandsFreeVoiceController({
       createRecognition: () => new recognitionCtor(),
       onTranscript: (finalText) => {
+        const now = Date.now();
+        const startAt = soniaSpeechStartedAtRef.current;
+        const currentText = soniaCurrentTextRef.current;
+
+        // 1. Ignore transcript in the first 1 second of Sonia speaking (grace period against speaker echo)
+        if (isSpeaking && now - startAt < 1000) {
+          return;
+        }
+
+        const cleaned = finalText.trim();
+        // 2. Require meaningful student utterance (at least 3 characters)
+        if (cleaned.length < 3) {
+          return;
+        }
+
+        // 3. Ignore if transcript resembles Sonia's current sentence (self-echo filter)
+        if (isSpeaking && currentText && (currentText.includes(cleaned) || cleaned.includes(currentText.slice(0, 15)))) {
+          return;
+        }
+
         setVoiceNotice('');
         setMicFailure(null);
         setHighlightInput(false);
         stopSpeech();
-        handleStudentTurnRef.current(finalText, 'voice');
+        handleStudentTurnRef.current(cleaned, 'voice');
       },
       onInterim: (text) => setInterimText(text),
       onStatusChange: (status) => {
