@@ -26,8 +26,11 @@ import {
   getSlotDedupeKey,
   getSubjectById,
 } from '../data/curriculumData';
+import { auth } from '../lib/firebase';
+import { resolveBackendBaseUrl, wakeUpSoniaBackend } from '../lib/koreVoiceClient';
 
 const BATCH_STORAGE_KEY = 'sonia_batch_download_v2';
+const OWNER_EMAIL = 'soniaalmodaresa@gmail.com';
 
 const COMMERCIAL_SERIES = new Set([
   'الأستاذ',
@@ -39,11 +42,7 @@ const COMMERCIAL_SERIES = new Set([
   'الإنقاذ',
 ]);
 
-// Official public portal URLs (checked directly from browser — zero /api calls!)
 const OFFICIAL_MOE_PORTAL = 'https://elearning.moe.gov.eg/';
-
-// Optional verified open PDF URLs per slot (left empty unless confirmed CORS-accessible direct PDFs)
-const DIRECT_OPEN_PDF_URLS: Partial<Record<string, string>> = {};
 
 export interface AddCurriculumFileResult {
   savedInFirebase: boolean;
@@ -92,94 +91,34 @@ function loadSavedState(): PersistedBatchState {
   return { results: {}, lastIndex: 0 };
 }
 
-/**
- * Safe direct browser fetch — ZERO /api calls, NEVER attempts JSON.parse on HTML responses.
- */
-async function safeFetchBrowserPdf(
-  url: string,
-  timeoutMs = 7000
-): Promise<
-  | { ok: true; file: File; sizeLabel: string }
-  | { ok: false; reason: string }
-> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const resp = await fetch(url, {
-      method: 'GET',
-      mode: 'cors',
-      credentials: 'omit',
-      signal: controller.signal,
-    });
-
-    if (!resp.ok) {
-      return {
-        ok: false,
-        reason: `المصدر رد بحالة HTTP ${resp.status} — غير متاح للتحميل المباشر`,
-      };
-    }
-
-    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-    if (contentType.includes('text/html') || contentType.includes('xhtml')) {
-      return {
-        ok: false,
-        reason: 'المصدر أعاد صفحة HTML وليس ملف PDF مباشر (تم تجنب قراءته كـ JSON)',
-      };
-    }
-
-    const buf = await resp.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    if (bytes.length < 5) {
-      return { ok: false, reason: 'الملف المستلم فارغ' };
-    }
-
-    // Verify true PDF magic bytes (%PDF-)
-    const header = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]);
-    if (header !== '%PDF-' && !contentType.includes('application/pdf')) {
-      return {
-        ok: false,
-        reason: `نوع الملف المستلم (${contentType || 'غير معروف'}) ليس PDF مباشر`,
-      };
-    }
-
-    const sizeMB = bytes.byteLength / (1024 * 1024);
-    const sizeLabel = sizeMB >= 0.1 ? `${sizeMB.toFixed(2)} MB` : `${Math.max(1, Math.round(bytes.byteLength / 1024))} KB`;
-    const fileName = url.split('/').pop()?.split('?')[0] || 'curriculum.pdf';
-    const file = new File([bytes], fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`, {
-      type: 'application/pdf',
-    });
-    return { ok: true, file, sizeLabel };
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      return { ok: false, reason: 'انتهت مهلة الاتصال بالمصدر الخارجي' };
-    }
-    return {
-      ok: false,
-      reason: 'المصدر مقفول بسياسة CORS من المتصفح (متاح فقط بالفتح اليدوي أو الاستيراد)',
-    };
-  } finally {
-    window.clearTimeout(timer);
+function decodeBase64ToPdfFile(base64: string, fileName: string): File {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
   }
+  const safeName = fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`;
+  return new File([bytes], safeName, { type: 'application/pdf' });
 }
 
-/**
- * Build a REAL, honest syllabus index record from the verified 2nd Prep Government Arabic units
- * defined in GOVERNMENT_SUBJECTS — ZERO fabricated textbook pages, 100% Spark-free Firestore record.
- */
-function buildVerifiedSyllabusText(slot: CurriculumPlanSlot): string {
+function buildVerifiedPdfIndexText(
+  slot: CurriculumPlanSlot,
+  sourceUrl: string,
+  fileName: string,
+  fileSize: string
+): string {
   const sub = getSubjectById(slot.subjectId);
   const units = slot.term === 'term1' ? sub.term1Units : sub.term2Units;
   const termArabic = slot.term === 'term1' ? 'الترم الأول' : 'الترم الثاني';
 
-  const pages = units.map(
-    (unitTitle, idx) =>
-      `[ص ${idx + 1}] المادة: ${sub.name} — ${termArabic} (الصف الثاني الإعدادي — حكومي عربي 2026/2027)\n` +
-      `الوحدة المقررة: ${unitTitle}\n` +
-      `المرجع الرسمي: بوابة التعليم الإلكتروني بوزارة التربية والتعليم (${OFFICIAL_MOE_PORTAL})\n` +
-      `ملاحظة: هذا فهرس وحدات رسمي محفوظ على Firestore (بديل مجاني لخطة Spark بدون Blaze). ارفع ملف PDF الكامل من جهازك لاستخراج الشرح الكامل.`
+  return (
+    `[ملف PDF تم فحصه وتنزيله عبر الخادم]\n` +
+    `المادة: ${sub.name} — ${termArabic} (${slot.fileType})\n` +
+    `العنوان: ${slot.label}\n` +
+    `الملف: ${fileName} (${fileSize})\n` +
+    `المصدر الموثق: ${sourceUrl}\n` +
+    `الوحدات المقررة:\n${units.map((u, idx) => `${idx + 1}. ${u}`).join('\n')}`
   );
-
-  return pages.join('\n\n');
 }
 
 function detectSubjectAndTermFromFileName(name: string): {
@@ -261,15 +200,101 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     slotsToRun: CurriculumPlanSlot[],
     initialResults: Record<string, BatchSlotResult>
   ) => {
+    const currentUser = auth.currentUser;
+    const userEmail = String(currentUser?.email || '').toLowerCase();
+    if (!currentUser || !currentUser.emailVerified || userEmail !== OWNER_EMAIL) {
+      setBatchState((prev) => ({
+        ...prev,
+        storageNotice: `يجب تسجيل الدخول بحساب المالك الموثق (${OWNER_EMAIL}) لتشغيل التحميل المحمي من الخادم.`,
+      }));
+      return;
+    }
+
     stopRequestedRef.current = false;
     setRunning(true);
     setShowReportDetails(true);
+    wakeUpSoniaBackend();
 
+    const backendBaseUrl = resolveBackendBaseUrl();
+    const fetchEndpoint = `${backendBaseUrl}/api/owner/curriculum-fetch`;
     const existingKeys = new Set(curriculumFilesRef.current.map((f) => getSlotDedupeKey(f)));
     const nextResults: Record<string, BatchSlotResult> = { ...initialResults };
-    let storageNotice = batchState.storageNotice;
-    let probedMoePortal = false;
-    let moeProbeReason = '';
+    let storageNotice: string | undefined = undefined;
+    let idToken = '';
+
+    try {
+      idToken = await currentUser.getIdToken();
+    } catch (tokErr: any) {
+      setRunning(false);
+      setCurrentLabel('');
+      setBatchState((prev) => ({
+        ...prev,
+        storageNotice: `تعذر استخراج Firebase ID Token (${tokErr?.message || 'AUTH_TOKEN_ERROR'})`,
+      }));
+      return;
+    }
+
+    const callProtectedServerFetch = async (slot: CurriculumPlanSlot, allowTokenRefresh = true): Promise<any> => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 35000);
+      try {
+        const resp = await fetch(fetchEndpoint, {
+          method: 'POST',
+          mode: 'cors',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            slotId: slot.id,
+            subjectId: slot.subjectId,
+            term: slot.term,
+            fileType: slot.fileType,
+            series: slot.series,
+            label: slot.label,
+          }),
+          signal: controller.signal,
+        });
+
+        if (resp.status === 401 && allowTokenRefresh && auth.currentUser) {
+          idToken = await auth.currentUser.getIdToken(true);
+          return callProtectedServerFetch(slot, false);
+        }
+
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          return {
+            status: 'missing',
+            reason: `HTTP ${resp.status} — content-type غلط من السيرفر: ${ct || 'غير معروف'}`,
+          };
+        }
+
+        const data = await resp.json();
+        if (!resp.ok && data?.status !== 'missing') {
+          return {
+            status: 'missing',
+            reason: data?.reason || `HTTP ${resp.status}`,
+          };
+        }
+        return data;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          return {
+            status: 'missing',
+            reason: 'انتهت مهلة انتظار استجابة السيرفر (Timeout)',
+          };
+        }
+        return {
+          status: 'missing',
+          reason: COMMERCIAL_SERIES.has(slot.series)
+            ? 'يحتاج رفع يدوي من المالك'
+            : `تعذر الاتصال بالسيرفر (${backendBaseUrl}): ${err?.message || 'network_error'}`,
+        };
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
 
     for (let i = 0; i < slotsToRun.length; i++) {
       if (stopRequestedRef.current) break;
@@ -278,7 +303,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
 
       setCurrentLabel(slot.label);
 
-      // 1. Deduplication check — NEVER upload duplicates
+      // 1. Deduplication check — skip existing records (never duplicate the 16 existing items)
       if (existingKeys.has(key)) {
         nextResults[slot.id] = {
           slotId: slot.id,
@@ -295,136 +320,53 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
         continue;
       }
 
-      // 2. Copyrighted commercial series — honest immediate skip (no fake download)
-      if (COMMERCIAL_SERIES.has(slot.series)) {
-        nextResults[slot.id] = {
-          slotId: slot.id,
-          subjectId: slot.subjectId,
-          term: slot.term,
-          series: slot.series,
-          fileType: slot.fileType,
-          label: slot.label,
-          status: 'missing',
-          reason: `سلسلة تجارية محمية بحقوق النشر (${slot.series}) — غير متاحة للتحميل الآلي. يمكنك رفع نسختك الخاصة بزر «رفع».`,
-          referenceUrls: [],
-          updatedAt: new Date().toISOString(),
-        };
-        setBatchState({ results: { ...nextResults }, lastIndex: i + 1, storageNotice });
-        continue;
-      }
+      // 2. Fetch and validate from protected owner endpoint in server.ts
+      const serverData = await callProtectedServerFetch(slot);
 
-      // 3. Official Ministry books (16 slots: 8 subjects × 2 terms)
-      //    Try direct browser fetch first (checks status + content-type + %PDF-);
-      //    if blocked by CORS / HTML portal, run the FREE Spark Firestore syllabus alternative!
-      if (slot.fileType === 'كتاب الوزارة') {
-        const directUrl = DIRECT_OPEN_PDF_URLS[slot.id];
-        let downloadedPdf: { file: File; sizeLabel: string } | null = null;
-        let fetchFailReason = '';
-
-        if (directUrl) {
-          const check = await safeFetchBrowserPdf(directUrl);
-          if (check.ok) {
-            downloadedPdf = { file: check.file, sizeLabel: check.sizeLabel };
-          } else {
-            fetchFailReason = check.reason;
-          }
-        } else {
-          // Probe the official MOE portal ONCE per run directly from the browser (never hits /api!)
-          if (!probedMoePortal) {
-            probedMoePortal = true;
-            const portalCheck = await safeFetchBrowserPdf(OFFICIAL_MOE_PORTAL, 5500);
-            moeProbeReason = portalCheck.ok
-              ? ''
-              : portalCheck.reason;
-          }
-          fetchFailReason =
-            moeProbeReason || 'بوابة الوزارة لا تتيح رابط PDF مباشر مفتوح عبر CORS للمتصفح';
-        }
-
+      if (serverData?.status === 'downloaded' && typeof serverData.pdfBase64 === 'string' && serverData.pdfBase64) {
         try {
-          const sub = getSubjectById(slot.subjectId);
-          const units = slot.term === 'term1' ? sub.term1Units : sub.term2Units;
+          const fileName = String(serverData.fileName || `${slot.id}.pdf`);
+          const pdfFile = decodeBase64ToPdfFile(serverData.pdfBase64, fileName);
+          const fileSize = String(serverData.fileSize || `${Math.max(1, Math.round(pdfFile.size / 1024))} KB`);
+          const sourceUrl = String(serverData.url || OFFICIAL_MOE_PORTAL);
 
-          if (downloadedPdf) {
-            const res = await onAddCurriculumFile(
-              {
-                title: slot.label,
-                subjectId: slot.subjectId,
-                term: slot.term,
-                unit: slot.unit,
-                lesson: slot.lesson,
-                pageRange: 'الكتاب كامل',
-                fileType: slot.fileType,
-                series: slot.series,
-                contentText: buildVerifiedSyllabusText(slot),
-                fileName: downloadedPdf.file.name,
-                fileSize: downloadedPdf.sizeLabel,
-              },
-              downloadedPdf.file
-            );
-            if (res && !res.storageUploaded && res.storageNote) {
-              storageNotice = res.storageNote;
-            }
-            existingKeys.add(key);
-
-            nextResults[slot.id] = {
-              slotId: slot.id,
+          const res = await onAddCurriculumFile(
+            {
+              title: slot.label,
               subjectId: slot.subjectId,
               term: slot.term,
-              series: slot.series,
+              unit: slot.unit,
+              lesson: slot.lesson,
+              pageRange: 'ملف PDF',
               fileType: slot.fileType,
-              label: slot.label,
-              status: 'downloaded_pdf',
-              fileName: downloadedPdf.file.name,
-              fileSize: downloadedPdf.sizeLabel,
-              storageUploaded: res ? res.storageUploaded : false,
-              referenceUrls: [{ url: OFFICIAL_MOE_PORTAL, title: 'بوابة الوزارة الرسمية' }],
-              updatedAt: new Date().toISOString(),
-            };
-          } else {
-            // FREE SPARK ALTERNATIVE (ZERO Blaze, ZERO CORS, ZERO /api):
-            // Index the real verified 2026/2027 Ministry unit syllabus directly in Firestore!
-            const syllabusText = buildVerifiedSyllabusText(slot);
-            const sizeKB = `${Math.max(1, Math.round(new Blob([syllabusText]).size / 1024))} KB`;
-            const res = await onAddCurriculumFile(
-              {
-                title: `${slot.label} [فهرس رسمي مجاني]`,
-                subjectId: slot.subjectId,
-                term: slot.term,
-                unit: units[0] || slot.unit,
-                lesson: `فهرس الوحدات (${units.length} وحدات)`,
-                pageRange: `1-${units.length}`,
-                fileType: slot.fileType,
-                series: slot.series,
-                contentText: syllabusText,
-                fileName: `${slot.id}_syllabus.txt`,
-                fileSize: sizeKB,
-              },
-              null
-            );
-
-            if (res && !res.storageUploaded && res.storageNote) {
-              storageNotice = res.storageNote;
-            }
-            existingKeys.add(key);
-
-            nextResults[slot.id] = {
-              slotId: slot.id,
-              subjectId: slot.subjectId,
-              term: slot.term,
               series: slot.series,
-              fileType: slot.fileType,
-              label: `${slot.label} [فهرس وحدات رسمي]`,
-              status: 'indexed_syllabus',
-              reason: `بديل Spark مجاني: ${fetchFailReason} — تم فهرسة الوحدات الرسمية (${units.length} وحدات) في Firestore مباشرة للطلاب بدون نت.`,
-              fileName: `${slot.id}_syllabus.txt`,
-              fileSize: sizeKB,
-              storageUploaded: false,
-              referenceUrls: [{ url: OFFICIAL_MOE_PORTAL, title: 'تحميل PDF الأصلي من بوابة الوزارة' }],
-              updatedAt: new Date().toISOString(),
-            };
+              contentText: buildVerifiedPdfIndexText(slot, sourceUrl, pdfFile.name, fileSize),
+              fileName: pdfFile.name,
+              fileSize,
+            },
+            pdfFile
+          );
+
+          if (res && !res.storageUploaded && res.storageNote) {
+            storageNotice = res.storageNote;
           }
-        } catch (err: any) {
+          existingKeys.add(key);
+
+          nextResults[slot.id] = {
+            slotId: slot.id,
+            subjectId: slot.subjectId,
+            term: slot.term,
+            series: slot.series,
+            fileType: slot.fileType,
+            label: slot.label,
+            status: 'downloaded_pdf',
+            fileName: pdfFile.name,
+            fileSize,
+            storageUploaded: res ? res.storageUploaded : false,
+            referenceUrls: Array.isArray(serverData.referenceUrls) ? serverData.referenceUrls : [],
+            updatedAt: new Date().toISOString(),
+          };
+        } catch (saveErr: any) {
           nextResults[slot.id] = {
             slotId: slot.id,
             subjectId: slot.subjectId,
@@ -433,30 +375,27 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
             fileType: slot.fileType,
             label: slot.label,
             status: 'missing',
-            reason: `تعذر الحفظ في Firebase (${err?.message || 'خطأ صلاحيات أو اتصال'})`,
-            referenceUrls: [{ url: OFFICIAL_MOE_PORTAL, title: 'بوابة الوزارة الرسمية' }],
+            reason: `فشل الحفظ في Firebase: ${saveErr?.message || 'FIREBASE_SAVE_ERROR'}`,
+            referenceUrls: Array.isArray(serverData.referenceUrls) ? serverData.referenceUrls : [],
             updatedAt: new Date().toISOString(),
           };
         }
-
-        setBatchState({ results: { ...nextResults }, lastIndex: i + 1, storageNotice });
-        continue;
+      } else {
+        // Strict honest failure: NEVER count a failure as successful or indexed_syllabus
+        const fallbackCommercial = COMMERCIAL_SERIES.has(slot.series) ? 'يحتاج رفع يدوي من المالك' : '';
+        nextResults[slot.id] = {
+          slotId: slot.id,
+          subjectId: slot.subjectId,
+          term: slot.term,
+          series: slot.series,
+          fileType: slot.fileType,
+          label: slot.label,
+          status: 'missing',
+          reason: String(serverData?.reason || fallbackCommercial || 'HTTP 404 — تعذر التحميل من المصدر'),
+          referenceUrls: Array.isArray(serverData?.referenceUrls) ? serverData.referenceUrls : [],
+          updatedAt: new Date().toISOString(),
+        };
       }
-
-      // 4. Unofficial teacher notes / revisions / question banks / exam models
-      //    No open CORS direct PDF link exists — record honestly with official link + manual batch import option
-      nextResults[slot.id] = {
-        slotId: slot.id,
-        subjectId: slot.subjectId,
-        term: slot.term,
-        series: slot.series,
-        fileType: slot.fileType,
-        label: slot.label,
-        status: 'missing',
-        reason: 'لا يوجد رابط PDF مباشر مفتوح عبر CORS من المتصفح — يمكنك تحميله على موبايلك ورفعه دفعة واحدة من الزر بالأسفل أو زر «رفع».',
-        referenceUrls: [{ url: OFFICIAL_MOE_PORTAL, title: 'بوابة التعليم الإلكتروني' }],
-        updatedAt: new Date().toISOString(),
-      };
 
       setBatchState({ results: { ...nextResults }, lastIndex: i + 1, storageNotice });
     }
@@ -607,16 +546,16 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
         <div className="flex items-center gap-1.5">
           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 px-2.5 py-0.5 text-[10px] font-black">
             <Database className="w-3 h-3" />
-            <span>مباشر من المتصفح (Spark مجاني — بدون /api)</span>
+            <span>جلب محمي عبر الخادم للمالك فقط (Spark مجاني)</span>
           </span>
         </div>
         <h3 className="text-[15px] font-black text-[#0c2246]">
           النوع الأول: تحميل الكل وفهرسة المنهج على Firebase
         </h3>
         <p className="text-[11px] font-semibold text-slate-600 leading-snug">
-          يعمل بالكامل من متصفح المالك بدون أي خادم <code>/api</code>. يفحص نوع الرد (<code>content-type</code>) ويمنع قراءة HTML كـ JSON. الكتب الرسمية الـ 16 تُفحص مباشرة وتُفهرس وحداتها الرسمية في{' '}
-          {isFirebaseUser ? 'Firestore مجاناً (بدون Blaze)' : 'الجهاز (وسجّل بـ Google للرفع إلى Firebase)'}{' '}
-          بدون تكرار، وتظهر السلاسل التجارية والملفات المقفولة بـ CORS بصراحة في تقرير الناقص.
+          يجلب الخادم الروابط للمالك (<code>{OWNER_EMAIL}</code>) بعد التحقق من Firebase ID Token، ويفحص <code>content-type</code> والحجم ويرفض أي HTML أو صفحة خطأ، ثم يرفع/يفهرس الناجح في{' '}
+          {isFirebaseUser ? 'Firebase (curriculum/prep_2/)' : 'الجهاز (وسجّل بـ Google للرفع إلى Firebase)'}{' '}
+          دون تكرار، ويعرض سبب الفشل بالحرف في تقرير الناقص.
         </p>
       </div>
 
@@ -820,12 +759,15 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
                               <div className="flex items-start justify-between gap-2">
                                 <div className="flex items-start gap-1.5 min-w-0">
                                   <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
-                                  <div className="min-w-0">
+                                  <div className="min-w-0 space-y-0.5">
                                     <p className="text-[10.5px] font-black text-[#0c2246] truncate">
                                       {m.label}
                                     </p>
-                                    <p className="text-[9.5px] font-semibold text-amber-900 leading-snug">
-                                      {m.reason}
+                                    <p className="text-[9.5px] font-bold text-slate-700">
+                                      المادة: {subject.name} · الترم: {m.term === 'term1' ? 'الأول' : 'الثاني'} · النوع: {m.fileType}
+                                    </p>
+                                    <p className="text-[9.5px] font-semibold text-amber-900 leading-snug break-words">
+                                      السبب: {m.reason}
                                     </p>
                                   </div>
                                 </div>

@@ -524,7 +524,7 @@ export default function App() {
           query(
             collection(db, 'curriculum_files'),
             where('subjectId', 'in', ['arabic', 'math', 'science', 'social', 'english', 'religion', 'art', 'ict']),
-            limit(100)
+            limit(250)
           )
         );
         if (!cancelled) {

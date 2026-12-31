@@ -13,16 +13,79 @@ import {
   EndSensitivity,
 } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
+import { initializeApp as initializeAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
+const OWNER_EMAIL = 'soniaalmodaresa@gmail.com';
+const firebaseProjectId = (() => {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (parsed?.projectId) return String(parsed.projectId);
+  } catch {}
+  return process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0290388268';
+})();
+
+const adminApp =
+  getAdminApps().length > 0
+    ? getAdminApps()[0]
+    : initializeAdminApp({ projectId: firebaseProjectId });
+const adminAuth = getAdminAuth(adminApp);
+
+const EXPLICIT_OWNER_ORIGINS = new Set([
+  'https://gen-lang-client-0290388268.web.app',
+  'https://gen-lang-client-0290388268.firebaseapp.com',
+  'https://sonia-madrasa-voice.onrender.com',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:5173',
+]);
+
+function isAllowedOwnerOrigin(origin?: string): boolean {
+  if (!origin) return false;
+  if (EXPLICIT_OWNER_ORIGINS.has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === 'https:') {
+      const h = u.hostname.toLowerCase();
+      if (
+        h.endsWith('.up.railway.app') ||
+        h.endsWith('.onrender.com') ||
+        h.endsWith('.run.app')
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 const app = express();
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/owner/') || req.path === '/api/curriculum-auto-fetch') {
+    const origin = req.headers.origin;
+    if (origin && isAllowedOwnerOrigin(origin)) {
+      res.header('Access-Control-Allow-Origin', origin);
+      res.header('Vary', 'Origin');
+      res.header('Access-Control-Allow-Credentials', 'true');
+    }
+    res.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    if (req.method === 'OPTIONS') {
+      return !origin || isAllowedOwnerOrigin(origin) ? res.sendStatus(204) : res.sendStatus(403);
+    }
+    return next();
+  }
+
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
   res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Requested-With');
-  if (_req.method === 'OPTIONS') {
+  if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
   next();
@@ -394,6 +457,63 @@ app.post('/api/send-parent-email', async (req, res) => {
 });
 
 const COMMERCIAL_SERIES = new Set(['الأستاذ', 'الامتحان', 'المعاصر', 'الأضواء', 'الشاطر', 'المتفوق', 'الإنقاذ']);
+const ALLOWED_FILE_TYPES = new Set([
+  'كتاب الوزارة',
+  'مذكرة شرح',
+  'مراجعة نهائية',
+  'بنك أسئلة',
+  'نموذج امتحان',
+]);
+const OFFICIAL_MOE_PORTALS = [
+  'https://elearning.moe.gov.eg/',
+  'https://ellibrary.moe.gov.eg/',
+];
+const MAX_FETCH_PDF_BYTES = 10 * 1024 * 1024;
+let geminiSearchCooldownUntil = 0;
+
+async function requireOwnerAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({
+      status: 'missing',
+      code: 'UNAUTHENTICATED',
+      reason: 'HTTP 401 — يلزم تسجيل الدخول بحساب المالك وإرسال Firebase ID Token',
+    });
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    return res.status(401).json({
+      status: 'missing',
+      code: 'EMPTY_TOKEN',
+      reason: 'HTTP 401 — Firebase ID Token فارغ',
+    });
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    const email = String(decoded.email || '').toLowerCase();
+    if (!decoded.email_verified || email !== OWNER_EMAIL) {
+      return res.status(403).json({
+        status: 'missing',
+        code: 'FORBIDDEN_OWNER_ONLY',
+        reason: `HTTP 403 — غير مصرح: المسار محصور على حساب المالك ${OWNER_EMAIL} فقط`,
+      });
+    }
+    (req as any).ownerUid = decoded.uid;
+    (req as any).ownerEmail = email;
+    return next();
+  } catch (err: any) {
+    const errCode = err?.code || err?.message || 'INVALID_TOKEN';
+    return res.status(401).json({
+      status: 'missing',
+      code: 'INVALID_ID_TOKEN',
+      reason: `HTTP 401 — فشل التحقق من Firebase ID Token (${errCode})`,
+    });
+  }
+}
 
 function isSafePublicHttpsUrl(rawUrl: string): boolean {
   try {
@@ -404,12 +524,19 @@ function isSafePublicHttpsUrl(rawUrl: string): boolean {
       host === 'localhost' ||
       host === '127.0.0.1' ||
       host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
       host.endsWith('.local') ||
+      host.endsWith('.internal') ||
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
       host.startsWith('169.254.') ||
+      host.startsWith('127.') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:') ||
       /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      host === '[::1]'
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
     ) {
       return false;
     }
@@ -419,6 +546,58 @@ function isSafePublicHttpsUrl(rawUrl: string): boolean {
   }
 }
 
+async function fetchWithSafeRedirects(
+  startUrl: string,
+  timeoutMs: number,
+  acceptHeader: string
+): Promise<{ resp?: Response; finalUrl: string; errorReason?: string }> {
+  let currentUrl = startUrl;
+  for (let hop = 0; hop <= 4; hop++) {
+    if (!isSafePublicHttpsUrl(currentUrl)) {
+      return { finalUrl: currentUrl, errorReason: 'رابط غير آمن أو محجوب (SSRF)' };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; SoniaEducationalFetcher/1.0)',
+          Accept: acceptHeader,
+        },
+      });
+      clearTimeout(timer);
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        if (!location) {
+          return { finalUrl: currentUrl, errorReason: `HTTP ${resp.status} (تحويل بدون وجهة)` };
+        }
+        const resolved = new URL(location, currentUrl).toString();
+        if (!isSafePublicHttpsUrl(resolved)) {
+          return { finalUrl: resolved, errorReason: 'تحويل (Redirect) إلى رابط غير آمن' };
+        }
+        currentUrl = resolved;
+        continue;
+      }
+
+      return { resp, finalUrl: currentUrl };
+    } catch (err: any) {
+      clearTimeout(timer);
+      return {
+        finalUrl: currentUrl,
+        errorReason:
+          err?.name === 'AbortError'
+            ? 'انتهت مهلة الاتصال بالرابط (Timeout)'
+            : `تعذر الاتصال بالرابط (${err?.message || 'network_error'})`,
+      };
+    }
+  }
+  return { finalUrl: currentUrl, errorReason: 'عدد التحويلات (Redirects) تجاوز الحد المسموح' };
+}
+
 async function probePdfUrl(url: string): Promise<{
   ok: boolean;
   status: number;
@@ -426,47 +605,174 @@ async function probePdfUrl(url: string): Promise<{
   sizeBytes: number;
   pdfBase64?: string;
   reason?: string;
+  finalUrl?: string;
 }> {
-  if (!isSafePublicHttpsUrl(url)) {
-    return { ok: false, status: 0, contentType: '', sizeBytes: 0, reason: 'رابط غير آمن أو غير صالح' };
+  const fetched = await fetchWithSafeRedirects(
+    url,
+    9000,
+    'application/pdf,application/octet-stream,*/*;q=0.5'
+  );
+  if (!fetched.resp) {
+    return {
+      ok: false,
+      status: 0,
+      contentType: '',
+      sizeBytes: 0,
+      finalUrl: fetched.finalUrl,
+      reason: fetched.errorReason || 'تعذر الوصول للرابط',
+    };
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7500);
-  try {
-    const resp = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; SoniaEducationalFetcher/1.0)',
-        Accept: 'application/pdf,application/octet-stream,*/*;q=0.8',
-      },
-    });
-    const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    if (!resp.ok) {
-      return { ok: false, status: resp.status, contentType: ct, sizeBytes: 0, reason: `الرابط لا يعمل (HTTP ${resp.status})` };
-    }
-    const contentLen = Number(resp.headers.get('content-length') || '0');
-    if (contentLen > 8 * 1024 * 1024) {
-      return { ok: false, status: resp.status, contentType: ct, sizeBytes: contentLen, reason: 'حجم الملف يتجاوز 8MB للرفع التلقائي — افتح الرابط وحمّله يدوياً' };
-    }
-    const arrBuf = await resp.arrayBuffer();
-    const bytes = new Uint8Array(arrBuf);
-    const isPdfMagic =
-      bytes.length > 5 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
 
-    if (!isPdfMagic) {
+  const resp = fetched.resp;
+  const ct = (resp.headers.get('content-type') || '').toLowerCase().trim();
+  if (!resp.ok) {
+    try {
+      await resp.body?.cancel();
+    } catch {}
+    return {
+      ok: false,
+      status: resp.status,
+      contentType: ct,
+      sizeBytes: 0,
+      finalUrl: fetched.finalUrl,
+      reason: `HTTP ${resp.status}`,
+    };
+  }
+
+  if (
+    ct.includes('text/html') ||
+    ct.includes('xhtml') ||
+    ct.includes('application/json') ||
+    ct.includes('text/plain') ||
+    ct.includes('xml')
+  ) {
+    try {
+      await resp.body?.cancel();
+    } catch {}
+    return {
+      ok: false,
+      status: resp.status,
+      contentType: ct,
+      sizeBytes: 0,
+      finalUrl: fetched.finalUrl,
+      reason: `content-type غلط: ${ct}`,
+    };
+  }
+
+  const contentLen = Number(resp.headers.get('content-length') || '0');
+  if (Number.isFinite(contentLen) && contentLen > MAX_FETCH_PDF_BYTES) {
+    try {
+      await resp.body?.cancel();
+    } catch {}
+    return {
+      ok: false,
+      status: resp.status,
+      contentType: ct,
+      sizeBytes: contentLen,
+      finalUrl: fetched.finalUrl,
+      reason: `حجم الملف يتجاوز 10MB (${(contentLen / (1024 * 1024)).toFixed(2)} MB)`,
+    };
+  }
+
+  try {
+    const reader = resp.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_FETCH_PDF_BYTES) {
+            await reader.cancel();
+            return {
+              ok: false,
+              status: resp.status,
+              contentType: ct,
+              sizeBytes: totalBytes,
+              finalUrl: fetched.finalUrl,
+              reason: 'حجم الملف يتجاوز 10MB للرفع التلقائي',
+            };
+          }
+          chunks.push(value);
+        }
+      }
+    } else {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      totalBytes = buf.byteLength;
+      if (totalBytes > MAX_FETCH_PDF_BYTES) {
+        return {
+          ok: false,
+          status: resp.status,
+          contentType: ct,
+          sizeBytes: totalBytes,
+          finalUrl: fetched.finalUrl,
+          reason: 'حجم الملف يتجاوز 10MB للرفع التلقائي',
+        };
+      }
+      chunks.push(buf);
+    }
+
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    if (bytes.length < 512) {
       return {
         ok: false,
         status: resp.status,
         contentType: ct,
         sizeBytes: bytes.length,
-        reason: 'الرابط يفتح صفحة ويب وليس ملف PDF مباشر',
+        finalUrl: fetched.finalUrl,
+        reason: `حجم الملف صغير جداً (${bytes.length} بايت — غير صالح كملف PDF)`,
       };
     }
 
-    if (bytes.length > 8 * 1024 * 1024) {
-      return { ok: false, status: resp.status, contentType: ct, sizeBytes: bytes.length, reason: 'حجم الملف يتجاوز 8MB للرفع التلقائي' };
+    const isPdfMagic =
+      bytes[0] === 0x25 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x44 &&
+      bytes[3] === 0x46 &&
+      bytes[4] === 0x2d; // %PDF-
+
+    if (!isPdfMagic) {
+      const snippet = Buffer.from(bytes.slice(0, 120)).toString('utf8').trimStart().toLowerCase();
+      const looksHtml =
+        snippet.startsWith('<!doctype') ||
+        snippet.startsWith('<html') ||
+        snippet.startsWith('<head') ||
+        snippet.startsWith('<?xml');
+      return {
+        ok: false,
+        status: resp.status,
+        contentType: ct,
+        sizeBytes: bytes.length,
+        finalUrl: fetched.finalUrl,
+        reason: looksHtml
+          ? `content-type غلط: ${ct || 'text/html'} (صفحة HTML/خطأ وليست PDF)`
+          : `content-type غلط: ${ct || 'unknown'} (لا يبدأ بتوقيع %PDF-)`,
+      };
+    }
+
+    const acceptableCt =
+      !ct ||
+      ct.includes('application/pdf') ||
+      ct.includes('application/x-pdf') ||
+      ct.includes('octet-stream');
+    if (!acceptableCt) {
+      return {
+        ok: false,
+        status: resp.status,
+        contentType: ct,
+        sizeBytes: bytes.length,
+        finalUrl: fetched.finalUrl,
+        reason: `content-type غلط: ${ct}`,
+      };
     }
 
     return {
@@ -474,164 +780,257 @@ async function probePdfUrl(url: string): Promise<{
       status: resp.status,
       contentType: 'application/pdf',
       sizeBytes: bytes.length,
+      finalUrl: fetched.finalUrl,
       pdfBase64: Buffer.from(bytes).toString('base64'),
     };
   } catch (err: any) {
     return {
       ok: false,
-      status: 0,
-      contentType: '',
+      status: resp.status,
+      contentType: ct,
       sizeBytes: 0,
-      reason: err?.name === 'AbortError' ? 'انتهت مهلة الاتصال بالرابط' : `تعذر الوصول للرابط (${err?.message || 'error'})`,
+      finalUrl: fetched.finalUrl,
+      reason: `تعذر قراءة الملف (${err?.message || 'stream_error'})`,
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
-app.post('/api/curriculum-auto-fetch', async (req, res) => {
-  if (!ai) {
-    return res.status(503).json({
-      status: 'missing',
-      reason: 'GEMINI_API_KEY غير مُعد على الخادم للبحث عن الملفات.',
-      code: 'MISSING_API_KEY',
-    });
+let cachedMoeLinks: { fetchedAt: number; links: Array<{ url: string; title: string }>; probeError?: string } | null = null;
+
+async function getOfficialMoeCandidateLinks(): Promise<{
+  links: Array<{ url: string; title: string }>;
+  probeError?: string;
+}> {
+  if (cachedMoeLinks && Date.now() - cachedMoeLinks.fetchedAt < 10 * 60 * 1000) {
+    return { links: cachedMoeLinks.links, probeError: cachedMoeLinks.probeError };
+  }
+  const found: Array<{ url: string; title: string }> = [];
+  const seen = new Set<string>();
+  let lastError = '';
+
+  for (const portalUrl of OFFICIAL_MOE_PORTALS) {
+    const res = await fetchWithSafeRedirects(portalUrl, 5000, 'text/html,application/xhtml+xml,*/*;q=0.8');
+    if (!res.resp) {
+      lastError = res.errorReason || `تعذر الاتصال بـ ${portalUrl}`;
+      continue;
+    }
+    const ct = (res.resp.headers.get('content-type') || '').toLowerCase();
+    if (!res.resp.ok) {
+      lastError = `HTTP ${res.resp.status} (${portalUrl})`;
+      try {
+        await res.resp.body?.cancel();
+      } catch {}
+      continue;
+    }
+    if (ct.includes('text/html') || ct.includes('xhtml')) {
+      try {
+        const html = (await res.resp.text()).slice(0, 300000);
+        const hrefRegex = /href=["']([^"']+\.pdf(?:\?[^"']*)?)["']/gi;
+        let match: RegExpExecArray | null;
+        while ((match = hrefRegex.exec(html)) !== null) {
+          try {
+            const abs = new URL(match[1], res.finalUrl).toString();
+            if (isSafePublicHttpsUrl(abs) && !seen.has(abs)) {
+              seen.add(abs);
+              found.push({ url: abs, title: 'بوابة التعليم الإلكتروني — وزارة التربية والتعليم' });
+            }
+          } catch {}
+        }
+        if (!lastError) {
+          lastError = `content-type غلط: ${ct} (${portalUrl})`;
+        }
+      } catch {}
+    } else {
+      try {
+        await res.resp.body?.cancel();
+      } catch {}
+    }
   }
 
+  cachedMoeLinks = { fetchedAt: Date.now(), links: found, probeError: lastError || undefined };
+  return { links: found, probeError: lastError || undefined };
+}
+
+async function handleOwnerCurriculumFetch(req: express.Request, res: express.Response) {
   try {
-    const { subjectId, term, fileType, series, label } = req.body || {};
-    const subjectName = ALLOWED_SUBJECTS[subjectId];
+    const { slotId, subjectId, term, fileType, series, label, url: explicitUrl } = req.body || {};
+    const subjectName = ALLOWED_SUBJECTS[String(subjectId || '')];
     if (!subjectName) {
       return res.status(400).json({
         status: 'missing',
-        reason: 'المادة المطلوبة غير مسموح بها (مسموح فقط بالمواد الـ 8 للتعليم الحكومي العربي).',
+        reason: 'المادة المطلوبة غير مسموح بها (فقط الـ 8 مواد الحكومية العربية).',
         code: 'INVALID_SUBJECT',
       });
     }
 
-    const termLabel = term === 'term2' ? 'الترم الثاني' : 'الترم الأول';
+    const cleanTerm = term === 'term2' ? 'term2' : 'term1';
+    const termLabel = cleanTerm === 'term2' ? 'الترم الثاني' : 'الترم الأول';
     const cleanSeries = String(series || 'كتاب الوزارة').trim();
     const cleanType = String(fileType || 'كتاب الوزارة').trim();
-    const isCommercial = COMMERCIAL_SERIES.has(cleanSeries);
+    if (!ALLOWED_FILE_TYPES.has(cleanType)) {
+      return res.status(400).json({
+        status: 'missing',
+        reason: 'نوع الملف غير مدعوم.',
+        code: 'INVALID_FILE_TYPE',
+      });
+    }
 
-    // Commercial copyrighted series: report honestly immediately without wasting Search quota
-    if (isCommercial) {
+    // Copyrighted commercial books: never attempt bypass, mark clearly for manual owner upload
+    if (COMMERCIAL_SERIES.has(cleanSeries)) {
       return res.json({
         status: 'missing',
-        reason: `سلسلة «${cleanSeries}» تجارية محمية بحقوق النشر وغير متاحة للتحميل المجاني المباشر — ارفع نسختك التي تملكها يدوياً من زر «رفع».`,
+        reason: 'يحتاج رفع يدوي من المالك',
         referenceUrls: [],
         copyrightProtected: true,
       });
     }
 
-    // Build strict Egyptian Government Arabic query (no languages/experimental/private/Azhari/French)
-    const searchQuery =
-      cleanSeries === 'كتاب الوزارة'
-        ? `ابحث عن رابط PDF مباشر ورسمي من وزارة التربية والتعليم المصرية (moe.gov.eg أو elearning.moe.gov.eg أو ellibrary.moe.gov.eg) لـ "${cleanType} - ${subjectName} الصف الثاني الإعدادي ${termLabel} 2026/2027" عربي حكومي فقط (ممنوع لغات أو تجريبي أو خاص أو أزهري أو فرنساوي). أعطني الروابط الرسمية المتاحة فقط.`
-        : `ابحث عن أي رابط PDF مجاني ومفتوح ومصرح به رسمياً لـ "${cleanType} ${subjectName} الصف الثاني الإعدادي ${termLabel} 2026/2027" تعليم حكومي عربي مصري فقط (ممنوع لغات أو تجريبي أو أزهري أو مواقع مقرصنة).`;
+    const candidateSources: Array<{ url: string; title: string }> = [];
+    const seenUrls = new Set<string>();
+    const addCandidate = (url: string, title: string) => {
+      if (!url || seenUrls.has(url) || !isSafePublicHttpsUrl(url)) return;
+      seenUrls.add(url);
+      candidateSources.push({ url, title });
+    };
 
-    let interaction: any = null;
-    try {
-      interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        input: searchQuery,
-        tools: [{ type: 'google_search' }],
-        store: false,
-      });
-    } catch (searchErr: any) {
-      const isQuota = String(searchErr?.message || '').includes('429') || searchErr?.status === 429;
-      return res.json({
-        status: 'missing',
-        reason: isQuota
-          ? 'تم الوصول لحد البحث التلقائي المؤقت (429) — يمكنك المتابعة لاحقاً أو فتح رابط المكتبة الرسمية لوزارة التربية والتعليم والرفع يدوياً.'
-          : `تعذر البحث التلقائي (${searchErr?.message || 'خطأ شبكة'}).`,
-        code: isQuota ? 'QUOTA_429' : 'SEARCH_ERROR',
-        referenceUrls:
-          cleanSeries === 'كتاب الوزارة'
-            ? [
-                {
-                  url: 'https://elearning.moe.gov.eg/',
-                  title: 'منصة التعليم الإلكتروني — وزارة التربية والتعليم',
-                },
-              ]
-            : [],
-      });
+    if (typeof explicitUrl === 'string' && explicitUrl.trim()) {
+      addCandidate(explicitUrl.trim(), label || subjectName);
     }
 
-    // Extract real grounded citation URLs from Google Search
-    const sources: Array<{ url: string; title: string }> = [];
-    const seen = new Set<string>();
-    for (const step of interaction.steps ?? []) {
-      if (step.type === 'model_output') {
-        for (const block of step.content ?? []) {
-          if (block.type === 'text') {
-            for (const ann of block.annotations ?? []) {
-              if (ann.type === 'url_citation' && ann.url && !seen.has(ann.url)) {
-                seen.add(ann.url);
-                sources.push({ url: ann.url, title: ann.title || ann.url });
+    let searchFailureReason = '';
+    if (candidateSources.length === 0 && ai && Date.now() >= geminiSearchCooldownUntil) {
+      const searchQuery =
+        cleanSeries === 'كتاب الوزارة'
+          ? `ابحث عن رابط PDF مباشر ورسمي من وزارة التربية والتعليم المصرية (moe.gov.eg أو elearning.moe.gov.eg أو ellibrary.moe.gov.eg) لـ "${cleanType} - ${subjectName} الصف الثاني الإعدادي ${termLabel} 2026/2027" عربي حكومي فقط (ممنوع لغات أو تجريبي أو خاص أو أزهري).`
+          : `ابحث عن رابط PDF مباشر مجاني ومفتوح لـ "${cleanType} ${subjectName} الصف الثاني الإعدادي ${termLabel} 2026/2027" تعليم حكومي عربي مصري فقط.`;
+
+      try {
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: searchQuery,
+          tools: [{ type: 'google_search' }],
+          store: false,
+        });
+
+        for (const step of interaction.steps ?? []) {
+          if (step.type === 'model_output') {
+            for (const block of step.content ?? []) {
+              if (block.type === 'text') {
+                for (const ann of block.annotations ?? []) {
+                  if (ann.type === 'url_citation' && ann.url) {
+                    addCandidate(ann.url, ann.title || ann.url);
+                  }
+                }
               }
             }
           }
         }
+      } catch (searchErr: any) {
+        const errText = String(searchErr?.message || '');
+        const isQuota = errText.includes('429') || searchErr?.status === 429;
+        if (isQuota) {
+          geminiSearchCooldownUntil = Date.now() + 45_000;
+          searchFailureReason = 'HTTP 429 — تم تجاوز حد البحث المؤقت على الخادم';
+        } else {
+          searchFailureReason = `خطأ في البحث: ${errText || 'SEARCH_ERROR'}`;
+        }
+      }
+    } else if (!ai && candidateSources.length === 0) {
+      searchFailureReason = 'GEMINI_API_KEY غير مُعد على السيرفر للبحث التلقائي';
+    } else if (Date.now() < geminiSearchCooldownUntil && candidateSources.length === 0) {
+      searchFailureReason = 'HTTP 429 — فترة تهدئة البحث التلقائي المؤقت';
+    }
+
+    // For Ministry books, also scan official MOE portals for direct PDF links or probe the portal URL directly
+    let moePortalError = '';
+    if (cleanSeries === 'كتاب الوزارة') {
+      const moe = await getOfficialMoeCandidateLinks();
+      if (moe.probeError) moePortalError = moe.probeError;
+      const subjectHints: Record<string, string[]> = {
+        arabic: ['عرب', 'arabic', 'لغ'],
+        math: ['رياض', 'math', 'جبر', 'هندس'],
+        science: ['علوم', 'science'],
+        social: ['دراسات', 'social'],
+        english: ['انجل', 'english', 'eng'],
+        religion: ['دين', 'islamic', 'relig'],
+        art: ['فن', 'art'],
+        ict: ['حاسب', 'كمبيوتر', 'تكنولوج', 'ict'],
+      };
+      const hints = subjectHints[String(subjectId)] || [];
+      for (const link of moe.links) {
+        const lower = link.url.toLowerCase();
+        if (hints.some((h) => lower.includes(h))) {
+          addCandidate(link.url, link.title);
+        }
+      }
+      if (candidateSources.length === 0) {
+        addCandidate(OFFICIAL_MOE_PORTALS[0], 'بوابة التعليم الإلكتروني — وزارة التربية والتعليم');
       }
     }
 
-    // Prioritize direct .pdf links first, then official moe.gov.eg domains
-    const orderedSources = [...sources].sort((a, b) => {
+    const orderedSources = [...candidateSources].sort((a, b) => {
       const aScore = (a.url.toLowerCase().includes('.pdf') ? 4 : 0) + (a.url.includes('moe.gov.eg') ? 3 : 0);
       const bScore = (b.url.toLowerCase().includes('.pdf') ? 4 : 0) + (b.url.includes('moe.gov.eg') ? 3 : 0);
       return bScore - aScore;
     });
 
-    // Attempt real server-side download verification on up to 3 candidate URLs
     const probeFailures: string[] = [];
     for (const candidate of orderedSources.slice(0, 3)) {
       const probe = await probePdfUrl(candidate.url);
       if (probe.ok && probe.pdfBase64) {
+        const safeSlotId = String(slotId || `${subjectId}_${cleanTerm}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const sizeMB = probe.sizeBytes / (1024 * 1024);
+        const fileSizeLabel =
+          sizeMB >= 0.1
+            ? `${sizeMB.toFixed(2)} MB`
+            : `${Math.max(1, Math.round(probe.sizeBytes / 1024))} KB`;
         return res.json({
           status: 'downloaded',
-          url: candidate.url,
+          url: probe.finalUrl || candidate.url,
           sourceTitle: candidate.title,
-          fileName: `${subjectId}_${term}_${cleanSeries}_${Date.now()}.pdf`.replace(/\s+/g, '_'),
-          fileSize: `${(probe.sizeBytes / (1024 * 1024)).toFixed(2)} MB`,
+          fileName: `${safeSlotId}.pdf`,
+          fileSize: fileSizeLabel,
           sizeBytes: probe.sizeBytes,
           mimeType: 'application/pdf',
           pdfBase64: probe.pdfBase64,
-          summaryNote: `تم تنزيله فعلياً من: ${candidate.url}`,
-          referenceUrls: orderedSources.slice(0, 3),
+          summaryNote: `تم الفحص والتحميل من: ${probe.finalUrl || candidate.url}`,
+          referenceUrls: orderedSources.slice(0, 2),
         });
       }
       if (probe.reason) {
-        probeFailures.push(`${candidate.url} → ${probe.reason}`);
+        probeFailures.push(`${probe.reason} (${candidate.url})`);
       }
     }
 
-    const reason =
-      probeFailures.length > 0
-        ? `لم يتوفر ملف PDF مباشر يعمل (${probeFailures[0]})`
-        : `لم يُعثر على رابط PDF مباشر ومفتوح لـ «${label || subjectName}» لعام 2026/2027 حتى الآن.`;
+    const literalReason =
+      probeFailures[0] ||
+      searchFailureReason ||
+      moePortalError ||
+      'HTTP 404 — لم يُعثر على رابط PDF مباشر صالح';
 
     return res.json({
       status: 'missing',
-      reason,
+      reason: literalReason,
       referenceUrls:
         orderedSources.length > 0
           ? orderedSources.slice(0, 2)
           : cleanSeries === 'كتاب الوزارة'
-          ? [{ url: 'https://elearning.moe.gov.eg/', title: 'منصة التعليم الإلكتروني — وزارة التربية والتعليم' }]
+          ? [{ url: OFFICIAL_MOE_PORTALS[0], title: 'بوابة التعليم الإلكتروني — وزارة التربية والتعليم' }]
           : [],
-      note: (interaction?.output_text || '').slice(0, 220),
     });
   } catch (err: any) {
-    console.error('curriculum-auto-fetch error:', err);
-    return res.status(200).json({
+    console.error('owner/curriculum-fetch error:', err);
+    return res.status(500).json({
       status: 'missing',
-      reason: `تعذر إكمال البحث لهذا الملف (${err?.message || 'خطأ شبكة'}). تم تخطيه واستكمال الباقي.`,
-      code: err?.code || 'AUTO_FETCH_ERROR',
+      reason: `HTTP 500 — خطأ في الخادم (${err?.message || 'INTERNAL_ERROR'})`,
+      code: err?.code || 'OWNER_FETCH_ERROR',
       referenceUrls: [],
     });
   }
-});
+}
+
+app.post('/api/owner/curriculum-fetch', requireOwnerAuth, handleOwnerCurriculumFetch);
+app.post('/api/curriculum-auto-fetch', requireOwnerAuth, handleOwnerCurriculumFetch);
 
 async function startServer() {
   const server = http.createServer(app);
