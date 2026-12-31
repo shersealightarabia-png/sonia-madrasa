@@ -7,6 +7,7 @@ import {
   type FunctionDeclaration,
   type LiveServerContent,
   type LiveServerToolCall,
+  type LiveSession,
 } from 'firebase/ai';
 import { ensureFirebaseAppCheck, firebaseApp } from './firebase';
 
@@ -73,7 +74,7 @@ function buildSystemInstruction(params: {
 2) ممنوع تكرار كلامك أبداً: لا تقولي نفس الترحيب أو نفس الجملة مرتين، ولا تعيدي الشرح بعد استدعاء update_whiteboard أو switch_lesson.
 3) عند بداية الحصة، حدّثي السبورة بـ update_whiteboard أولاً ثم رحّبي بالطالب مرة واحدة فقط بجملتين قصيرتين واسأليه عن الدرس الذي يريد مناقشته.
 4) إذا قاطعك الطالب في منتصف كلامك، توقفي فوراً واسمعي كلامه الجديد وردي عليه مباشرة ولا تكملي أو تعيدي كلامك القديم.
-5) إذا طلب الطالب درساً بصوته في أي وقت (مثل: "استني، عايز درس النعت")، استدعي switch_lesson فوراً باسم الدرس وانتقلي للنقاش فيه مباشرة.
+5) إذا طلب الطالب درساً بصوته في أي وقت (مثل: "استني، عايز درس النعت"), استدعي switch_lesson فوراً باسم الدرس وانتقلي للنقاش فيه مباشرة.
 
 ${
   hasFiles
@@ -83,9 +84,8 @@ ${
 }
 
 /**
- * Connects directly from the browser to Gemini Live (voice "Kore") via Firebase AI Logic
- * (GoogleAIBackend + App Check) — zero backend server and zero secret API key in client code!
- * Works on Firebase Hosting Spark once AI Logic is enabled in the Firebase Console.
+ * Connects directly from the browser to Gemini Live via Firebase AI Logic.
+ * Tries supported live models: gemini-live-2.5-flash-preview, gemini-4-live, gemini-3.8-live.
  */
 export async function connectFirebaseLiveSonia(
   opts: FirebaseLiveCallbacks
@@ -133,40 +133,63 @@ export async function connectFirebaseLiveSonia(
     },
   };
 
-  const liveModel = getLiveGenerativeModel(ai, {
-    model: 'gemini-4-live',
-    generationConfig: {
-      responseModalities: [ResponseModality.AUDIO],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: 'Kore' },
-        },
-      },
-      inputAudioTranscription: {},
-      outputAudioTranscription: {},
-    },
-    tools: [{ functionDeclarations: [updateWhiteboardDecl, switchLessonDecl] }],
-    systemInstruction: buildSystemInstruction({
-      studentName: opts.studentName,
-      subjectName: opts.subjectName,
-      curriculumContext: liveContext,
-    }),
-  });
+  const candidateModels = [
+    'gemini-live-2.5-flash-preview',
+    'gemini-4-live',
+    'gemini-3.8-live',
+    'gemini-2.5-flash',
+  ];
 
-  const session = await liveModel.connect();
+  let session: LiveSession | null = null;
+  let lastConnectErr: unknown = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      const liveModel = getLiveGenerativeModel(ai, {
+        model: modelName,
+        generationConfig: {
+          responseModalities: [ResponseModality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Kore' },
+            },
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+        },
+        tools: [{ functionDeclarations: [updateWhiteboardDecl, switchLessonDecl] }],
+        systemInstruction: buildSystemInstruction({
+          studentName: opts.studentName,
+          subjectName: opts.subjectName,
+          curriculumContext: liveContext,
+        }),
+      });
+
+      session = await liveModel.connect();
+      break;
+    } catch (err) {
+      lastConnectErr = err;
+    }
+  }
+
+  if (!session) {
+    throw lastConnectErr || new Error('Failed to connect any supported Firebase Live model.');
+  }
+
   opts.onConnected();
 
-  // Single non-repeating greeting (board first, then 1 short warm Egyptian greeting)
+  // Single non-repeating greeting
   void session
     .sendTextRealtime(
       `ابدئي الآن: استدعي update_whiteboard مرة واحدة أولاً بعنوان بداية حصة ${opts.subjectName}، ثم رحّبي بالطالب (${opts.studentName}) مرة واحدة فقط بجملتين دافئتين واسأليه عن الدرس اللي حابب نبدأه. لا تكرري الترحيب أبداً.`
     )
     .catch(() => {});
 
-  // Pump incoming real-time serverContent & toolCall messages
+  // Pump incoming real-time messages
+  const activeSession = session;
   void (async () => {
     try {
-      for await (const rawMsg of session.receive()) {
+      for await (const rawMsg of activeSession.receive()) {
         if (closed) break;
         const msg = rawMsg as LiveServerContent | LiveServerToolCall | { type: string };
         if (msg.type === 'serverContent') {
@@ -198,7 +221,7 @@ export async function connectFirebaseLiveSonia(
                 bullets: Array.isArray(args.bullets) ? args.bullets.map((b) => String(b || '')) : undefined,
                 sourceNote: args.sourceNote ? String(args.sourceNote) : undefined,
               });
-              await session
+              await activeSession
                 .sendFunctionResponses([
                   {
                     id: call.id,
@@ -218,7 +241,7 @@ export async function connectFirebaseLiveSonia(
                 },
                 excerpt || null
               );
-              await session
+              await activeSession
                 .sendFunctionResponses([
                   {
                     id: call.id,
@@ -252,12 +275,12 @@ export async function connectFirebaseLiveSonia(
 
   return {
     sendAudioPcm16(base64Data: string) {
-      if (closed || session.isClosed) return;
-      void session.sendAudioRealtime({ data: base64Data, mimeType: 'audio/pcm;rate=16000' }).catch(() => {});
+      if (closed || activeSession.isClosed) return;
+      void activeSession.sendAudioRealtime({ data: base64Data, mimeType: 'audio/pcm;rate=16000' }).catch(() => {});
     },
     sendText(text: string) {
-      if (closed || session.isClosed) return;
-      void session.sendTextRealtime(text).catch(() => {});
+      if (closed || activeSession.isClosed) return;
+      void activeSession.sendTextRealtime(text).catch(() => {});
     },
     updateContext(extraText: string) {
       const clean = extraText.trim();
@@ -268,7 +291,7 @@ export async function connectFirebaseLiveSonia(
     close() {
       if (closed) return;
       closed = true;
-      void session.close().catch(() => {});
+      void activeSession.close().catch(() => {});
     },
   };
 }

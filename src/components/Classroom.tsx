@@ -196,6 +196,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
     },
   ]);
   const [reportSavedBanner, setReportSavedBanner] = useState('');
+  const [voiceDiagnostic, setVoiceDiagnostic] = useState<string>('جاري فحص مسار الصوت النشط...');
   const [pageCursor, setPageCursor] = useState(0);
   const [isOffline, setIsOffline] = useState(
     typeof navigator !== 'undefined' && navigator.onLine === false
@@ -994,6 +995,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       // TIER 1: AI Studio / server.ts WebSocket (WS /api/live-sonia)
       if (health.available && health.liveConfigured && !isBreakRef.current && typeof WebSocket !== 'undefined') {
+        setVoiceDiagnostic('المسار الشغال: خادم server.ts (WebSocket مباشر)');
         try {
           const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
           const wsUrl = `${proto}//${window.location.host}/api/live-sonia?subjectId=${encodeURIComponent(
@@ -1086,6 +1088,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       // TIER 2: Static Firebase Hosting Spark — direct Firebase AI Logic (gemini-4-live, voice Kore, App Check)
       if (!health.available && !isOffline && !isBreakRef.current) {
+        setVoiceDiagnostic('جاري الاتصال بـ Firebase AI Logic (مباشر من المتصفح)...');
         try {
           const ctxText = buildCurriculumContext(curriculumFilesRef.current, subjectId);
           const sessionHandle = await connectFirebaseLiveSonia({
@@ -1093,7 +1096,10 @@ export const Classroom: React.FC<ClassroomProps> = ({
             studentName: student.name || 'البطل',
             curriculumContext: ctxText,
             onConnected: () => {
-              if (!cancelled && mountedRef.current) handleLiveConnected();
+              if (!cancelled && mountedRef.current) {
+                setVoiceDiagnostic('المسار الشغال: Firebase AI Logic (صوت كوري الطبيعي مفعل ✅)');
+                handleLiveConnected();
+              }
             },
             onInputTranscript: (t) => {
               if (!cancelled && mountedRef.current) handleLiveInputTranscript(t);
@@ -1116,8 +1122,10 @@ export const Classroom: React.FC<ClassroomProps> = ({
             onTurnComplete: () => {
               if (!cancelled && mountedRef.current) handleLiveTurnComplete();
             },
-            onError: (_code, _msg, needsConsoleEnable) => {
+            onError: (code, msg, needsConsoleEnable) => {
               if (cancelled || !mountedRef.current) return;
+              const fullErr = `خطأ Firebase AI Logic (${code}): ${msg || 'خطأ غير معروف'}`;
+              setVoiceDiagnostic(fullErr);
               if (needsConsoleEnable && isOwner) {
                 setVoiceNotice(
                   'لتشغيل صوت كوري الطبيعي على رابط Firebase Spark: افتحي Firebase Console > AI Logic > Get started (Gemini Developer API).'
@@ -1138,16 +1146,21 @@ export const Classroom: React.FC<ClassroomProps> = ({
           fbLiveSessionRef.current = sessionHandle;
           return;
         } catch (err: unknown) {
-          const raw = String((err as { message?: string } | null)?.message || err || '').toLowerCase();
+          const errObj = err as { code?: string; message?: string } | null;
+          const raw = String(errObj?.message || err || '');
+          const fullErr = `فشل Firebase AI Logic: ${raw || 'خطأ غير معروف'}`;
+          setVoiceDiagnostic(fullErr);
           if (
             isOwner &&
-            (raw.includes('permission denied') || raw.includes('firebasevertexai') || raw.includes('app check'))
+            (raw.toLowerCase().includes('permission denied') ||
+              raw.toLowerCase().includes('firebasevertexai') ||
+              raw.toLowerCase().includes('app check'))
           ) {
             setVoiceNotice(
               'لتشغيل صوت كوري الطبيعي على رابط Firebase Spark: افتحي Firebase Console > AI Logic > Get started (Gemini Developer API).'
             );
           }
-          // Fall cleanly through to Tier 3 local browser voice!
+          fallbackFromLive(fresh.spokenText);
         }
       }
 
@@ -1172,6 +1185,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       // TIER 3: Local / POST /api/sonia-tts fallback (never hangs on connecting!)
       if (!health.available || !health.geminiConfigured) {
         voiceModeRef.current = 'local';
+        setVoiceDiagnostic('المسار الشغال: صوت المتصفح البديل (محلي بدون خادم)');
         if (!localMicFailed) ensureHandsFreeController();
         if (!isBreakRef.current) {
           speakArabic(fresh.spokenText);
@@ -1180,6 +1194,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       }
 
       voiceModeRef.current = 'tts';
+      setVoiceDiagnostic('المسار الشغال: توليد صوت POST /api/sonia-tts (Kore)');
       if (!localMicFailed) ensureHandsFreeController();
       if (!isBreakRef.current) {
         speakArabic(fresh.spokenText);
@@ -1402,43 +1417,50 @@ export const Classroom: React.FC<ClassroomProps> = ({
         </button>
 
         {/* Minimal hands-free status indicator ONLY (no talk/mic button!) */}
-        <div
-          aria-live="polite"
-          className={`luxury-top-pill flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1.5 text-[10px] font-extrabold border shrink-0 ${
-            isBreak
-              ? 'border-amber-300/80 text-amber-100'
-              : isSpeaking || callStatus === 'speaking'
-                ? 'border-[#f3d77c] text-[#fbf0be]'
-                : callStatus === 'denied'
-                  ? 'border-rose-300/80 text-rose-100'
-                  : 'border-emerald-300/80 text-emerald-100'
-          }`}
-        >
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
+        <div className="flex flex-col items-center gap-0.5">
+          <div
+            aria-live="polite"
+            className={`luxury-top-pill flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1.5 text-[10px] font-extrabold border shrink-0 ${
               isBreak
-                ? 'bg-amber-300'
+                ? 'border-amber-300/80 text-amber-100'
                 : isSpeaking || callStatus === 'speaking'
-                  ? 'bg-[#f3d77c] shadow-[0_0_8px_rgba(243,215,124,0.95)]'
+                  ? 'border-[#f3d77c] text-[#fbf0be]'
                   : callStatus === 'denied'
-                    ? 'bg-rose-400'
-                    : 'bg-emerald-400 animate-pulse'
+                    ? 'border-rose-300/80 text-rose-100'
+                    : 'border-emerald-300/80 text-emerald-100'
             }`}
-          />
-          <span className="whitespace-nowrap">{statusLabel}</span>
-          <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
-            {eqHeights.map((h, i) => (
-              <span
-                key={i}
-                className={`w-[2px] rounded-full transition-all duration-150 ${
-                  isSpeaking ? 'bg-[#f3d77c]' : callStatus === 'listening' ? 'bg-emerald-300/80' : 'bg-white/35'
-                }`}
-                style={{
-                  height: isSpeaking ? `${Math.round(h * 100)}%` : callStatus === 'listening' ? '55%' : '30%',
-                }}
-              />
-            ))}
-          </span>
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                isBreak
+                  ? 'bg-amber-300'
+                  : isSpeaking || callStatus === 'speaking'
+                    ? 'bg-[#f3d77c] shadow-[0_0_8px_rgba(243,215,124,0.95)]'
+                    : callStatus === 'denied'
+                      ? 'bg-rose-400'
+                      : 'bg-emerald-400 animate-pulse'
+              }`}
+            />
+            <span className="whitespace-nowrap">{statusLabel}</span>
+            <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
+              {eqHeights.map((h, i) => (
+                <span
+                  key={i}
+                  className={`w-[2px] rounded-full transition-all duration-150 ${
+                    isSpeaking ? 'bg-[#f3d77c]' : callStatus === 'listening' ? 'bg-emerald-300/80' : 'bg-white/35'
+                  }`}
+                  style={{
+                    height: isSpeaking ? `${Math.round(h * 100)}%` : callStatus === 'listening' ? '55%' : '30%',
+                  }}
+                />
+              ))}
+            </span>
+          </div>
+          {voiceDiagnostic && (
+            <span className="text-[8.5px] font-bold text-[#f3d77c]/90 px-2 py-0.5 rounded bg-[#040e1f]/80 border border-[#e0b94b]/30 truncate max-w-[240px] sm:max-w-xs">
+              {voiceDiagnostic}
+            </span>
+          )}
         </div>
 
         <button
