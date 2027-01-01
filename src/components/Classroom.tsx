@@ -32,8 +32,25 @@ import {
   SafetyAlertEntry,
   LessonMasteryItem,
   QuotaStatus,
+  ActiveLessonPlan,
+  ConductorPhase,
+  IndexedBookPage,
+  LessonAnswerEvaluation,
 } from '../types';
 import { LessonControlsDrawer } from './Phase2LearningHub';
+import { LessonConductorPanel } from './BookIndexAndConductor';
+import { splitFileIntoPages } from '../lib/arabicSearch';
+import {
+  buildLocalLessonPlan,
+  evaluateLocalAnswer,
+  findIndexedPageByNumber,
+  findMatchingPagesForLesson,
+  formatPageQuestionsReply,
+  loadCachedLessonPlan,
+  makeLessonPlanKey,
+  parseRequestedPageNumber,
+  saveCachedLessonPlan,
+} from '../lib/lessonConductor';
 import {
   buildStyledLocalExplanation,
   detectChildDistressOrRisk,
@@ -61,6 +78,8 @@ import {
   pcm16Base64ToFloat32,
   resolveBackendBaseUrl,
   resolveLiveWsUrl,
+  requestSoniaLessonPlan,
+  requestSoniaEvaluateAnswer,
 } from '../lib/koreVoiceClient';
 import { getOrCreateOutputAudioContext, unlockAudioPlayback } from '../lib/audioUnlock';
 import {
@@ -108,6 +127,7 @@ interface ClassroomProps {
   onLogUtterance?: (entry: Omit<SoniaUtteranceLog, 'id' | 'createdAt'>) => void;
   onTriggerSafetyAlert?: (entry: Omit<SafetyAlertEntry, 'id' | 'createdAt'>) => Promise<void> | void;
   onSaveLessonMastery?: (item: LessonMasteryItem) => Promise<void> | void;
+  onLoadIndexedPages?: (fileId: string) => Promise<IndexedBookPage[]>;
 }
 
 interface ChatMessage {
@@ -226,6 +246,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
   onLogUtterance,
   onTriggerSafetyAlert,
   onSaveLessonMastery,
+  onLoadIndexedPages,
 }) => {
   const teacherPersona: TeacherPersonaId = student.teacherPersona || 'sonia';
   const personaCfg = getTeacherPersonaConfig(teacherPersona, student.grade);
@@ -294,6 +315,24 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const lastTeacherAskAtRef = useRef<number>(Date.now());
   const savedResume = useMemo(() => loadLessonResumeState(subjectId), [subjectId]);
   const [resumeDismissed, setResumeDismissed] = useState(false);
+
+  // Core School Repair: Sonia-led Lesson Conductor state
+  const subjectFilesForConductor = useMemo(
+    () => curriculumFiles.filter((f) => f.subjectId === subjectId && !f.needsReview),
+    [curriculumFiles, subjectId]
+  );
+  const [conductorPhase, setConductorPhase] = useState<ConductorPhase>('idle');
+  const [activePlan, setActivePlan] = useState<ActiveLessonPlan | null>(null);
+  const [pointIndex, setPointIndex] = useState(0);
+  const [pointAttempt, setPointAttempt] = useState(1);
+  const [assessmentIndex, setAssessmentIndex] = useState(0);
+  const [lastEval, setLastEval] = useState<LessonAnswerEvaluation | null>(null);
+  const [conductorScores, setConductorScores] = useState<number[]>([]);
+  const [conductorStrengths, setConductorStrengths] = useState<string[]>([]);
+  const [conductorWeaknesses, setConductorWeaknesses] = useState<string[]>([]);
+  const activeBookPagesRef = useRef<IndexedBookPage[]>([]);
+  const activeBookFileRef = useRef<CurriculumFileRecord | null>(null);
+  const conductorBusyRef = useRef(false);
 
   // Gentle 15-minute focus reminder encouraging a 3-minute break
   useEffect(() => {
@@ -1617,6 +1656,217 @@ export const Classroom: React.FC<ClassroomProps> = ({
     onClearInitialLessonPage?.();
   }, [initialLessonPage, onClearInitialLessonPage, speakArabic]);
 
+  // Core School Repair: Start full Sonia-led lesson from indexed book pages
+  const startConductorLesson = useCallback(
+    async (file: CurriculumFileRecord, lessonTitle: string) => {
+      stopSpeech();
+      void unlockAudioPlayback();
+      setConductorPhase('loading_plan');
+      setLastEval(null);
+      setPointIndex(0);
+      setPointAttempt(1);
+      setAssessmentIndex(0);
+      setConductorScores([]);
+      setConductorStrengths([]);
+      setConductorWeaknesses([]);
+      activeBookFileRef.current = file;
+
+      let pages: IndexedBookPage[] = [];
+      if (onLoadIndexedPages) {
+        pages = await onLoadIndexedPages(file.id);
+      }
+      if (pages.length === 0) {
+        // Fallback to local contentText chunks if book wasn't OCR-indexed yet
+        const chunks = splitFileIntoPages(file);
+        pages = chunks.map((ch) => ({
+          fileId: file.id,
+          filePageNumber: ch.pageNumber,
+          printedPageNumber: String(ch.pageNumber),
+          unitTitle: ch.unit || file.unit || '',
+          lessonTitle: ch.lesson || file.lesson || file.title,
+          isCoverOrToc: false,
+          bodyText: ch.rawText || '',
+          summaryPoints: (ch.rawText || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l.length >= 16)
+            .slice(0, 5),
+          questions: [],
+        }));
+      }
+      activeBookPagesRef.current = pages;
+
+      const matched = findMatchingPagesForLesson(pages, lessonTitle);
+      if (matched.length === 0) {
+        const msg =
+          file.indexStatus === 'indexing' || file.indexStatus === 'paused'
+            ? `الكتاب «${file.title}» لسه بيتفهرس — وصلنا لصفحة ${file.indexedPagesCount || 0} من ${file.totalPagesCount || '?'}. أول ما نوصل لدرس «${lessonTitle}» هشرحهولك كله من غير ما أألّف حرف!`
+            : `الدرس «${lessonTitle}» مش موجود في الصفحات المفهرسة من «${file.title}» دلوقتي — ومش هألّف كلام مش من الكتاب. جرّب تختار درس تاني أو كمّل فهرسة الكتاب.`;
+        setConductorPhase('idle');
+        setChatLog((prev) => [
+          ...prev.slice(-12),
+          { id: `miss_${Date.now()}`, sender: 'sonia', text: msg, via: 'text' },
+        ]);
+        speakArabic(msg);
+        return;
+      }
+
+      const planKey = makeLessonPlanKey(file.id, lessonTitle);
+      let plan = loadCachedLessonPlan(planKey);
+      if (!plan) {
+        const activeSlice = matched.slice(0, 6);
+        let serverPlan: ActiveLessonPlan | null = null;
+        if (!isOffline) {
+          const subCorrections = ownerCorrections
+            .filter((c) => c.subjectId === subjectId)
+            .slice(0, 8)
+            .map((c) => `بدلاً من «${c.wrongStatement}» قُل: «${c.correctedStatement}»`);
+          const res = await requestSoniaLessonPlan({
+            subjectId,
+            fileTitle: file.title,
+            lessonTitle,
+            teacherPersona: teacherPersona === 'mister' ? 'mister' : 'sonia',
+            pages: activeSlice.map((p) => ({
+              filePageNumber: p.filePageNumber,
+              printedPageNumber: p.printedPageNumber,
+              bodyText: p.bodyText,
+              questions: p.questions,
+            })),
+            ownerCorrections: subCorrections,
+          });
+          if (res?.quota) onQuotaChange?.(res.quota);
+          if (res?.ok && res.points && res.points.length > 0) {
+            const pageNumbers = activeSlice.map((p) =>
+              p.printedPageNumber && p.printedPageNumber !== 'unknown'
+                ? p.printedPageNumber
+                : String(p.filePageNumber)
+            );
+            serverPlan = {
+              planKey,
+              fileId: file.id,
+              fileTitle: file.title,
+              lessonTitle,
+              subjectId,
+              sourceSummary: `${file.title} — ص ${pageNumbers[0]}${pageNumbers.length > 1 ? ` إلى ص ${pageNumbers[pageNumbers.length - 1]}` : ''}`,
+              pageNumbers,
+              points: res.points.map((pt, idx) => ({
+                index: idx,
+                title: pt.title,
+                pageNumber: pt.pageNumber || pageNumbers[0] || '1',
+                sourceLabel: `${file.title} — ص ${pt.pageNumber || pageNumbers[0] || '1'}`,
+                explanation: pt.explanation,
+                checkQuestion: pt.checkQuestion,
+                expectedAnswer: pt.expectedAnswer,
+                hint: pt.hint || 'جاوب بكلامك البسيط.',
+              })),
+              assessmentQuestions: (res.assessmentQuestions || []).map((q, idx) => ({
+                id: `srvq_${idx}`,
+                numberLabel: q.numberLabel || `سؤال ${idx + 1}`,
+                sourcePage: q.sourcePage || pageNumbers[0] || '1',
+                sourceLabel: `${file.title} — ص ${q.sourcePage || pageNumbers[0] || '1'}`,
+                difficulty: q.difficulty || 'medium',
+                question: q.question,
+                options: q.options || [],
+                expectedAnswer: q.expectedAnswer || '',
+                hint: q.hint || '',
+              })),
+              finalSummaryPrompt:
+                res.finalSummaryPrompt ||
+                `وصلنا لآخر درس «${lessonTitle}»! لخّصلي بصوتك أو كتابة أهم 3 حاجات فهمتها.`,
+              createdAt: new Date().toISOString(),
+            };
+          }
+        }
+        plan =
+          serverPlan ||
+          buildLocalLessonPlan({
+            file,
+            lessonTitle,
+            lessonPages: matched.slice(0, 8),
+          });
+        saveCachedLessonPlan(plan);
+      }
+
+      if (!mountedRef.current) return;
+      const firstPt = plan.points[0];
+      setActivePlan(plan);
+      setPointIndex(0);
+      setPointAttempt(1);
+      setAssessmentIndex(0);
+      setConductorPhase('awaiting_point_answer');
+      lastTeacherAskAtRef.current = Date.now();
+
+      setBoard({
+        title: plan.lessonTitle,
+        subtitle: `${subject.name} • ${personaCfg.displayName} • نقطة 1 من ${plan.points.length}`,
+        bullets: plan.points.map((p) => `${p.title} (ص ${p.pageNumber})`),
+        trickQuestion: firstPt.checkQuestion,
+        sourceNote: firstPt.sourceLabel,
+        sourceFile: file.title,
+        sourcePage: `ص ${firstPt.pageNumber}`,
+        inCurriculum: true,
+        explanationStyle,
+        roleplayMode,
+        challengeLevel,
+      });
+      setRevealedCount(plan.points.length);
+      setActiveLineIndex(0);
+      setActiveWordIndex(0);
+
+      const opening = `${firstPt.explanation}\n\n${firstPt.checkQuestion}`;
+      setChatLog((prev) => [
+        ...prev.slice(-12),
+        { id: `cond_${Date.now()}`, sender: 'sonia', text: opening, via: 'text' },
+      ]);
+      onLogUtterance?.({
+        subjectId,
+        lessonTitle: plan.lessonTitle,
+        studentMessage: `ابدأ درس ${plan.lessonTitle}`,
+        soniaReply: opening,
+        explanationStyle,
+        sourceNote: firstPt.sourceLabel,
+      });
+      speakArabic(opening);
+    },
+    [
+      challengeLevel,
+      explanationStyle,
+      isOffline,
+      onLoadIndexedPages,
+      onLogUtterance,
+      onQuotaChange,
+      ownerCorrections,
+      personaCfg.displayName,
+      roleplayMode,
+      speakArabic,
+      stopSpeech,
+      subject.name,
+      subjectId,
+      teacherPersona,
+    ]
+  );
+
+  const repeatCurrentConductorPrompt = useCallback(() => {
+    if (!activePlan) return;
+    let promptText = '';
+    if (conductorPhase === 'awaiting_assessment_answer') {
+      const q = activePlan.assessmentQuestions[assessmentIndex];
+      if (q) promptText = `نكمل التقييم (${q.numberLabel} — ${q.sourceLabel}): ${q.question}`;
+    } else if (conductorPhase === 'awaiting_student_summary') {
+      promptText = activePlan.finalSummaryPrompt;
+    } else if (activePlan.points[pointIndex]) {
+      const pt = activePlan.points[pointIndex];
+      promptText = `نرجع لخطتنا — ${pt.sourceLabel}: ${pt.checkQuestion}`;
+    }
+    if (promptText) {
+      setChatLog((prev) => [
+        ...prev.slice(-12),
+        { id: `rep_${Date.now()}`, sender: 'sonia', text: promptText, via: 'text' },
+      ]);
+      speakArabic(promptText);
+    }
+  }, [activePlan, assessmentIndex, conductorPhase, pointIndex, speakArabic]);
+
   const handleStudentTurn = useCallback(
     (text: string, via: 'voice' | 'text' = 'text') => {
       const cleaned = text.trim();
@@ -1648,6 +1898,282 @@ export const Classroom: React.FC<ClassroomProps> = ({
           parentEmail: student.parentEmail || '',
           parentNotified: Boolean(student.parentEmail),
         });
+        return;
+      }
+
+      // Core School Repair (A): Explicit page number request -> return ALL numbered questions from that page!
+      const requestedPage = parseRequestedPageNumber(cleaned);
+      if (requestedPage) {
+        void (async () => {
+          let bookFile = activeBookFileRef.current;
+          let bookPages = activeBookPagesRef.current;
+          if (bookPages.length === 0) {
+            const candidate =
+              subjectFilesForConductor.find((f) => (f.indexedPagesCount || 0) > 0) ||
+              subjectFilesForConductor[0] ||
+              null;
+            if (candidate) {
+              bookFile = candidate;
+              activeBookFileRef.current = candidate;
+              if (onLoadIndexedPages) {
+                bookPages = await onLoadIndexedPages(candidate.id);
+                activeBookPagesRef.current = bookPages;
+              }
+            }
+          }
+          setChatLog((prev) => [
+            ...prev.slice(-12),
+            { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
+          ]);
+          const foundPage = findIndexedPageByNumber(bookPages, requestedPage);
+          if (!foundPage) {
+            const honestMsg =
+              bookFile && (bookFile.indexStatus === 'indexing' || bookFile.indexStatus === 'paused')
+                ? `صفحة ${requestedPage} لسه ما اتفهرستش في «${bookFile.title}» — وصلنا لصفحة ${bookFile.indexedPagesCount || 0} من ${bookFile.totalPagesCount || '?'}.`
+                : `صفحة ${requestedPage} مش متاحة في الصفحات المفهرسة دلوقتي${bookFile ? ` لكتاب «${bookFile.title}»` : ''} — ومش هألّف أسئلة من عندي!`;
+            setChatLog((prev) => [
+              ...prev.slice(-12),
+              { id: `pgmiss_${Date.now()}`, sender: 'sonia', text: honestMsg, via: 'text' },
+            ]);
+            speakArabic(honestMsg);
+            return;
+          }
+          const formatted = formatPageQuestionsReply(foundPage, bookFile?.title || subject.name);
+          setBoard({
+            title: foundPage.lessonTitle || `صفحة ${requestedPage}`,
+            subtitle: `${subject.name} • ${bookFile?.title || ''} • ص ${requestedPage}`,
+            bullets: formatted.bullets,
+            sourceNote: `${bookFile?.title || subject.name} — ص ${requestedPage}`,
+            sourcePage: `ص ${requestedPage}`,
+            inCurriculum: true,
+            explanationStyle,
+            roleplayMode,
+            challengeLevel,
+          });
+          setRevealedCount(formatted.bullets.length);
+          setChatLog((prev) => [
+            ...prev.slice(-12),
+            { id: `pgok_${Date.now()}`, sender: 'sonia', text: formatted.reply, via: 'text' },
+          ]);
+          speakArabic(formatted.reply);
+        })();
+        return;
+      }
+
+      // Core School Repair (B): Active Sonia-led lesson conductor evaluation & routing loop!
+      if (
+        activePlan &&
+        (conductorPhase === 'awaiting_point_answer' ||
+          conductorPhase === 'awaiting_reteach_answer' ||
+          conductorPhase === 'awaiting_assessment_answer' ||
+          conductorPhase === 'awaiting_student_summary')
+      ) {
+        if (conductorBusyRef.current) return;
+        conductorBusyRef.current = true;
+        setChatLog((prev) => [
+          ...prev.slice(-12),
+          { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
+        ]);
+
+        void (async () => {
+          try {
+            // Final student summary phase -> save full report & complete lesson
+            if (conductorPhase === 'awaiting_student_summary') {
+              const avgScore =
+                conductorScores.length > 0
+                  ? Math.round(
+                      conductorScores.reduce((a, b) => a + b, 0) / conductorScores.length
+                    )
+                  : 80;
+              const strengths = [...conductorStrengths];
+              const weaknesses = [...conductorWeaknesses];
+              const closing = `عاش يا بطل! تلخيصك ممتاز — درجتك الكاملة في درس «${activePlan.lessonTitle}» هي ${avgScore}%. حفظتلك التقرير الكامل بنقط القوة والضعف في حسابك، وتقدر تبدأ الدرس اللي بعده دلوقتي!`;
+              setConductorPhase('completed');
+              setChatLog((prev) => [
+                ...prev.slice(-12),
+                { id: `done_${Date.now()}`, sender: 'sonia', text: closing, via: 'text' },
+              ]);
+              speakArabic(closing);
+
+              const durationSeconds = Math.max(
+                10,
+                Math.round((Date.now() - sessionStartRef.current) / 1000)
+              );
+              await onSaveSessionReport?.({
+                reportType: 'lesson',
+                studentName: student.name,
+                subjectId,
+                lessonTitle: activePlan.lessonTitle,
+                durationSeconds,
+                questionsCount: conductorScores.length + 1,
+                questionsSummary: [
+                  `نقط القوة: ${strengths.slice(0, 4).join('، ') || 'تفاعل جيد'}`,
+                  `تلخيص الطالب: ${cleaned.slice(0, 140)}`,
+                ],
+                scorePercent: avgScore,
+                weakPoints: weaknesses.slice(0, 6),
+                summaryText: `تم شرح درس «${activePlan.lessonTitle}» كاملاً من ${activePlan.sourceSummary} بدرجة ${avgScore}%.`,
+                parentEmail: student.parentEmail || '',
+              });
+              await onSaveLessonMastery?.({
+                lessonKey: `${subjectId}_${activePlan.planKey}`.slice(0, 80),
+                subjectId,
+                term: activeBookFileRef.current?.term || 'term1',
+                unit: activeBookFileRef.current?.unit || '',
+                lessonTitle: activePlan.lessonTitle,
+                points: activePlan.points.map((p) => p.title),
+                mastered: avgScore >= 75,
+                quizScorePercent: avgScore,
+                studentSummary: cleaned.slice(0, 400),
+                summaryFeedback: closing,
+                updatedAt: new Date().toISOString(),
+              });
+              return;
+            }
+
+            const isAssessment = conductorPhase === 'awaiting_assessment_answer';
+            const activePt = activePlan.points[pointIndex];
+            const activeQ = activePlan.assessmentQuestions[assessmentIndex];
+            const evalTitle = isAssessment ? activeQ.numberLabel : activePt.title;
+            const evalSource = isAssessment ? activeQ.sourceLabel : activePt.sourceLabel;
+            const evalQuestion = isAssessment ? activeQ.question : activePt.checkQuestion;
+            const evalExpected = isAssessment ? activeQ.expectedAnswer : activePt.expectedAnswer;
+
+            let ev: LessonAnswerEvaluation | null = null;
+            if (!isOffline) {
+              const res = await requestSoniaEvaluateAnswer({
+                subjectId,
+                teacherPersona: teacherPersona === 'mister' ? 'mister' : 'sonia',
+                pointTitle: evalTitle,
+                sourceLabel: evalSource,
+                question: evalQuestion,
+                expectedAnswer: evalExpected,
+                studentAnswer: cleaned,
+                currentStyle: explanationStyle,
+                attempt: pointAttempt,
+              });
+              if (res?.quota) onQuotaChange?.(res.quota);
+              if (res?.ok && res.evaluation) {
+                ev = {
+                  ...res.evaluation,
+                  nextExplanationStyle:
+                    (res.evaluation.nextExplanationStyle as ExplanationStyle) ||
+                    nextDifferentExplanationStyle(explanationStyle),
+                };
+              }
+            }
+            if (!ev) {
+              ev = evaluateLocalAnswer({
+                studentAnswer: cleaned,
+                expectedAnswer: evalExpected,
+                currentStyle: explanationStyle,
+                attempt: pointAttempt,
+                pointTitle: evalTitle,
+                sourceLabel: evalSource,
+              });
+            }
+
+            if (!mountedRef.current) return;
+            setLastEval(ev);
+            setCognitiveScores({
+              memory: ev.memoryScore,
+              understanding: ev.understandingScore,
+              intelligence: ev.intelligenceScore,
+            });
+            setConductorScores((prev) => [...prev, ev!.score]);
+
+            if (ev.verdict === 'correct') {
+              setConductorStrengths((prev) =>
+                prev.includes(evalTitle) ? prev : [...prev, evalTitle]
+              );
+            } else {
+              setConductorWeaknesses((prev) =>
+                prev.includes(evalTitle) ? prev : [...prev, evalTitle]
+              );
+              await onAddMistake?.({
+                subjectId,
+                lessonTitle: activePlan.lessonTitle,
+                questionText: evalQuestion,
+                studentAnswer: cleaned,
+                correctAnswer: evalExpected,
+                reason: ev.reasonArabic,
+              });
+            }
+
+            // Re-teach weak point in a DIFFERENT style before advancing!
+            if (
+              !isAssessment &&
+              ev.decision === 'reteach_different_style' &&
+              pointAttempt < 2
+            ) {
+              const altStyle =
+                ev.nextExplanationStyle || nextDifferentExplanationStyle(explanationStyle);
+              setExplanationStyle(altStyle);
+              setPointAttempt((n) => n + 1);
+              setConductorPhase('awaiting_reteach_answer');
+              const reteachText =
+                ev.reteachReply ||
+                `${ev.reasonArabic}\n\nهعيدلك «${activePt.title}» بأسلوب تاني (${evalSource}): ${activePt.explanation}\n\n${activePt.checkQuestion}`;
+              setChatLog((prev) => [
+                ...prev.slice(-12),
+                { id: `rt_${Date.now()}`, sender: 'sonia', text: reteachText, via: 'text' },
+              ]);
+              speakArabic(reteachText);
+              return;
+            }
+
+            // Advance!
+            let reply = '';
+            if (!isAssessment) {
+              const nextIdx = pointIndex + 1;
+              if (nextIdx < activePlan.points.length) {
+                const nextPt = activePlan.points[nextIdx];
+                setPointIndex(nextIdx);
+                setPointAttempt(1);
+                setActiveLineIndex(nextIdx);
+                setConductorPhase('awaiting_point_answer');
+                reply = `${ev.reasonArabic}\n\nتمام، نروح للنقطة ${nextIdx + 1} من ${activePlan.points.length} (${nextPt.sourceLabel}):\n${nextPt.explanation}\n\n${nextPt.checkQuestion}`;
+              } else if (activePlan.assessmentQuestions.length > 0) {
+                const firstQ = activePlan.assessmentQuestions[0];
+                setAssessmentIndex(0);
+                setPointAttempt(1);
+                setConductorPhase('awaiting_assessment_answer');
+                reply = `${ev.reasonArabic}\n\nخلصنا شرح كل نقط الدرس! يلا بقى التقييم المتدرج من أسئلة الكتاب (${firstQ.numberLabel} — ${firstQ.sourceLabel}):\n${firstQ.question}`;
+              } else {
+                setConductorPhase('awaiting_student_summary');
+                reply = `${ev.reasonArabic}\n\n${activePlan.finalSummaryPrompt}`;
+              }
+            } else {
+              const nextQIdx = assessmentIndex + 1;
+              if (nextQIdx < activePlan.assessmentQuestions.length) {
+                const nextQ = activePlan.assessmentQuestions[nextQIdx];
+                setAssessmentIndex(nextQIdx);
+                setPointAttempt(1);
+                reply = `${ev.reasonArabic}\n\nالسؤال اللي بعده (${nextQ.numberLabel} — ${nextQ.sourceLabel}):\n${nextQ.question}`;
+              } else {
+                setConductorPhase('awaiting_student_summary');
+                reply = `${ev.reasonArabic}\n\nممتاز خلصت التقييم كله! ${activePlan.finalSummaryPrompt}`;
+              }
+            }
+
+            lastTeacherAskAtRef.current = Date.now();
+            setChatLog((prev) => [
+              ...prev.slice(-12),
+              { id: `adv_${Date.now()}`, sender: 'sonia', text: reply, via: 'text' },
+            ]);
+            onLogUtterance?.({
+              subjectId,
+              lessonTitle: activePlan.lessonTitle,
+              studentMessage: cleaned,
+              soniaReply: reply,
+              explanationStyle,
+              sourceNote: evalSource,
+            });
+            speakArabic(reply);
+          } finally {
+            conductorBusyRef.current = false;
+          }
+        })();
         return;
       }
 
@@ -1856,6 +2382,19 @@ export const Classroom: React.FC<ClassroomProps> = ({
       subjectId,
       teacherPersona,
       triggerReconnectNow,
+      activePlan,
+      assessmentIndex,
+      conductorPhase,
+      conductorScores,
+      conductorStrengths,
+      conductorWeaknesses,
+      onAddMistake,
+      onLoadIndexedPages,
+      onSaveLessonMastery,
+      onSaveSessionReport,
+      pointAttempt,
+      pointIndex,
+      subjectFilesForConductor,
     ]
   );
 
@@ -2181,6 +2720,42 @@ export const Classroom: React.FC<ClassroomProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Core School Repair: Sonia-led Lesson Conductor Panel */}
+            <LessonConductorPanel
+              subjectFiles={subjectFilesForConductor}
+              phase={conductorPhase}
+              plan={activePlan}
+              pointIndex={pointIndex}
+              assessmentIndex={assessmentIndex}
+              lastEval={lastEval}
+              sessionScore={
+                conductorScores.length > 0
+                  ? Math.round(
+                      conductorScores.reduce((a, b) => a + b, 0) / conductorScores.length
+                    )
+                  : null
+              }
+              strengths={conductorStrengths}
+              weaknesses={conductorWeaknesses}
+              personaShortName={personaCfg.shortName}
+              onStartLesson={(file, lessonTitle) => {
+                void startConductorLesson(file, lessonTitle);
+              }}
+              onPickOption={(optionText) => handleStudentTurn(optionText, 'text')}
+              onNextLesson={(fileId, nextLessonTitle) => {
+                const nextFile =
+                  subjectFilesForConductor.find((f) => f.id === fileId) ||
+                  activeBookFileRef.current;
+                if (nextFile) void startConductorLesson(nextFile, nextLessonTitle);
+              }}
+              onRepeatCurrentPrompt={repeatCurrentConductorPrompt}
+              onExitConductor={() => {
+                setConductorPhase('idle');
+                setActivePlan(null);
+                setLastEval(null);
+              }}
+            />
 
             {/* Whiteboard Lines + Live Hands-Free Conversation Thread */}
             <div className="flex-1 overflow-y-auto space-y-2 min-h-0 no-scrollbar pb-1.5">

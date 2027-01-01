@@ -221,6 +221,7 @@ service cloud.firestore {
           'pageRange', 'fileType', 'series', 'year', 'confidence', 'fileHash', 'fileSizeBytes',
           'driveFileId', 'driveFolderId', 'driveFolderPath', 'scopeTag', 'needsReview', 'reviewReason',
           'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath',
+          'indexStatus', 'indexedPagesCount', 'totalPagesCount', 'indexLessons', 'indexError', 'indexedAt',
           'ownerId', 'createdAt'
         ])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
@@ -250,6 +251,12 @@ service cloud.firestore {
         && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 40))
         && (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 1000))
         && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
+        && (!('indexStatus' in data) || data.indexStatus in ['unindexed', 'indexing', 'paused', 'ready', 'error'])
+        && (!('indexedPagesCount' in data) || (data.indexedPagesCount is int && data.indexedPagesCount >= 0 && data.indexedPagesCount <= 5000))
+        && (!('totalPagesCount' in data) || (data.totalPagesCount is int && data.totalPagesCount >= 0 && data.totalPagesCount <= 5000))
+        && (!('indexLessons' in data) || (data.indexLessons is list && data.indexLessons.size() <= 160))
+        && (!('indexError' in data) || (data.indexError is string && data.indexError.size() <= 500))
+        && (!('indexedAt' in data) || (data.indexedAt is string && data.indexedAt.size() <= 60))
         && data.createdAt is timestamp;
     }
 
@@ -743,9 +750,39 @@ service cloud.firestore {
           'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'unit', 'lesson',
           'pageRange', 'fileType', 'series', 'year', 'confidence', 'fileHash', 'fileSizeBytes',
           'driveFileId', 'driveFolderId', 'driveFolderPath', 'scopeTag', 'needsReview', 'reviewReason',
-          'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath'
+          'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath',
+          'indexStatus', 'indexedPagesCount', 'totalPagesCount', 'indexLessons', 'indexError', 'indexedAt'
         ]);
       allow delete: if isValidId(fileId) && isAdmin();
+
+      // Page-by-page indexed content & numbered questions (signed-in read, owner-only write)
+      match /pages/{pageId} {
+        allow get: if isValidId(fileId) && isValidId(pageId) && isSignedIn();
+        allow list: if isValidId(fileId) && isSignedIn();
+        allow create, update: if isValidId(fileId) && isValidId(pageId) && isAdmin()
+          && incoming().keys().hasAll([
+            'fileId', 'filePageNumber', 'printedPageNumber', 'unitTitle',
+            'lessonTitle', 'isCoverOrToc', 'bodyText', 'summaryPoints',
+            'questions', 'ownerId', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'fileId', 'filePageNumber', 'printedPageNumber', 'unitTitle',
+            'lessonTitle', 'isCoverOrToc', 'bodyText', 'summaryPoints',
+            'questions', 'ownerId', 'updatedAt'
+          ])
+          && incoming().fileId == fileId
+          && incoming().ownerId == request.auth.uid
+          && incoming().filePageNumber is int && incoming().filePageNumber >= 1 && incoming().filePageNumber <= 5000
+          && incoming().printedPageNumber is string && incoming().printedPageNumber.size() <= 24
+          && incoming().unitTitle is string && incoming().unitTitle.size() <= 180
+          && incoming().lessonTitle is string && incoming().lessonTitle.size() <= 200
+          && incoming().isCoverOrToc is bool
+          && incoming().bodyText is string && incoming().bodyText.size() <= 12000
+          && incoming().summaryPoints is list && incoming().summaryPoints.size() <= 20
+          && incoming().questions is list && incoming().questions.size() <= 30
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(fileId) && isValidId(pageId) && isAdmin();
+      }
     }
 
     // Curriculum Batch Sync Status (Strictly Owner-only tracking of succeeded/missing/reason/lastAttemptAt)

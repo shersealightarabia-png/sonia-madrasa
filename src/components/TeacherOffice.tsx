@@ -81,6 +81,7 @@ import {
   ReclassifyPendingResult,
   UploadSessionListCard,
 } from './UploadQueuePanel';
+import { BookIndexStatusRow } from './BookIndexAndConductor';
 import {
   buildParentMailtoUrl,
   buildReportPlainText,
@@ -196,6 +197,9 @@ interface TeacherOfficeProps {
     correctAnswer: string;
     reason: string;
   }) => Promise<void> | void;
+  indexingBooks?: Record<string, string>;
+  onStartIndexBook?: (file: CurriculumFileRecord) => void;
+  onPauseIndexBook?: (fileId: string) => void;
 }
 
 const OFFICE_TABS: { id: OfficeTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -262,6 +266,9 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   onAddOwnerCorrection = () => {},
   onDeleteOwnerCorrection = () => {},
   onAddMistake,
+  indexingBooks = {},
+  onStartIndexBook,
+  onPauseIndexBook,
 }) => {
   const visibleTabs = isOwner
     ? OFFICE_TABS
@@ -1717,6 +1724,15 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                             </button>
                           </div>
                         </div>
+                        {isOwner && onStartIndexBook && onPauseIndexBook && (
+                          <BookIndexStatusRow
+                            file={f}
+                            isActiveIndexing={Boolean(indexingBooks[f.id])}
+                            liveProgressText={indexingBooks[f.id]}
+                            onStartIndex={onStartIndexBook}
+                            onPauseIndex={onPauseIndexBook}
+                          />
+                        )}
                       </div>
                     );
                   })

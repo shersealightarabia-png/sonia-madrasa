@@ -33,6 +33,7 @@ import {
   SafetyAlertEntry,
   DailyChallengeState,
   QuotaStatus,
+  IndexedBookPage,
 } from './types';
 import { ParentConsentGate } from './components/Phase2LearningHub';
 import {
@@ -63,7 +64,14 @@ import {
 } from './data/curriculumData';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { unlockAudioPlayback } from './lib/audioUnlock';
-import { requestQuotaStatus, resolveBackendBaseUrl, wakeUpSoniaBackend } from './lib/koreVoiceClient';
+import {
+  requestIndexBookBatch,
+  requestQuotaStatus,
+  resolveBackendBaseUrl,
+  wakeUpSoniaBackend,
+} from './lib/koreVoiceClient';
+import { splitFileIntoPages } from './lib/arabicSearch';
+import { listUniqueLessonsFromPages } from './lib/lessonConductor';
 import { MicAcquireResult, requestMicStreamOnGesture } from './lib/micPermission';
 import { loadOfflineFiles, syncOfflineFiles } from './lib/offlineSearchDB';
 import {
@@ -227,6 +235,9 @@ export default function App() {
     readLocal<PendingReviewLibraryItem[]>(STORAGE_KEYS.pendingReviews, [])
   );
   const [uploadSessions, setUploadSessions] = useState<UploadSessionRecord[]>([]);
+  const [indexingBooks, setIndexingBooks] = useState<Record<string, string>>({});
+  const indexPauseSetRef = React.useRef<Set<string>>(new Set());
+  const indexRunningRef = React.useRef<Set<string>>(new Set());
   const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(() => {
     const saved = getStoredDriveSessionMeta();
     if (
@@ -838,6 +849,12 @@ export default function App() {
               ownerId: f.ownerId || '',
               createdAt: f.createdAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
               savedInFirebase: true,
+              indexStatus: f.indexStatus || 'unindexed',
+              indexedPagesCount: typeof f.indexedPagesCount === 'number' ? f.indexedPagesCount : 0,
+              totalPagesCount: typeof f.totalPagesCount === 'number' ? f.totalPagesCount : 0,
+              indexLessons: Array.isArray(f.indexLessons) ? f.indexLessons : [],
+              indexError: f.indexError || '',
+              indexedAt: f.indexedAt || '',
             });
           });
           setCurriculumFiles(list);
@@ -2806,13 +2823,19 @@ export default function App() {
             savedInFirebase: true,
           };
           setCurriculumFiles((prev) => [record, ...prev]);
+          // Auto-index newly uploaded Drive PDF page-by-page in the background
+          if (record.driveFileId && record.fileName.toLowerCase().endsWith('.pdf')) {
+            setTimeout(() => {
+              void handleIndexBook(record);
+            }, 600);
+          }
           patchUploadSession(
             sessionId,
             {
               status: 'done',
               percent: 100,
               completedAt: new Date().toISOString(),
-              stepLabel: `خلص ✅ (${cls.subjectName} · ${cls.grade} · Drive + البطاقة)`,
+              stepLabel: `خلص ✅ (${cls.subjectName} · ${cls.grade} · Drive + البطاقة — بتبدأ الفهرسة تلقائياً)`,
               errorReason: undefined,
             },
             { removeRemote: true }
@@ -4052,6 +4075,355 @@ export default function App() {
     }
   };
 
+  // Core School Repair: Load & index full book pages (text + Arabic OCR on server)
+  const handleLoadIndexedPages = useCallback(async (fileId: string): Promise<IndexedBookPage[]> => {
+    if (!fileId) return [];
+    try {
+      const snap = await getDocs(collection(db, 'curriculum_files', fileId, 'pages'));
+      const pages: IndexedBookPage[] = [];
+      snap.forEach((d) => {
+        const p = d.data();
+        pages.push({
+          fileId: String(p.fileId || fileId),
+          filePageNumber: Number(p.filePageNumber || 1),
+          printedPageNumber: String(p.printedPageNumber || 'unknown'),
+          unitTitle: String(p.unitTitle || ''),
+          lessonTitle: String(p.lessonTitle || ''),
+          isCoverOrToc: Boolean(p.isCoverOrToc),
+          bodyText: String(p.bodyText || ''),
+          summaryPoints: Array.isArray(p.summaryPoints) ? p.summaryPoints.map(String) : [],
+          questions: Array.isArray(p.questions)
+            ? p.questions.map((q: any) => ({
+                number: String(q?.number || '1'),
+                text: String(q?.text || ''),
+                options: Array.isArray(q?.options) ? q.options.map(String) : [],
+                answerHint: String(q?.answerHint || ''),
+                difficulty:
+                  q?.difficulty === 'easy' || q?.difficulty === 'hard' ? q.difficulty : 'medium',
+              }))
+            : [],
+        });
+      });
+      return pages.sort((a, b) => a.filePageNumber - b.filePageNumber);
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const handlePauseIndexBook = useCallback((fileId: string) => {
+    indexPauseSetRef.current.add(fileId);
+    setIndexingBooks((prev) => {
+      const next = { ...prev };
+      next[fileId] = 'جاري الإيقاف المؤقت بعد الصفحة الحالية...';
+      return next;
+    });
+  }, []);
+
+  const handleIndexBook = useCallback(
+    async (file: CurriculumFileRecord) => {
+      if (!isOwner || !firebaseUser) return;
+      if (indexRunningRef.current.has(file.id)) return;
+
+      indexRunningRef.current.add(file.id);
+      indexPauseSetRef.current.delete(file.id);
+
+      const patchLocalFile = (patch: Partial<CurriculumFileRecord>) => {
+        setCurriculumFiles((prev) =>
+          prev.map((f) => (f.id === file.id ? { ...f, ...patch } : f))
+        );
+      };
+
+      try {
+        // Case A: Text-only file (no Drive PDF) — index locally into subcollection
+        if (!file.driveFileId) {
+          const chunks = splitFileIntoPages(file);
+          if (chunks.length === 0) {
+            patchLocalFile({
+              indexStatus: 'error',
+              indexError: 'الملف بدون PDF أو نص كافٍ للفهرسة.',
+            });
+            return;
+          }
+          setIndexingBooks((prev) => ({
+            ...prev,
+            [file.id]: `جاري تقسيم النص (${chunks.length} صفحة)...`,
+          }));
+          const builtPages: IndexedBookPage[] = [];
+          for (const ch of chunks) {
+            const lessonTitle = (ch.lesson || file.lesson || file.title).slice(0, 200);
+            const pagePayload = {
+              fileId: file.id,
+              filePageNumber: Math.max(1, Math.min(5000, Math.round(ch.pageNumber))),
+              printedPageNumber: String(ch.pageNumber).slice(0, 24),
+              unitTitle: (ch.unit || file.unit || '').slice(0, 180),
+              lessonTitle,
+              isCoverOrToc: false,
+              bodyText: (ch.rawText || '').slice(0, 12000),
+              summaryPoints: (ch.rawText || '')
+                .split('\n')
+                .map((l) => l.trim())
+                .filter((l) => l.length >= 16)
+                .slice(0, 6)
+                .map((l) => l.slice(0, 300)),
+              questions: [],
+              ownerId: firebaseUser.uid,
+              updatedAt: serverTimestamp(),
+            };
+            await setDoc(
+              doc(db, 'curriculum_files', file.id, 'pages', `p_${pagePayload.filePageNumber}`),
+              pagePayload
+            );
+            builtPages.push({
+              fileId: file.id,
+              filePageNumber: pagePayload.filePageNumber,
+              printedPageNumber: pagePayload.printedPageNumber,
+              unitTitle: pagePayload.unitTitle,
+              lessonTitle: pagePayload.lessonTitle,
+              isCoverOrToc: false,
+              bodyText: pagePayload.bodyText,
+              summaryPoints: pagePayload.summaryPoints,
+              questions: [],
+            });
+          }
+          const lessons = listUniqueLessonsFromPages(builtPages).slice(0, 160);
+          const nowIso = new Date().toISOString();
+          await updateDoc(doc(db, 'curriculum_files', file.id), {
+            indexStatus: 'ready',
+            indexedPagesCount: builtPages.length,
+            totalPagesCount: builtPages.length,
+            indexLessons: lessons,
+            indexError: '',
+            indexedAt: nowIso,
+          });
+          patchLocalFile({
+            indexStatus: 'ready',
+            indexedPagesCount: builtPages.length,
+            totalPagesCount: builtPages.length,
+            indexLessons: lessons,
+            indexError: '',
+            indexedAt: nowIso,
+          });
+          return;
+        }
+
+        // Case B: Drive PDF — call Railway server batch-by-batch with Arabic OCR
+        let driveToken = getDriveAccessToken();
+        if (!driveToken) {
+          const silent = await refreshDriveTokenSilently();
+          if (silent?.accessToken) driveToken = silent.accessToken;
+        }
+        if (!driveToken) {
+          const msg = 'اربطي Google Drive المدرسة الأول من قسم المكتبة عشان نقدر نفهرس الكتاب.';
+          patchLocalFile({ indexStatus: 'paused', indexError: msg });
+          await updateDoc(doc(db, 'curriculum_files', file.id), {
+            indexStatus: 'paused',
+            indexError: msg,
+          }).catch(() => {});
+          return;
+        }
+
+        const idToken = await firebaseUser.getIdToken();
+        let nextPage =
+          file.indexStatus === 'ready' ? 1 : Math.max(1, (file.indexedPagesCount || 0) + 1);
+        let totalPages = file.totalPagesCount || 0;
+        let lastLessonTitle =
+          file.indexLessons && file.indexLessons.length > 0
+            ? file.indexLessons[file.indexLessons.length - 1]
+            : '';
+        let lastUnitTitle = '';
+        const lessonsSet = new Set<string>(file.indexLessons || []);
+
+        patchLocalFile({ indexStatus: 'indexing', indexError: '' });
+        await updateDoc(doc(db, 'curriculum_files', file.id), {
+          indexStatus: 'indexing',
+          indexError: '',
+        }).catch(() => {});
+
+        while (true) {
+          if (indexPauseSetRef.current.has(file.id)) {
+            const reached = Math.max(0, nextPage - 1);
+            const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+            patchLocalFile({
+              indexStatus: 'paused',
+              indexedPagesCount: reached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+            });
+            await updateDoc(doc(db, 'curriculum_files', file.id), {
+              indexStatus: 'paused',
+              indexedPagesCount: reached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+            }).catch(() => {});
+            break;
+          }
+
+          setIndexingBooks((prev) => ({
+            ...prev,
+            [file.id]: `جاري الفهرسة: ص ${nextPage}${totalPages > 0 ? ` من ${totalPages}` : ''}...`,
+          }));
+
+          const resp = await requestIndexBookBatch({
+            idToken,
+            driveAccessToken: driveToken,
+            fileId: file.id,
+            driveFileId: file.driveFileId,
+            title: file.title,
+            subjectId: file.subjectId,
+            startPage: nextPage,
+            batchSize: 2,
+            lastLessonTitle,
+            lastUnitTitle,
+          });
+
+          if (!resp || (!resp.ok && !resp.pages?.length)) {
+            const reached = Math.max(0, nextPage - 1);
+            const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+            const errMsg = (
+              resp?.error || 'توقفت الفهرسة مؤقتاً — اضغطي استكمال للمتابعة.'
+            ).slice(0, 480);
+            const st = resp?.quotaExhausted || resp?.authExpired ? 'paused' : 'error';
+            patchLocalFile({
+              indexStatus: st,
+              indexedPagesCount: reached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+              indexError: errMsg,
+            });
+            await updateDoc(doc(db, 'curriculum_files', file.id), {
+              indexStatus: st,
+              indexedPagesCount: reached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+              indexError: errMsg,
+            }).catch(() => {});
+            break;
+          }
+
+          if (typeof resp.totalPages === 'number' && resp.totalPages > 0) {
+            totalPages = Math.min(5000, Math.round(resp.totalPages));
+          }
+          if (resp.lastLessonTitle) lastLessonTitle = resp.lastLessonTitle;
+          if (resp.lastUnitTitle) lastUnitTitle = resp.lastUnitTitle;
+
+          for (const p of resp.pages || []) {
+            const pageNum = Math.max(1, Math.min(5000, Math.round(p.filePageNumber)));
+            const safeQuestions = (p.questions || []).slice(0, 30).map((q) => ({
+              number: String(q.number || '1').slice(0, 20),
+              text: String(q.text || '').slice(0, 1200),
+              options: (q.options || []).slice(0, 6).map((o) => String(o).slice(0, 250)),
+              answerHint: String(q.answerHint || '').slice(0, 400),
+              difficulty:
+                q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
+            }));
+            const safeLesson = String(p.lessonTitle || '').slice(0, 200);
+            if (!p.isCoverOrToc && safeLesson && safeLesson !== 'unknown') {
+              lessonsSet.add(safeLesson);
+            }
+            await setDoc(doc(db, 'curriculum_files', file.id, 'pages', `p_${pageNum}`), {
+              fileId: file.id,
+              filePageNumber: pageNum,
+              printedPageNumber: String(p.printedPageNumber || 'unknown').slice(0, 24),
+              unitTitle: String(p.unitTitle || '').slice(0, 180),
+              lessonTitle: safeLesson,
+              isCoverOrToc: Boolean(p.isCoverOrToc),
+              bodyText: String(p.bodyText || '').slice(0, 12000),
+              summaryPoints: (p.summaryPoints || [])
+                .slice(0, 20)
+                .map((s) => String(s).slice(0, 320)),
+              questions: safeQuestions,
+              ownerId: firebaseUser.uid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          const newReached = Math.max(
+            0,
+            typeof resp.nextPage === 'number' ? resp.nextPage - 1 : nextPage
+          );
+          const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+
+          if (resp.quotaExhausted || resp.authExpired) {
+            const errMsg = (
+              resp.error ||
+              (resp.quotaExhausted
+                ? 'تم الوصول لحد الحصة مؤقتاً — استكملي غداً من حيث وقفنا.'
+                : 'انتهت جلسة Drive — أعيدي ربط Drive واستكملي.')
+            ).slice(0, 480);
+            patchLocalFile({
+              indexStatus: 'paused',
+              indexedPagesCount: newReached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+              indexError: errMsg,
+            });
+            await updateDoc(doc(db, 'curriculum_files', file.id), {
+              indexStatus: 'paused',
+              indexedPagesCount: newReached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+              indexError: errMsg,
+            }).catch(() => {});
+            break;
+          }
+
+          if (resp.done) {
+            const nowIso = new Date().toISOString();
+            const finalCount = totalPages > 0 ? totalPages : newReached;
+            patchLocalFile({
+              indexStatus: 'ready',
+              indexedPagesCount: finalCount,
+              totalPagesCount: finalCount,
+              indexLessons: lessonsArr,
+              indexError: '',
+              indexedAt: nowIso,
+            });
+            await updateDoc(doc(db, 'curriculum_files', file.id), {
+              indexStatus: 'ready',
+              indexedPagesCount: finalCount,
+              totalPagesCount: finalCount,
+              indexLessons: lessonsArr,
+              indexError: '',
+              indexedAt: nowIso,
+            }).catch(() => {});
+            break;
+          }
+
+          patchLocalFile({
+            indexStatus: 'indexing',
+            indexedPagesCount: newReached,
+            totalPagesCount: totalPages,
+            indexLessons: lessonsArr,
+          });
+          await updateDoc(doc(db, 'curriculum_files', file.id), {
+            indexStatus: 'indexing',
+            indexedPagesCount: newReached,
+            totalPagesCount: totalPages,
+            indexLessons: lessonsArr,
+          }).catch(() => {});
+
+          nextPage = typeof resp.nextPage === 'number' ? resp.nextPage : nextPage + 2;
+        }
+      } catch (err: any) {
+        const errMsg = String(err?.message || 'حدث خطأ أثناء فهرسة الكتاب.').slice(0, 480);
+        patchLocalFile({ indexStatus: 'error', indexError: errMsg });
+        await updateDoc(doc(db, 'curriculum_files', file.id), {
+          indexStatus: 'error',
+          indexError: errMsg,
+        }).catch(() => {});
+      } finally {
+        indexRunningRef.current.delete(file.id);
+        indexPauseSetRef.current.delete(file.id);
+        setIndexingBooks((prev) => {
+          const next = { ...prev };
+          delete next[file.id];
+          return next;
+        });
+      }
+    },
+    [firebaseUser, isOwner]
+  );
+
   const handleSignOut = async () => {
     clearDriveAccessToken(true);
     driveSilentErrShownRef.current = null;
@@ -4154,6 +4526,7 @@ export default function App() {
           onLogUtterance={handleLogUtterance}
           onTriggerSafetyAlert={handleTriggerSafetyAlert}
           onSaveLessonMastery={handleSaveLessonMastery}
+          onLoadIndexedPages={handleLoadIndexedPages}
         />
       ) : screen === 'downloads' ? (
         <>
@@ -4286,6 +4659,9 @@ export default function App() {
             onAddOwnerCorrection={handleAddOwnerCorrection}
             onDeleteOwnerCorrection={handleDeleteOwnerCorrection}
             onAddMistake={handleAddMistake}
+            indexingBooks={indexingBooks}
+            onStartIndexBook={handleIndexBook}
+            onPauseIndexBook={handlePauseIndexBook}
           />
           <BottomDock
             active={officeTab === 'exam' ? 'exam' : 'reports'}

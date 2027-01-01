@@ -17,6 +17,7 @@ import { initializeApp as initializeAdminApp, getApps as getAdminApps } from 'fi
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import dotenv from 'dotenv';
 import { CurriculumBackgroundEngine } from './server/curriculumEngine';
+import { indexBookBatchFromDrive } from './server/bookIndexer';
 
 dotenv.config();
 
@@ -76,7 +77,7 @@ app.use((req, res, next) => {
       res.header('Access-Control-Allow-Credentials', 'true');
     }
     res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Drive-Access-Token');
     if (req.method === 'OPTIONS') {
       return !origin || isAllowedOwnerOrigin(origin) ? res.sendStatus(204) : res.sendStatus(403);
     }
@@ -1743,6 +1744,320 @@ ${hasText ? `مقتطف نصي من بداية PDF:\n${firstPageText.slice(0, 60
     });
   } finally {
     if (timer) clearTimeout(timer);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Core School Repair: Owner-only Page-by-Page Book Indexer (Drive -> pdf-lib -> Gemini OCR)
+// ---------------------------------------------------------------------------
+app.post('/api/owner/index-book-batch', requireOwnerAuth, async (req, res) => {
+  if (!ai) {
+    return res.status(503).json({
+      ok: false,
+      error: 'مفتاح GEMINI_API_KEY غير مفعّل على الخادم.',
+    });
+  }
+  refreshQuotaDay();
+  if (quotaExhaustedFlag) {
+    return res.status(429).json({
+      ok: false,
+      quotaExhausted: true,
+      error: 'انتهت حصة Gemini اليومية — محفوظ كل اللي اتفهرس، تقدر تكمل بكرة.',
+      quota: getPublicQuotaStatus(true),
+    });
+  }
+
+  const driveAccessToken = String(req.headers['x-drive-access-token'] || '').trim();
+  const fileId = String(req.body?.fileId || '').trim();
+  const driveFileId = String(req.body?.driveFileId || '').trim();
+  const bookTitle = String(req.body?.title || 'كتاب').slice(0, 180);
+  const subjectId = String(req.body?.subjectId || 'arabic');
+  const subjectName = ALLOWED_SUBJECTS[subjectId] || 'اللغة العربية';
+  const startPage = Math.max(1, Number(req.body?.startPage) || 1);
+  const batchSize = Math.max(1, Math.min(3, Number(req.body?.batchSize) || 2));
+  const lastLessonTitle = String(req.body?.lastLessonTitle || '').slice(0, 180);
+  const lastUnitTitle = String(req.body?.lastUnitTitle || '').slice(0, 160);
+
+  if (!driveAccessToken) {
+    return res.status(400).json({
+      ok: false,
+      error: 'يجب ربط حساب Google Drive للمدرسة أولاً لقراءة صفحات الكتاب.',
+    });
+  }
+  if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(fileId) || !/^[a-zA-Z0-9_\-]{1,128}$/.test(driveFileId)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'معرّف الكتاب أو ملف Drive غير صالح.',
+    });
+  }
+
+  try {
+    const result = await indexBookBatchFromDrive({
+      ai,
+      fileId,
+      driveFileId,
+      driveAccessToken,
+      bookTitle,
+      subjectName,
+      startPage,
+      batchSize,
+      lastLessonTitle,
+      lastUnitTitle,
+      isQuotaExhausted: () => quotaExhaustedFlag,
+      onGeminiCall: (is429) => recordGeminiCall(is429),
+    });
+    return res.status(result.quotaExhausted ? 429 : 200).json({
+      ...result,
+      quota: getPublicQuotaStatus(true),
+    });
+  } catch (err: any) {
+    const msg = String(err?.message || 'index_error');
+    const code =
+      msg === 'DRIVE_AUTH_EXPIRED'
+        ? 401
+        : msg === 'PDF_TOO_LARGE'
+          ? 413
+          : 500;
+    const msgArabic =
+      msg === 'DRIVE_AUTH_EXPIRED'
+        ? 'انتهت جلسة Google Drive — اضغط «تجديد اتصال Drive» وكمل من نفس الصفحة.'
+        : msg === 'PDF_TOO_LARGE'
+          ? 'حجم الكتاب أكبر من الحد المسموح للفهرسة على الخادم (260 MB).'
+          : msg === 'INVALID_PDF_MAGIC'
+            ? 'الملف الموجود في Drive ليس PDF صالحاً.'
+            : `تعذرت فهرسة الدفعة الحالية (${msg.slice(0, 120)}).`;
+    return res.status(code).json({
+      ok: false,
+      error: msgArabic,
+      authExpired: msg === 'DRIVE_AUTH_EXPIRED',
+      quota: getPublicQuotaStatus(true),
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Core School Repair: Sonia-Led Lesson Plan (Active lesson pages ONLY!)
+// ---------------------------------------------------------------------------
+app.post('/api/sonia-lesson-plan', async (req, res) => {
+  refreshQuotaDay();
+  if (!ai || quotaExhaustedFlag) {
+    return res.status(429).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+
+  const subjectId = String(req.body?.subjectId || 'arabic');
+  const subjectName = ALLOWED_SUBJECTS[subjectId] || 'اللغة العربية';
+  const fileTitle = String(req.body?.fileTitle || 'كتاب المنهج').slice(0, 160);
+  const lessonTitle = String(req.body?.lessonTitle || 'الدرس').slice(0, 160);
+  const teacherPersona = req.body?.teacherPersona === 'mister' ? 'mister' : 'sonia';
+  const personaName = teacherPersona === 'mister' ? 'مستر كريم' : 'الأستاذة سونيا';
+  const rawPages: any[] = Array.isArray(req.body?.pages) ? req.body.pages.slice(0, 6) : [];
+  const ownerCorrections: string[] = Array.isArray(req.body?.ownerCorrections)
+    ? req.body.ownerCorrections.slice(0, 8).map((x: any) => String(x).slice(0, 220))
+    : [];
+
+  if (rawPages.length === 0) {
+    return res.status(400).json({ ok: false, error: 'لا توجد صفحات مفهرسة لهذا الدرس.' });
+  }
+
+  const formattedPages = rawPages
+    .map((p) => {
+      const pgNum = p?.printedPageNumber && p.printedPageNumber !== 'unknown'
+        ? p.printedPageNumber
+        : String(p?.filePageNumber || '1');
+      const qs = Array.isArray(p?.questions)
+        ? p.questions.slice(0, 12).map((q: any) => `  [سؤال ${q.number} ص ${pgNum}]: ${q.text}${q.answerHint ? ` (إجابة/تلميح: ${q.answerHint})` : ''}`).join('\n')
+        : '';
+      return `--- صفحة ${pgNum} (${fileTitle}) ---\n${String(p?.bodyText || '').slice(0, 2200)}\n${qs ? `أسئلة الصفحة المطبوعة:\n${qs}` : ''}`;
+    })
+    .join('\n\n')
+    .slice(0, 12500);
+
+  const schema = {
+    type: 'object',
+    properties: {
+      points: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            pageNumber: { type: 'string' },
+            explanation: { type: 'string', description: 'شرح مفصّل بالعامية المصرية الدافئة والمصطلحات العلمية بالفصحى الصح من محتوى الصفحة.' },
+            checkQuestion: { type: 'string', description: 'سؤال بالملاوعة (غير مباشر وممتع) يختبر فهم النقطة دي فوراً قبل الانتقال.' },
+            expectedAnswer: { type: 'string' },
+            hint: { type: 'string' },
+          },
+          required: ['title', 'pageNumber', 'explanation', 'checkQuestion', 'expectedAnswer', 'hint'],
+        },
+      },
+      assessmentQuestions: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            numberLabel: { type: 'string', description: 'مثال: سؤال 3 من ص 14 أو تقييم 1' },
+            sourcePage: { type: 'string' },
+            difficulty: { type: 'string', description: 'easy | medium | hard' },
+            question: { type: 'string' },
+            options: { type: 'array', items: { type: 'string' } },
+            expectedAnswer: { type: 'string' },
+            hint: { type: 'string' },
+          },
+          required: ['numberLabel', 'sourcePage', 'difficulty', 'question', 'options', 'expectedAnswer', 'hint'],
+        },
+      },
+      finalSummaryPrompt: { type: 'string' },
+    },
+    required: ['points', 'assessmentQuestions', 'finalSummaryPrompt'],
+  };
+
+  const englishRule =
+    subjectId === 'english'
+      ? 'هذه حصة اللغة الإنجليزية فاستخدم المصطلحات الإنجليزية المطلوبة مع شرحها بالعربي.'
+      : 'ممنوع خلط كلمات إنجليزية بدون داعٍ — تحدث عامية مصرية قريبة والمصطلحات العلمية بالفصحى الصحيحة.';
+  const corrBlock = ownerCorrections.length > 0 ? `\nتصليحات ملزمة:\n${ownerCorrections.map((c) => `- ${c}`).join('\n')}` : '';
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: `أنت ${personaName}، تقود حصة ${subjectName} بالكامل من صفحات الكتاب المرفقة فقط (لا تنتظر الطالب يسأل ولا تخترع أي معلومة خارج الصفحات!).
+${englishRule}
+قسّم الدرس إلى 3 إلى 6 نقاط متسلسلة بالترتيب من الكتاب: كل نقطة لها شرح مفصّل وواضح من صفحتها + سؤال بالملاوعة فوري قبل النقل للي بعدها.
+ثم جهّز 3 إلى 6 أسئلة تقييم ختامية متدرجة (easy → medium → hard) من أسئلة الكتاب المطبوعة بأرقامها وأرقام صفحاتها أولاً!${corrBlock}`,
+      input: `الدرس: ${lessonTitle}\nالكتاب: ${fileTitle}\nالصفحات النشطة فقط:\n${formattedPages}`,
+      generation_config: { thinking_level: 'low' },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema,
+      },
+      store: false,
+    });
+    recordGeminiCall(false);
+    const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+    return res.json({
+      ok: true,
+      points: Array.isArray(parsed?.points) ? parsed.points.slice(0, 7) : [],
+      assessmentQuestions: Array.isArray(parsed?.assessmentQuestions) ? parsed.assessmentQuestions.slice(0, 7) : [],
+      finalSummaryPrompt: String(parsed?.finalSummaryPrompt || `لخّص درس «${lessonTitle}» بكلامك أو بصوتك!`),
+      quota: getPublicQuotaStatus(false),
+    });
+  } catch (err: any) {
+    const is429 = err?.status === 429 || /429|quota|RESOURCE_EXHAUSTED/i.test(String(err?.message || ''));
+    if (is429) recordGeminiCall(true);
+    return res.status(is429 ? 429 : 500).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Core School Repair: Answer Evaluation (Decides: advance vs re-teach differently!)
+// ---------------------------------------------------------------------------
+app.post('/api/sonia-evaluate-answer', async (req, res) => {
+  refreshQuotaDay();
+  if (!ai || quotaExhaustedFlag) {
+    return res.status(429).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+
+  const subjectId = String(req.body?.subjectId || 'arabic');
+  const teacherPersona = req.body?.teacherPersona === 'mister' ? 'mister' : 'sonia';
+  const personaName = teacherPersona === 'mister' ? 'مستر كريم' : 'الأستاذة سونيا';
+  const pointTitle = String(req.body?.pointTitle || '').slice(0, 180);
+  const sourceLabel = String(req.body?.sourceLabel || '').slice(0, 180);
+  const question = String(req.body?.question || '').slice(0, 500);
+  const expectedAnswer = String(req.body?.expectedAnswer || '').slice(0, 700);
+  const studentAnswer = String(req.body?.studentAnswer || '').slice(0, 800);
+  const currentStyle = String(req.body?.currentStyle || 'life_example');
+  const attempt = Math.max(1, Number(req.body?.attempt) || 1);
+
+  const schema = {
+    type: 'object',
+    properties: {
+      verdict: { type: 'string', description: 'correct | partial | wrong' },
+      score: { type: 'integer', description: '0 to 100' },
+      reasonArabic: { type: 'string', description: 'تقييم واضح ولطيف بالمصري يبين صح ولا غلط وليه.' },
+      memoryScore: { type: 'integer', description: '0 to 100' },
+      understandingScore: { type: 'integer', description: '0 to 100' },
+      intelligenceScore: { type: 'integer', description: '0 to 100' },
+      decision: { type: 'string', description: 'advance | reteach_different_style | ask_explain_own_words' },
+      nextExplanationStyle: { type: 'string', description: 'story | life_example | visual_talk | question | roleplay' },
+      reteachReply: { type: 'string', description: 'إذا لم يُتقن الطالب، اشرح النقطة الضعيفة فوراً بطريقة مختلفة تماماً ثم اطرح سؤالاً سهلاً لإعادة التأكد.' },
+    },
+    required: [
+      'verdict',
+      'score',
+      'reasonArabic',
+      'memoryScore',
+      'understandingScore',
+      'intelligenceScore',
+      'decision',
+      'nextExplanationStyle',
+      'reteachReply',
+    ],
+  };
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: `أنت ${personaName}. قيّم إجابة الطالب بدقة وإنصاف ولطف (المادة: ${ALLOWED_SUBJECTS[subjectId] || subjectId}).
+لو الإجابة ضعيفة أو غلط (والمحاولة رقم ${attempt} < 2)، ممنوع تنقل للنقطة اللي بعدها! اجعل decision: "reteach_different_style" واختر أسلوب شرح مختلف تماماً عن (${currentStyle}) واكتب إعادة شرح حية + سؤال بسيط في reteachReply.
+لو الطالب جاوب صح بسرعة/ذكاء عالي، يمكنك طلب شرحها بكلامه (ask_explain_own_words) أو advance.
+ممنوع إنجليزي على الفاضي غير في مادة الإنجليزي.`,
+      input: `النقطة: ${pointTitle} (${sourceLabel})\nالسؤال: ${question}\nالإجابة المتوقعة من الكتاب: ${expectedAnswer}\nإجابة الطالب (محاولة ${attempt}): ${studentAnswer}`,
+      generation_config: { thinking_level: 'low' },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema,
+      },
+      store: false,
+    });
+    recordGeminiCall(false);
+    const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+    return res.json({
+      ok: true,
+      evaluation: {
+        verdict:
+          parsed?.verdict === 'correct' || parsed?.verdict === 'partial'
+            ? parsed.verdict
+            : 'wrong',
+        score: Math.max(0, Math.min(100, Number(parsed?.score) || 0)),
+        reasonArabic: String(parsed?.reasonArabic || '').slice(0, 600),
+        memoryScore: Math.max(0, Math.min(100, Number(parsed?.memoryScore) || 50)),
+        understandingScore: Math.max(0, Math.min(100, Number(parsed?.understandingScore) || 50)),
+        intelligenceScore: Math.max(0, Math.min(100, Number(parsed?.intelligenceScore) || 50)),
+        decision:
+          parsed?.decision === 'advance' || parsed?.decision === 'ask_explain_own_words'
+            ? parsed.decision
+            : 'reteach_different_style',
+        nextExplanationStyle: ['story', 'life_example', 'visual_talk', 'question', 'roleplay'].includes(
+          parsed?.nextExplanationStyle
+        )
+          ? parsed.nextExplanationStyle
+          : 'story',
+        reteachReply: String(parsed?.reteachReply || '').slice(0, 900),
+      },
+      quota: getPublicQuotaStatus(false),
+    });
+  } catch (err: any) {
+    const is429 = err?.status === 429 || /429|quota|RESOURCE_EXHAUSTED/i.test(String(err?.message || ''));
+    if (is429) recordGeminiCall(true);
+    return res.status(is429 ? 429 : 500).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
+    });
   }
 });
 

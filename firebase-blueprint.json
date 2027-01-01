@@ -60,6 +60,12 @@
         "fileSize": { "type": "string", "maxLength": 40 },
         "downloadUrl": { "type": "string", "maxLength": 1000 },
         "storagePath": { "type": "string", "maxLength": 400 },
+        "indexStatus": { "type": "string", "enum": ["unindexed", "indexing", "paused", "ready", "error"] },
+        "indexedPagesCount": { "type": "integer" },
+        "totalPagesCount": { "type": "integer" },
+        "indexLessons": { "type": "array" },
+        "indexError": { "type": "string", "maxLength": 500 },
+        "indexedAt": { "type": "string", "maxLength": 60 },
         "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -415,6 +421,25 @@
         "createdAt": { "type": "string", "maxLength": 60 }
       },
       "required": ["id", "subjectId", "lessonTitle", "wrongStatement", "correctedStatement", "ownerId", "createdAt"]
+    },
+    "IndexedBookPage": {
+      "title": "IndexedBookPage",
+      "description": "Single indexed book page containing Arabic OCR text, printed page number, lesson title, summary points, and numbered questions.",
+      "type": "object",
+      "properties": {
+        "fileId": { "type": "string", "maxLength": 128 },
+        "filePageNumber": { "type": "integer" },
+        "printedPageNumber": { "type": "string", "maxLength": 24 },
+        "unitTitle": { "type": "string", "maxLength": 180 },
+        "lessonTitle": { "type": "string", "maxLength": 200 },
+        "isCoverOrToc": { "type": "boolean" },
+        "bodyText": { "type": "string", "maxLength": 12000 },
+        "summaryPoints": { "type": "array" },
+        "questions": { "type": "array" },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fileId", "filePageNumber", "printedPageNumber", "unitTitle", "lessonTitle", "isCoverOrToc", "bodyText", "summaryPoints", "questions", "ownerId", "updatedAt"]
     }
   },
   "firestore": {
@@ -493,6 +518,10 @@
     "/owner_corrections/{correctionId}": {
       "schema": { "$ref": "#/entities/OwnerCorrection" },
       "description": "Permanent teaching corrections authored by the owner (read by signed-in users, write owner-only)."
+    },
+    "/curriculum_files/{fileId}/pages/{pageId}": {
+      "schema": { "$ref": "#/entities/IndexedBookPage" },
+      "description": "Page-by-page OCR index and numbered questions per book (signed-in read, owner-only write)."
     }
   }
 }

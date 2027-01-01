@@ -388,6 +388,168 @@ export async function requestSoniaPlacement(params: {
   }
 }
 
+export async function requestIndexBookBatch(params: {
+  idToken: string;
+  driveAccessToken: string;
+  fileId: string;
+  driveFileId: string;
+  title: string;
+  subjectId: string;
+  startPage: number;
+  batchSize?: number;
+  lastLessonTitle?: string;
+  lastUnitTitle?: string;
+  baseUrl?: string;
+}): Promise<{
+  ok: boolean;
+  totalPages?: number;
+  pages?: Array<{
+    fileId: string;
+    filePageNumber: number;
+    printedPageNumber: string;
+    unitTitle: string;
+    lessonTitle: string;
+    isCoverOrToc: boolean;
+    bodyText: string;
+    summaryPoints: string[];
+    questions: Array<{
+      number: string;
+      text: string;
+      options: string[];
+      answerHint: string;
+      difficulty: 'easy' | 'medium' | 'hard';
+    }>;
+  }>;
+  nextPage?: number;
+  done?: boolean;
+  quotaExhausted?: boolean;
+  authExpired?: boolean;
+  lastLessonTitle?: string;
+  lastUnitTitle?: string;
+  error?: string;
+} | null> {
+  const baseUrl = params.baseUrl || resolveBackendBaseUrl();
+  try {
+    const res = await fetch(`${baseUrl}/api/owner/index-book-batch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+        'X-Drive-Access-Token': params.driveAccessToken,
+      },
+      body: JSON.stringify({
+        fileId: params.fileId,
+        driveFileId: params.driveFileId,
+        title: params.title,
+        subjectId: params.subjectId,
+        startPage: params.startPage,
+        batchSize: params.batchSize ?? 2,
+        lastLessonTitle: params.lastLessonTitle || '',
+        lastUnitTitle: params.lastUnitTitle || '',
+      }),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
+    return await res.json();
+  } catch (e: any) {
+    return { ok: false, error: e?.message || 'تعذر الاتصال بالخادم أثناء الفهرسة.' };
+  }
+}
+
+export async function requestSoniaLessonPlan(params: {
+  subjectId: string;
+  fileTitle: string;
+  lessonTitle: string;
+  teacherPersona: 'sonia' | 'mister';
+  pages: Array<{
+    filePageNumber: number;
+    printedPageNumber: string;
+    bodyText: string;
+    questions?: Array<{ number: string; text: string; options: string[]; answerHint: string; difficulty: string }>;
+  }>;
+  ownerCorrections?: string[];
+  baseUrl?: string;
+}): Promise<{
+  ok: boolean;
+  fallbackRequired?: boolean;
+  points?: Array<{
+    title: string;
+    pageNumber: string;
+    explanation: string;
+    checkQuestion: string;
+    expectedAnswer: string;
+    hint: string;
+  }>;
+  assessmentQuestions?: Array<{
+    numberLabel: string;
+    sourcePage: string;
+    difficulty: 'easy' | 'medium' | 'hard';
+    question: string;
+    options: string[];
+    expectedAnswer: string;
+    hint: string;
+  }>;
+  finalSummaryPrompt?: string;
+  quota?: any;
+} | null> {
+  const baseUrl = params.baseUrl || resolveBackendBaseUrl();
+  try {
+    const res = await fetch(`${baseUrl}/api/sonia-lesson-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function requestSoniaEvaluateAnswer(params: {
+  subjectId: string;
+  teacherPersona: 'sonia' | 'mister';
+  pointTitle: string;
+  sourceLabel: string;
+  question: string;
+  expectedAnswer: string;
+  studentAnswer: string;
+  currentStyle: string;
+  attempt: number;
+  baseUrl?: string;
+}): Promise<{
+  ok: boolean;
+  fallbackRequired?: boolean;
+  evaluation?: {
+    verdict: 'correct' | 'partial' | 'wrong';
+    score: number;
+    reasonArabic: string;
+    memoryScore: number;
+    understandingScore: number;
+    intelligenceScore: number;
+    decision: 'advance' | 'reteach_different_style' | 'ask_explain_own_words';
+    nextExplanationStyle?: 'story' | 'life_example' | 'visual_talk' | 'question' | 'roleplay';
+    reteachReply?: string;
+  };
+  quota?: any;
+} | null> {
+  const baseUrl = params.baseUrl || resolveBackendBaseUrl();
+  try {
+    const res = await fetch(`${baseUrl}/api/sonia-evaluate-answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export function base64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);

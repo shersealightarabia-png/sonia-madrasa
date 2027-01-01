@@ -135,6 +135,12 @@ export interface CurriculumFileRecord {
   ownerId: string;
   createdAt: string;
   savedInFirebase: boolean;
+  indexStatus?: BookIndexStatus;
+  indexedPagesCount?: number;
+  totalPagesCount?: number;
+  indexLessons?: string[];
+  indexError?: string;
+  indexedAt?: string;
 }
 
 export interface PendingReviewLibraryItem {
@@ -629,3 +635,87 @@ export interface LessonResumeState {
   savedAt: string;
 }
 
+// ===========================================================================
+// Core School Repair: Full-Book Page-by-Page Indexing & Sonia-Led Lesson Flow
+// ===========================================================================
+
+export type BookIndexStatus = 'unindexed' | 'indexing' | 'paused' | 'ready' | 'error';
+
+export interface BookPageQuestion {
+  number: string;
+  text: string;
+  options: string[];
+  answerHint: string;
+  difficulty: 'easy' | 'medium' | 'hard';
+}
+
+export interface IndexedBookPage {
+  fileId: string;
+  filePageNumber: number;
+  printedPageNumber: string;
+  unitTitle: string;
+  lessonTitle: string;
+  isCoverOrToc: boolean;
+  bodyText: string;
+  summaryPoints: string[];
+  questions: BookPageQuestion[];
+  updatedAt?: string;
+}
+
+export interface LessonPlanPoint {
+  index: number;
+  title: string;
+  pageNumber: string;
+  sourceLabel: string;
+  explanation: string;
+  checkQuestion: string;
+  expectedAnswer: string;
+  hint: string;
+}
+
+export interface LessonAssessmentQuestion {
+  id: string;
+  numberLabel: string;
+  sourcePage: string;
+  sourceLabel: string;
+  difficulty: 'easy' | 'medium' | 'hard';
+  question: string;
+  options: string[];
+  expectedAnswer: string;
+  hint: string;
+}
+
+export interface ActiveLessonPlan {
+  planKey: string;
+  fileId: string;
+  fileTitle: string;
+  lessonTitle: string;
+  subjectId: SubjectId;
+  sourceSummary: string;
+  pageNumbers: string[];
+  points: LessonPlanPoint[];
+  assessmentQuestions: LessonAssessmentQuestion[];
+  finalSummaryPrompt: string;
+  createdAt: string;
+}
+
+export interface LessonAnswerEvaluation {
+  verdict: 'correct' | 'partial' | 'wrong';
+  score: number;
+  reasonArabic: string;
+  memoryScore: number;
+  understandingScore: number;
+  intelligenceScore: number;
+  decision: 'advance' | 'reteach_different_style' | 'ask_explain_own_words';
+  nextExplanationStyle?: ExplanationStyle;
+  reteachReply?: string;
+}
+
+export type ConductorPhase =
+  | 'idle'
+  | 'loading_plan'
+  | 'awaiting_point_answer'
+  | 'awaiting_reteach_answer'
+  | 'awaiting_assessment_answer'
+  | 'awaiting_student_summary'
+  | 'completed';
