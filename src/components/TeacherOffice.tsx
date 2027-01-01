@@ -219,6 +219,7 @@ interface TeacherOfficeProps {
   testDiagnosticResult?: any;
   onTogglePipelineRunning?: () => void;
   onRunTestPageDiagnostic?: () => Promise<void>;
+  onSaveManualToken?: (token: string) => void;
 }
 
 const OFFICE_TABS: { id: OfficeTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -300,6 +301,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   testDiagnosticResult,
   onTogglePipelineRunning,
   onRunTestPageDiagnostic,
+  onSaveManualToken,
 }) => {
   const visibleTabs = isOwner
     ? OFFICE_TABS
@@ -1292,6 +1294,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 testDiagnosticResult={testDiagnosticResult}
                 onTogglePipelineRunning={onTogglePipelineRunning || (() => {})}
                 onRunTestPageDiagnostic={onRunTestPageDiagnostic || (async () => {})}
+                onSaveManualToken={onSaveManualToken || (() => {})}
                 onConnectSchoolDrive={onConnectSchoolDrive}
                 onRunAutoPipelineNow={onRunAutoPipelineNow || (() => {})}
                 onDismissNotice={onDismissPipelineNotice || (() => {})}

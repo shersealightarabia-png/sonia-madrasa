@@ -269,8 +269,8 @@ app.get('/api/owner/version-status', async (_req, res) => {
   } catch {}
 
   res.json({
-    version: 'v2027.01.01-v7',
-    lastModified: '2027-01-01 04:30',
+    version: 'v2027.01.01-v8',
+    lastModified: '2027-01-01 06:50',
     railwayReady: true,
     tools: {
       ghostscript: gsOk,

@@ -35,6 +35,7 @@ interface UnifiedLibraryLedgerProps {
   testDiagnosticResult: any;
   onTogglePipelineRunning: () => void;
   onRunTestPageDiagnostic: () => Promise<void>;
+  onSaveManualToken?: (token: string) => void;
   onConnectSchoolDrive: () => Promise<unknown>;
   onRunAutoPipelineNow: () => void;
   onDismissNotice: (id: string) => void;
@@ -65,6 +66,7 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
   testDiagnosticResult,
   onTogglePipelineRunning,
   onRunTestPageDiagnostic,
+  onSaveManualToken,
   onConnectSchoolDrive,
   onRunAutoPipelineNow,
   onDismissNotice,
@@ -109,7 +111,7 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
       <div className="rounded-2xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-[11px] font-bold text-emerald-950 flex flex-wrap items-center justify-between gap-2 shadow-xs">
         <div className="flex items-center gap-1.5">
           <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-          <span>ختم النسخة: {versionStatus?.version || 'v2027.01.01-v7'} (تاريخ التعديل: {versionStatus?.lastModified || '04:30'})</span>
+          <span>ختم النسخة: {versionStatus?.version || 'v2027.01.01-v8'} (تاريخ التعديل: {versionStatus?.lastModified || '06:50'})</span>
         </div>
         <div className="flex items-center gap-2 text-[10px]">
           <span className="bg-emerald-200/60 px-2 py-0.5 rounded font-black">
@@ -119,6 +121,60 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
             Tesseract: {versionStatus?.tools?.tesseract ? 'متوفر ✓' : 'غير متوفر'}
           </span>
         </div>
+      </div>
+
+      {/* Drive Connection Status & Origin Mismatch Helper */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2 shadow-xs text-[11px]">
+        <div className="flex items-center justify-between font-black text-[#0d254c]">
+          <div className="flex items-center gap-1.5">
+            <HardDrive className={`w-4 h-4 ${driveConnected ? 'text-emerald-600' : 'text-amber-600'}`} />
+            <span>حالة ربط Google Drive (حساب المدرسة الرسمي: soniaalmodaresa@gmail.com)</span>
+          </div>
+          <span className={`px-2 py-0.5 rounded text-[10px] font-black ${driveConnected ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'}`}>
+            {driveConnected ? 'مربوط وجاهز ✓' : 'غير مربوط'}
+          </span>
+        </div>
+        {driveConnected ? (
+          <p className="text-[10px] text-emerald-800 font-semibold">
+            متصل بالحساب: soniaalmodaresa@gmail.com — الخدمة تعمل بكفاءة تامة وتتزامن في الخلفية.
+          </p>
+        ) : (
+          <div className="space-y-2 bg-amber-50 border border-amber-200 p-2.5 rounded-xl text-[10.5px]">
+            <p className="text-amber-950 font-bold">
+              لتجاوز خطأ Origin Mismatch على Railway بدون تعديل الكونسول، يمكنك ربط الحساب عبر إدخال رمز وصول OAuth (Access Token) مباشرة:
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                id="manual-drive-token-input"
+                placeholder="ألصق Google OAuth Access Token هنا..."
+                className="flex-1 bg-white border border-amber-300 rounded-lg px-2.5 py-1 text-xs text-slate-900 font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const el = document.getElementById('manual-drive-token-input') as HTMLInputElement;
+                  if (el && el.value.trim() && onSaveManualToken) {
+                    onSaveManualToken(el.value.trim());
+                    el.value = '';
+                  }
+                }}
+                className="rounded-lg bg-[#0d254c] text-[#fbf0be] px-3 py-1 text-[11px] font-black cursor-pointer shrink-0"
+              >
+                حفظ الرمز المباشر
+              </button>
+            </div>
+            <p className="text-[9.5px] text-amber-900">
+              أو أضف نطاق Railway التالي في Firebase Console &gt; Authentication &gt; Authorized domains:<br/>
+              <code className="bg-white px-1.5 py-0.5 rounded border border-amber-300 select-all font-mono text-[10px]">
+                {typeof window !== 'undefined' ? window.location.host : 'sonia-madrasa-voice-production.up.railway.app'}
+              </code>
+              <a href="https://console.firebase.google.com" target="_blank" rel="noreferrer" className="underline text-sky-700 mr-2 font-bold">
+                فتح Firebase Console ↗
+              </a>
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Test Page Read Card */}

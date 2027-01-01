@@ -120,6 +120,7 @@ import {
   googleProvider,
   facebookProvider,
   connectSchoolGoogleDrive,
+  saveManualDriveAccessToken,
   getDriveAccessToken,
   getDriveTokenExpiresAt,
   getStoredDriveSessionMeta,
@@ -1889,6 +1890,18 @@ export default function App() {
     driveSilentErrShownRef.current = null;
     setDriveQuota(null);
     setDriveError(null);
+  };
+
+  const handleSaveManualToken = async (token: string) => {
+    setDriveError(null);
+    try {
+      const { accessToken } = saveManualDriveAccessToken(token);
+      const qInfo = await getDriveAccountAndQuota(accessToken);
+      setDriveQuota(qInfo);
+      saveDriveSessionQuota(qInfo);
+    } catch (err: any) {
+      setDriveError(err?.message || 'فشل التحقق من رمز Google Drive المدخل.');
+    }
   };
 
   const handleAddCurriculumFile = async (
@@ -6062,6 +6075,7 @@ export default function App() {
             testDiagnosticResult={testDiagnosticResult}
             onTogglePipelineRunning={handleTogglePipelineRunning}
             onRunTestPageDiagnostic={handleRunTestPageDiagnostic}
+            onSaveManualToken={handleSaveManualToken}
           />
           <BottomDock
             active={officeTab === 'exam' ? 'exam' : 'reports'}

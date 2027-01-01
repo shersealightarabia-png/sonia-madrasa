@@ -430,33 +430,62 @@ export async function connectSchoolGoogleDrive(opts?: { forceConsent?: boolean }
     login_hint: SCHOOL_OWNER_EMAIL,
   });
 
-  const result = await signInWithPopup(auth, provider);
-  const email = (result.user.email || '').trim().toLowerCase();
-  if (email !== SCHOOL_OWNER_EMAIL) {
-    clearDriveAccessToken(true);
-    throw new Error(
-      `تم اختيار حساب غير مصرح به (${result.user.email || 'غير معروف'}). يجب ربط حساب المدرسة الرسمي ${SCHOOL_OWNER_EMAIL} فقط، وليس الحساب الشخصي.`
-    );
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const email = (result.user.email || '').trim().toLowerCase();
+    if (email !== SCHOOL_OWNER_EMAIL) {
+      clearDriveAccessToken(true);
+      throw new Error(
+        `تم اختيار حساب غير مصرح به (${result.user.email || 'غير معروف'}). يجب ربط حساب المدرسة الرسمي ${SCHOOL_OWNER_EMAIL} فقط، وليس الحساب الشخصي.`
+      );
+    }
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error(
+        `لم يرسل Google رمز صلاحية Drive (Access Token). تأكد من الموافقة على إذن Google Drive لحساب ${SCHOOL_OWNER_EMAIL} وأعد المحاولة.`
+      );
+    }
+    const expAt = Date.now() + DEFAULT_DRIVE_TOKEN_TTL_MS;
+    cachedDriveAccessToken = credential.accessToken;
+    cachedDriveEmail = email;
+    cachedDriveExpiresAt = expAt;
+    writePersistedDriveSession({
+      email: SCHOOL_OWNER_EMAIL,
+      connected: true,
+      manuallyDisconnected: false,
+      accessToken: credential.accessToken,
+      expiresAt: expAt,
+      quota: saved?.quota,
+    });
+    return { user: result.user, accessToken: credential.accessToken };
+  } catch (err: any) {
+    const code = err?.code || '';
+    const msg = err?.message || '';
+    const currentHost = typeof window !== 'undefined' ? window.location.host : 'railway.app';
+    if (code === 'auth/unauthorized-domain' || /origin_mismatch|unauthorized_client|redirect_uri_mismatch/i.test(msg)) {
+      throw new Error(
+        `خطأ Origin Mismatch: نطاق النشر (${currentHost}) غير مصرح به في Firebase Auth. أضف النطاق في إعدادات Firebase Console > Authentication > Authorized domains أو استخدم الرمز المباشر.`
+      );
+    }
+    throw err;
   }
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  if (!credential?.accessToken) {
-    throw new Error(
-      `لم يرسل Google رمز صلاحية Drive (Access Token). تأكد من الموافقة على إذن Google Drive لحساب ${SCHOOL_OWNER_EMAIL} وأعد المحاولة.`
-    );
-  }
+}
+
+export function saveManualDriveAccessToken(token: string): { email: string; accessToken: string } {
+  const clean = token.trim();
+  if (!clean) throw new Error('الرمز فارغ.');
   const expAt = Date.now() + DEFAULT_DRIVE_TOKEN_TTL_MS;
-  cachedDriveAccessToken = credential.accessToken;
-  cachedDriveEmail = email;
+  cachedDriveAccessToken = clean;
+  cachedDriveEmail = SCHOOL_OWNER_EMAIL;
   cachedDriveExpiresAt = expAt;
   writePersistedDriveSession({
     email: SCHOOL_OWNER_EMAIL,
     connected: true,
     manuallyDisconnected: false,
-    accessToken: credential.accessToken,
+    accessToken: clean,
     expiresAt: expAt,
-    quota: saved?.quota,
   });
-  return { user: result.user, accessToken: credential.accessToken };
+  return { email: SCHOOL_OWNER_EMAIL, accessToken: clean };
 }
 
 export const facebookProvider = new FacebookAuthProvider();
