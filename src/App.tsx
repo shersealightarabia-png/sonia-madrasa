@@ -34,6 +34,8 @@ import {
   DailyChallengeState,
   QuotaStatus,
   IndexedBookPage,
+  AutoPipelineState,
+  SchoolDriveFileItem,
 } from './types';
 import { ParentConsentGate } from './components/Phase2LearningHub';
 import {
@@ -57,6 +59,7 @@ import {
 } from './lib/phase2Store';
 import { createOrUpdateMistake, getDueMistakes } from './lib/soniaTeachingEngine';
 import {
+  CURRICULUM_PLAN_SLOTS,
   createInitialProgress,
   getStageForGrade,
   getSubjectById,
@@ -144,11 +147,19 @@ import {
   deleteDriveFile,
   saveBackupFileToDrive,
   downloadDriveFileHeadSlice,
+  listSchoolLibraryDriveFiles,
   formatBytesArabic,
   DriveAuthExpiredError,
   isUploadPausedError,
   UploadPausedError,
 } from './lib/googleDriveClient';
+import {
+  buildUnifiedLibraryLedger,
+  isTrueOwnerDecision,
+  loadPersistedPipelineState,
+  pickNextPriorityBooksToIndex,
+  savePersistedPipelineState,
+} from './lib/unifiedLibrary';
 import {
   computeFileSha256,
   extractCoverImageAndHeadSlice,
@@ -235,6 +246,17 @@ export default function App() {
     readLocal<PendingReviewLibraryItem[]>(STORAGE_KEYS.pendingReviews, [])
   );
   const [uploadSessions, setUploadSessions] = useState<UploadSessionRecord[]>([]);
+  const [driveFiles, setDriveFiles] = useState<SchoolDriveFileItem[]>([]);
+  const [autoPipeline, setAutoPipeline] = useState<AutoPipelineState>(() =>
+    loadPersistedPipelineState()
+  );
+  const autoPipelineRunningRef = React.useRef(false);
+  const autoPipelineSkippedIdsRef = React.useRef<Set<string>>(new Set());
+  const priorityBookIdRef = React.useRef<string | undefined>(undefined);
+  const autoPipelineLastScanRef = React.useRef<number>(0);
+  const autoPipelineTriggeredForOfficeRef = React.useRef(false);
+  const curriculumFilesRef = React.useRef<CurriculumFileRecord[]>(curriculumFiles);
+  const pendingReviewsRef = React.useRef<PendingReviewLibraryItem[]>(pendingReviews);
   const [indexingBooks, setIndexingBooks] = useState<Record<string, string>>({});
   const indexPauseSetRef = React.useRef<Set<string>>(new Set());
   const indexRunningRef = React.useRef<Set<string>>(new Set());
@@ -2823,10 +2845,10 @@ export default function App() {
             savedInFirebase: true,
           };
           setCurriculumFiles((prev) => [record, ...prev]);
-          // Auto-index newly uploaded Drive PDF page-by-page in the background
+          // Auto-index newly uploaded Drive PDF page-by-page & refresh unified ledger pipeline
           if (record.driveFileId && record.fileName.toLowerCase().endsWith('.pdf')) {
             setTimeout(() => {
-              void handleIndexBook(record);
+              void handlePrioritizeIndexBook(record);
             }, 600);
           }
           patchUploadSession(
@@ -4424,6 +4446,514 @@ export default function App() {
     [firebaseUser, isOwner]
   );
 
+  // Keep fresh refs for autonomous background pipeline loops
+  useEffect(() => {
+    curriculumFilesRef.current = curriculumFiles;
+  }, [curriculumFiles]);
+  useEffect(() => {
+    pendingReviewsRef.current = pendingReviews;
+  }, [pendingReviews]);
+  useEffect(() => {
+    uploadSessionsRef.current = uploadSessions;
+  }, [uploadSessions]);
+
+  const updatePipeline = useCallback((patch: Partial<AutoPipelineState>) => {
+    setAutoPipeline((prev) => {
+      const next: AutoPipelineState = { ...prev, ...patch };
+      savePersistedPipelineState(next);
+      return next;
+    });
+  }, []);
+
+  const pushPipelineNotice = useCallback(
+    (text: string, kind: 'ready' | 'found' | 'warn') => {
+      setAutoPipeline((prev) => {
+        const next: AutoPipelineState = {
+          ...prev,
+          notices: [
+            { id: `nt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, text, kind, at: new Date().toISOString() },
+            ...prev.notices.filter((n) => n.text !== text),
+          ].slice(0, 6),
+        };
+        savePersistedPipelineState(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const pushPipelineFailure = useCallback((id: string, title: string, reason: string) => {
+    setAutoPipeline((prev) => {
+      const next: AutoPipelineState = {
+        ...prev,
+        failedItems: [
+          { id, title, reason: reason.slice(0, 260), at: new Date().toISOString() },
+          ...prev.failedItems.filter((f) => f.id !== id),
+        ].slice(0, 25),
+      };
+      savePersistedPipelineState(next);
+      return next;
+    });
+  }, []);
+
+  const dismissPipelineNotice = useCallback((id: string) => {
+    setAutoPipeline((prev) => {
+      const next: AutoPipelineState = {
+        ...prev,
+        notices: prev.notices.filter((n) => n.id !== id),
+      };
+      savePersistedPipelineState(next);
+      return next;
+    });
+  }, []);
+
+  // ONE authoritative unified ledger across Drive + Firestore + old curriculum manifest
+  const unifiedLedger = React.useMemo(
+    () =>
+      buildUnifiedLibraryLedger({
+        curriculumFiles,
+        pendingReviews,
+        driveFiles,
+        manifestSlots: CURRICULUM_PLAN_SLOTS,
+        indexingBooks,
+        driveConnected: Boolean(getDriveAccessToken() && driveQuota?.isSchoolAccount),
+      }),
+    [curriculumFiles, pendingReviews, driveFiles, indexingBooks, driveQuota?.isSchoolAccount]
+  );
+
+  // Autonomous 7-stage background library pipeline
+  const runAutoLibraryPipeline = useCallback(
+    async (triggerReason: string, priorityBookId?: string) => {
+      if (!isOwner || !firebaseUser) return;
+      if (priorityBookId) {
+        priorityBookIdRef.current = priorityBookId;
+      }
+      if (autoPipelineRunningRef.current) return;
+
+      autoPipelineRunningRef.current = true;
+      updatePipeline({
+        running: true,
+        stepIndex: 1,
+        stepLabel: 'ربط Drive حساب المدرسة',
+        detail: `جاري التحقق من ${SCHOOL_DRIVE_EMAIL} (${triggerReason})...`,
+        progressPercent: 10,
+      });
+
+      try {
+        // Stage 1: Connect / refresh School Drive silently
+        let driveToken = getDriveAccessToken();
+        if (!driveToken) {
+          try {
+            const silent = await refreshDriveTokenSilently();
+            if (silent?.accessToken) driveToken = silent.accessToken;
+          } catch {
+            // Silent refresh requires user click if expired — do NOT block Firestore/manifest ledger!
+          }
+        }
+        let schoolDriveVerified = false;
+        if (driveToken) {
+          try {
+            const qInfo = await getDriveAccountAndQuota(driveToken);
+            if (qInfo.isSchoolAccount) {
+              setDriveQuota(qInfo);
+              saveDriveSessionQuota(qInfo);
+              schoolDriveVerified = true;
+            }
+          } catch (err: any) {
+            pushPipelineFailure(
+              'drive_auth',
+              'Google Drive',
+              err?.message || 'انتهت جلسة Drive — اضغطي ربط Drive للمتابعة.'
+            );
+          }
+        }
+
+        // Stage 2: Resume any stalled upload session that still holds a live File handle
+        updatePipeline({
+          stepIndex: 2,
+          stepLabel: 'استئناف الرفع الواقف',
+          detail: 'فحص طابور الرفع لاستكمال الملفات المتوقفة...',
+          progressPercent: 22,
+        });
+        const stalled = uploadSessionsRef.current.filter(
+          (s) =>
+            (s.status === 'queued' || s.status === 'paused') &&
+            liveUploadFilesRef.current.has(s.sessionId)
+        );
+        if (stalled.length > 0 && schoolDriveVerified) {
+          for (const sess of stalled.slice(0, 3)) {
+            try {
+              handleResumeUploadSession(sess.sessionId);
+            } catch (e: any) {
+              pushPipelineFailure(sess.sessionId, sess.fileName, e?.message || 'تعذر استئناف الرفع');
+            }
+          }
+        }
+
+        // Stage 3: Reconcile all 3 sources & auto-create Firestore cards for orphan Drive files
+        updatePipeline({
+          stepIndex: 3,
+          stepLabel: 'تجميع ومطابقة السجل الموحد',
+          detail: schoolDriveVerified
+            ? 'قراءة ملفات Drive وبطاقات Firestore وقائمة المنهج القديمة...'
+            : 'تجميع بطاقات Firestore وقائمة المنهج القديمة (Drive غير متصل الآن)...',
+          progressPercent: 36,
+        });
+
+        let latestDriveFiles: SchoolDriveFileItem[] = driveFiles;
+        if (schoolDriveVerified && driveToken) {
+          try {
+            latestDriveFiles = await listSchoolLibraryDriveFiles(driveToken);
+            setDriveFiles(latestDriveFiles);
+          } catch (err: any) {
+            pushPipelineFailure(
+              'drive_list',
+              'قائمة ملفات Drive',
+              err?.message || 'تعذر قراءة قائمة ملفات Drive.'
+            );
+          }
+        }
+
+        const snapshot = buildUnifiedLibraryLedger({
+          curriculumFiles: curriculumFilesRef.current,
+          pendingReviews: pendingReviewsRef.current,
+          driveFiles: latestDriveFiles,
+          manifestSlots: CURRICULUM_PLAN_SLOTS,
+          indexingBooks: {},
+          driveConnected: schoolDriveVerified,
+        });
+
+        // Auto-create Firestore cards for orphan Drive files
+        if (snapshot.orphanDriveFiles.length > 0) {
+          const createdRecords: CurriculumFileRecord[] = [];
+          for (const df of snapshot.orphanDriveFiles.slice(0, 12)) {
+            try {
+              const guess = classifyCurriculumFile({
+                fileName: df.name,
+                extractedText: df.folderPath || '',
+              });
+              const dec = isTrueOwnerDecision({
+                scopeTag: guess.scopeTag,
+                reviewReason: guess.reviewReason,
+              });
+              const newId = `drv_${df.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+              const safeGrade = guess.grade || 'الصف الثاني الإعدادي';
+              const safeStage = guess.stage || getStageForGrade(safeGrade);
+              const safeTerm: 'term1' | 'term2' = guess.term === 'term2' ? 'term2' : 'term1';
+              const safeType = normalizeCanonicalFileType(guess.fileType);
+              const nowIso = new Date().toISOString();
+
+              const rec: CurriculumFileRecord = {
+                id: newId,
+                title: (df.name.replace(/\.[^.]+$/, '').trim() || 'كتاب بدون عنوان').slice(0, 180),
+                stage: safeStage,
+                grade: safeGrade,
+                subjectId: guess.subjectId || 'arabic',
+                subjectName: guess.subjectName || getSubjectById(guess.subjectId || 'arabic').name,
+                term: safeTerm,
+                unit: '',
+                lesson: '',
+                pageRange: '-',
+                fileType: safeType,
+                series: guess.series || 'غير محدد',
+                year: guess.year || '2026/2027',
+                confidence: Math.max(0, Math.min(100, Math.round(guess.confidence || 70))),
+                fileHash: df.md5Checksum || '',
+                fileSizeBytes: df.sizeBytes,
+                driveFileId: df.id,
+                driveFolderId: df.parents[0] || '',
+                driveFolderPath: df.folderPath || '',
+                scopeTag: guess.scopeTag || 'عام',
+                needsReview: dec.isDecision,
+                reviewReason: dec.isDecision ? guess.reviewReason || 'قرار مالك مطلوب' : '',
+                contentText: '',
+                fileName: df.name.slice(0, 200),
+                fileSize: df.sizeLabel,
+                downloadUrl: df.webViewLink,
+                storagePath: `gdrive://${df.id}`,
+                ownerId: firebaseUser.uid,
+                createdAt: nowIso,
+                savedInFirebase: true,
+                indexStatus: 'unindexed',
+                indexedPagesCount: 0,
+                totalPagesCount: 0,
+                indexLessons: [],
+              };
+
+              await setDoc(doc(db, 'curriculum_files', newId), {
+                title: rec.title,
+                stage: rec.stage,
+                grade: rec.grade,
+                subjectId: rec.subjectId,
+                subjectName: rec.subjectName,
+                term: rec.term,
+                unit: rec.unit,
+                lesson: rec.lesson,
+                pageRange: rec.pageRange,
+                fileType: rec.fileType,
+                series: rec.series,
+                year: rec.year,
+                confidence: rec.confidence,
+                fileHash: rec.fileHash,
+                fileSizeBytes: rec.fileSizeBytes,
+                driveFileId: rec.driveFileId,
+                driveFolderId: rec.driveFolderId,
+                driveFolderPath: rec.driveFolderPath,
+                scopeTag: rec.scopeTag,
+                needsReview: rec.needsReview,
+                reviewReason: rec.reviewReason,
+                contentText: '',
+                fileName: rec.fileName,
+                fileSize: rec.fileSize,
+                downloadUrl: rec.downloadUrl,
+                storagePath: rec.storagePath,
+                indexStatus: 'unindexed',
+                indexedPagesCount: 0,
+                totalPagesCount: 0,
+                indexLessons: [],
+                ownerId: firebaseUser.uid,
+                createdAt: serverTimestamp(),
+              });
+              createdRecords.push(rec);
+            } catch (e: any) {
+              pushPipelineFailure(
+                `card_${df.id}`,
+                df.name,
+                e?.message || 'تعذر إنشاء بطاقة تلقائية للملف الموجود في Drive.'
+              );
+            }
+          }
+          if (createdRecords.length > 0) {
+            setCurriculumFiles((prev) => {
+              const ids = new Set(prev.map((x) => x.id));
+              const merged = [...createdRecords.filter((c) => !ids.has(c.id)), ...prev];
+              curriculumFilesRef.current = merged;
+              return merged;
+            });
+            pushPipelineNotice(`تم إنشاء ${createdRecords.length} بطاقة تلقائياً لملفات موجودة في Drive`, 'found');
+          }
+        }
+
+        // Stage 4: Quick page-1 classification refinement for up to 2 low-confidence Drive cards
+        updatePipeline({
+          stepIndex: 4,
+          stepLabel: 'تصنيف من الاسم وأول صفحة',
+          detail: 'مراجعة التصنيف التلقائي بدون إزعاج المالك إلا عند التعارض أو الأزهري الصرف...',
+          progressPercent: 52,
+        });
+        if (schoolDriveVerified && driveToken) {
+          const toRefine = curriculumFilesRef.current
+            .filter(
+              (f) =>
+                f.driveFileId &&
+                (f.confidence ?? 100) < 75 &&
+                f.fileName.toLowerCase().endsWith('.pdf') &&
+                !autoPipelineSkippedIdsRef.current.has(`cls_${f.id}`)
+            )
+            .slice(0, 2);
+          for (const rec of toRefine) {
+            autoPipelineSkippedIdsRef.current.add(`cls_${rec.id}`);
+            try {
+              const slice = await downloadDriveFileHeadSlice(driveToken, rec.driveFileId!, 2 * 1024 * 1024);
+              const headRes = await extractCoverImageAndHeadSlice(
+                new File([slice], rec.fileName, { type: 'application/pdf' }),
+                rec.fileName,
+                { timeoutMs: 8_000 }
+              );
+              const idToken = await firebaseUser.getIdToken();
+              const srv = await callServerClassifyFirstPage({
+                backendBaseUrl: resolveBackendBaseUrl(),
+                idToken,
+                fileName: rec.fileName,
+                firstPageText: headRes.firstPageText,
+                coverImageBase64: headRes.coverImageBase64,
+                coverMimeType: headRes.coverMimeType,
+                pdfSnippetBase64: headRes.pdfSnippetBase64,
+                timeoutMs: 14_000,
+              });
+              if (srv?.ok) {
+                const merged = mergeThreeSourceClassification({
+                  fileName: rec.fileName,
+                  extractedText: headRes.firstPageText || rec.driveFolderPath || '',
+                  serverRead: srv,
+                });
+                const dec = isTrueOwnerDecision({
+                  scopeTag: merged.scopeTag,
+                  sourceAgreement: merged.sourceAgreement,
+                  reviewReason: merged.reviewReason,
+                });
+                const upd = {
+                  title: rec.title,
+                  grade: merged.grade || rec.grade,
+                  stage: merged.stage || rec.stage,
+                  subjectId: merged.subjectId || rec.subjectId,
+                  subjectName: merged.subjectName || rec.subjectName,
+                  term: merged.term === 'term2' ? ('term2' as const) : ('term1' as const),
+                  fileType: normalizeCanonicalFileType(merged.fileType),
+                  series: merged.series || rec.series,
+                  year: merged.year || rec.year,
+                  confidence: merged.confidence,
+                  scopeTag: merged.scopeTag,
+                  needsReview: dec.isDecision,
+                  reviewReason: dec.isDecision ? merged.reviewReason : '',
+                };
+                await updateDoc(doc(db, 'curriculum_files', rec.id), upd).catch(() => {});
+                setCurriculumFiles((prev) =>
+                  prev.map((x) => (x.id === rec.id ? { ...x, ...upd } : x))
+                );
+              }
+            } catch (e: any) {
+              pushPipelineFailure(`cls_${rec.id}`, rec.title, e?.message || 'تعذرت قراءة أول صفحة');
+            }
+          }
+        }
+
+        // Stage 5: Priority page-by-page indexing (requested book -> Prep 2 Term 1 -> rest)
+        updatePipeline({
+          stepIndex: 5,
+          stepLabel: 'فهرسة صفحة صفحة بالأولوية',
+          detail: 'ترتيب الكتب: المطلوب الآن ثم تانية إعدادي الترم الأول...',
+          progressPercent: 68,
+        });
+        const queue = pickNextPriorityBooksToIndex(
+          curriculumFilesRef.current,
+          autoPipelineSkippedIdsRef.current,
+          priorityBookIdRef.current
+        );
+        if (queue.length > 0 && schoolDriveVerified) {
+          const target = queue[0];
+          priorityBookIdRef.current = undefined;
+          updatePipeline({
+            stepIndex: 5,
+            stepLabel: 'فهرسة صفحة صفحة بالأولوية',
+            detail: `جاري فهرسة «${target.title}» (${queue.length} كتاب في انتظار الفهرسة)...`,
+            progressPercent: 74,
+          });
+          try {
+            await handleIndexBook(target);
+            const after = curriculumFilesRef.current.find((f) => f.id === target.id);
+            if (after?.indexStatus === 'ready') {
+              pushPipelineNotice(`كتاب «${target.title}» بقى جاهز لسونيا بالكامل ✓`, 'ready');
+            } else if (after?.indexStatus === 'error') {
+              autoPipelineSkippedIdsRef.current.add(target.id);
+              pushPipelineFailure(target.id, target.title, after.indexError || 'فشلت الفهرسة');
+            } else if (after?.indexStatus === 'paused') {
+              autoPipelineSkippedIdsRef.current.add(target.id);
+            }
+          } catch (e: any) {
+            autoPipelineSkippedIdsRef.current.add(target.id);
+            pushPipelineFailure(target.id, target.title, e?.message || 'تعذرت فهرسة الكتاب');
+          }
+        }
+
+        // Stage 6: Silent real-source missing scan trigger on Railway (throttled every 10 min)
+        updatePipeline({
+          stepIndex: 6,
+          stepLabel: 'بحث عن النواقص من مصادر حقيقية',
+          detail: `النواقص الحالية في السجل الموحد: ${snapshot.counts.missing} خانة.`,
+          progressPercent: 88,
+        });
+        if (
+          snapshot.counts.missing > 0 &&
+          Date.now() - autoPipelineLastScanRef.current > 10 * 60 * 1000
+        ) {
+          autoPipelineLastScanRef.current = Date.now();
+          try {
+            const backendBase = resolveBackendBaseUrl();
+            const idToken = await firebaseUser.getIdToken();
+            const resp = await fetch(`${backendBase}/api/owner/engine/start`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({ trigger: 'auto_pipeline' }),
+            });
+            if (resp.ok) {
+              pushPipelineNotice(
+                `بدأ البحث التلقائي عن ${snapshot.counts.missing} ناقص من المصادر الحقيقية`,
+                'found'
+              );
+            }
+          } catch {
+            // Non-fatal: manual scan tab still shows full report
+          }
+        }
+
+        // Stage 7: Final unified counts & single report line
+        const finalSnap = buildUnifiedLibraryLedger({
+          curriculumFiles: curriculumFilesRef.current,
+          pendingReviews: pendingReviewsRef.current,
+          driveFiles: latestDriveFiles,
+          manifestSlots: CURRICULUM_PLAN_SLOTS,
+          indexingBooks: {},
+          driveConnected: schoolDriveVerified,
+        });
+        const summary = `موجود ${finalSnap.counts.existing} · جاهز ${finalSnap.counts.ready} · بيتجهز ${finalSnap.counts.preparing} · قرار ${finalSnap.counts.needsDecision} · ناقص ${finalSnap.counts.missing}`;
+        updatePipeline({
+          running: false,
+          stepIndex: 7,
+          stepLabel: 'اكتملت دورة المكتبة التلقائية',
+          detail: summary,
+          progressPercent: 100,
+          lastRunAt: new Date().toISOString(),
+          lastReportSummary: summary,
+        });
+      } catch (err: any) {
+        pushPipelineFailure(
+          'pipeline_top',
+          'دورة المكتبة التلقائية',
+          err?.message || 'حدث خطأ غير متوقع — ستتم إعادة المحاولة تلقائياً.'
+        );
+        updatePipeline({
+          running: false,
+          stepLabel: 'متوقفة مؤقتاً بعد خطأ',
+          detail: err?.message || 'اضغطي تحديث للاستكمال من حيث وقفت.',
+          progressPercent: 0,
+        });
+      } finally {
+        autoPipelineRunningRef.current = false;
+      }
+    },
+    [
+      driveFiles,
+      firebaseUser,
+      handleIndexBook,
+      handleResumeUploadSession,
+      isOwner,
+      pushPipelineFailure,
+      pushPipelineNotice,
+      updatePipeline,
+    ]
+  );
+
+  // Priority hook invoked from Classroom when a student picks a lesson whose book isn't indexed yet
+  const handlePrioritizeIndexBook = useCallback(
+    (file: CurriculumFileRecord) => {
+      if (!isOwner || !firebaseUser) return;
+      priorityBookIdRef.current = file.id;
+      autoPipelineSkippedIdsRef.current.delete(file.id);
+      pushPipelineNotice(`أولوية فهرسة فورية: «${file.title}»`, 'found');
+      void handleIndexBook(file);
+    },
+    [firebaseUser, handleIndexBook, isOwner, pushPipelineNotice]
+  );
+
+  // Auto-start autonomous library pipeline when owner opens Teacher Office!
+  useEffect(() => {
+    if (screen === 'office' && isOwner && firebaseUser) {
+      if (!autoPipelineTriggeredForOfficeRef.current) {
+        autoPipelineTriggeredForOfficeRef.current = true;
+        const timer = window.setTimeout(() => {
+          void runAutoLibraryPipeline('فتح مكتب المعلمة');
+        }, 500);
+        return () => window.clearTimeout(timer);
+      }
+    } else if (screen !== 'office') {
+      autoPipelineTriggeredForOfficeRef.current = false;
+    }
+  }, [screen, isOwner, firebaseUser, runAutoLibraryPipeline]);
+
   const handleSignOut = async () => {
     clearDriveAccessToken(true);
     driveSilentErrShownRef.current = null;
@@ -4527,6 +5057,7 @@ export default function App() {
           onTriggerSafetyAlert={handleTriggerSafetyAlert}
           onSaveLessonMastery={handleSaveLessonMastery}
           onLoadIndexedPages={handleLoadIndexedPages}
+          onPrioritizeIndexBook={handlePrioritizeIndexBook}
         />
       ) : screen === 'downloads' ? (
         <>
@@ -4662,6 +5193,14 @@ export default function App() {
             indexingBooks={indexingBooks}
             onStartIndexBook={handleIndexBook}
             onPauseIndexBook={handlePauseIndexBook}
+            unifiedEntries={unifiedLedger.entries}
+            unifiedCounts={unifiedLedger.counts}
+            autoPipeline={autoPipeline}
+            onRunAutoPipelineNow={() => {
+              autoPipelineSkippedIdsRef.current.clear();
+              void runAutoLibraryPipeline('تحديث يدوي');
+            }}
+            onDismissPipelineNotice={dismissPipelineNotice}
           />
           <BottomDock
             active={officeTab === 'exam' ? 'exam' : 'reports'}

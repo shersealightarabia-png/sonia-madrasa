@@ -128,6 +128,7 @@ interface ClassroomProps {
   onTriggerSafetyAlert?: (entry: Omit<SafetyAlertEntry, 'id' | 'createdAt'>) => Promise<void> | void;
   onSaveLessonMastery?: (item: LessonMasteryItem) => Promise<void> | void;
   onLoadIndexedPages?: (fileId: string) => Promise<IndexedBookPage[]>;
+  onPrioritizeIndexBook?: (file: CurriculumFileRecord) => void;
 }
 
 interface ChatMessage {
@@ -247,6 +248,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
   onTriggerSafetyAlert,
   onSaveLessonMastery,
   onLoadIndexedPages,
+  onPrioritizeIndexBook,
 }) => {
   const teacherPersona: TeacherPersonaId = student.teacherPersona || 'sonia';
   const personaCfg = getTeacherPersonaConfig(teacherPersona, student.grade);
@@ -1698,9 +1700,12 @@ export const Classroom: React.FC<ClassroomProps> = ({
 
       const matched = findMatchingPagesForLesson(pages, lessonTitle);
       if (matched.length === 0) {
+        if (file.driveFileId && file.indexStatus !== 'ready') {
+          onPrioritizeIndexBook?.(file);
+        }
         const msg =
-          file.indexStatus === 'indexing' || file.indexStatus === 'paused'
-            ? `الكتاب «${file.title}» لسه بيتفهرس — وصلنا لصفحة ${file.indexedPagesCount || 0} من ${file.totalPagesCount || '?'}. أول ما نوصل لدرس «${lessonTitle}» هشرحهولك كله من غير ما أألّف حرف!`
+          file.indexStatus === 'indexing' || file.indexStatus === 'paused' || file.indexStatus === 'unindexed'
+            ? `الكتاب «${file.title}» لسه بيتفهرس — وصلنا لصفحة ${file.indexedPagesCount || 0} من ${file.totalPagesCount || '?'}. قدّمت الكتاب في الأولوية وهيكمل فهرسة صفحات درس «${lessonTitle}» الأول في الخلفية!`
             : `الدرس «${lessonTitle}» مش موجود في الصفحات المفهرسة من «${file.title}» دلوقتي — ومش هألّف كلام مش من الكتاب. جرّب تختار درس تاني أو كمّل فهرسة الكتاب.`;
         setConductorPhase('idle');
         setChatLog((prev) => [

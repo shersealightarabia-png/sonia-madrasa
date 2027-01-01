@@ -82,6 +82,12 @@ import {
   UploadSessionListCard,
 } from './UploadQueuePanel';
 import { BookIndexStatusRow } from './BookIndexAndConductor';
+import { UnifiedLibraryLedger } from './UnifiedLibraryLedger';
+import {
+  AutoPipelineState,
+  UnifiedLibraryCounts,
+  UnifiedLibraryEntry,
+} from '../types';
 import {
   buildParentMailtoUrl,
   buildReportPlainText,
@@ -200,6 +206,11 @@ interface TeacherOfficeProps {
   indexingBooks?: Record<string, string>;
   onStartIndexBook?: (file: CurriculumFileRecord) => void;
   onPauseIndexBook?: (fileId: string) => void;
+  unifiedEntries?: UnifiedLibraryEntry[];
+  unifiedCounts?: UnifiedLibraryCounts;
+  autoPipeline?: AutoPipelineState;
+  onRunAutoPipelineNow?: () => void;
+  onDismissPipelineNotice?: (id: string) => void;
 }
 
 const OFFICE_TABS: { id: OfficeTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -269,6 +280,11 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   indexingBooks = {},
   onStartIndexBook,
   onPauseIndexBook,
+  unifiedEntries = [],
+  unifiedCounts,
+  autoPipeline,
+  onRunAutoPipelineNow,
+  onDismissPipelineNotice,
 }) => {
   const visibleTabs = isOwner
     ? OFFICE_TABS
@@ -1245,41 +1261,67 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
           </section>
         )}
 
-        {/* TAB 3: المكتبة (الرفع الفردي والجماعي + قائمة محتاج تأكيد + النسخ الاحتياطي) (OWNER ONLY) */}
+        {/* TAB 3: المكتبة (السجل الموحد والتشغيل التلقائي + أدوات الرفع والبحث اليدوي) (OWNER ONLY) */}
         {isOwner && activeTab === 'library' && (
           <section className="space-y-3">
-            <BatchCurriculumDownloader
-              curriculumFiles={curriculumFiles}
-              isFirebaseUser={isFirebaseUser}
-              driveQuota={driveQuota}
-              driveError={driveError}
-              driveConnecting={driveConnecting}
-              onConnectSchoolDrive={onConnectSchoolDrive}
-              onRefreshDriveQuota={onRefreshDriveQuota}
-              onAddCurriculumFile={onAddCurriculumFile}
-              uploadSessions={uploadSessions}
-              onEnqueueUploadFiles={onEnqueueUploadFiles}
-              onPauseUploadSession={onPauseUploadSession}
-              onResumeUploadSession={onResumeUploadSession}
-              onCancelUploadSession={onCancelUploadSession}
-              onReselectUploadSessionFile={onReselectUploadSessionFile}
-              onClearFinishedUploadSessions={onClearFinishedUploadSessions}
-              pendingReviews={pendingReviews}
-              onApprovePendingReview={onApprovePendingReview}
-              onDeletePendingReview={onDeletePendingReview}
-              onReclassifyPendingFromDrive={onReclassifyPendingFromDrive}
-              onManualUploadSlot={(slot: CurriculumPlanSlot) => {
-                setLibGrade('الصف الثاني الإعدادي');
-                setLibSubject(slot.subjectId);
-                setLibTerm(slot.term);
-                setLibType(normalizeCanonicalFileType(slot.fileType));
-                setLibSeries(slot.series);
-                setLibUnit(slot.unit);
-                setLibLesson(slot.lesson);
-                setLibTitle(slot.label);
-                setLibAutoClassify(false);
-              }}
-            />
+            {unifiedCounts && autoPipeline && onStartIndexBook && onPauseIndexBook && (
+              <UnifiedLibraryLedger
+                entries={unifiedEntries}
+                counts={unifiedCounts}
+                pipeline={autoPipeline}
+                driveConnected={isSchoolDriveReady(driveQuota, driveConnecting, getDriveAccessToken())}
+                driveConnecting={driveConnecting}
+                indexingBooks={indexingBooks}
+                onConnectSchoolDrive={onConnectSchoolDrive}
+                onRunAutoPipelineNow={onRunAutoPipelineNow || (() => {})}
+                onDismissNotice={onDismissPipelineNotice || (() => {})}
+                onStartIndexBook={onStartIndexBook}
+                onPauseIndexBook={onPauseIndexBook}
+                onDeleteFile={(file) => setDeleteConfirmTarget({ kind: 'file', item: file })}
+                onApproveDecision={(item) => void onApprovePendingReview(item)}
+                onDeleteDecision={(item) => void onDeletePendingReview(item)}
+              />
+            )}
+
+            <details className="rounded-3xl border border-slate-200 bg-white p-3 shadow-xs">
+              <summary className="text-xs font-black text-[#0d254c] cursor-pointer select-none">
+                البحث اليدوي وتقرير النواقص والرفع بالرابط المباشر
+              </summary>
+              <div className="pt-3">
+                <BatchCurriculumDownloader
+                  curriculumFiles={curriculumFiles}
+                  isFirebaseUser={isFirebaseUser}
+                  driveQuota={driveQuota}
+                  driveError={driveError}
+                  driveConnecting={driveConnecting}
+                  onConnectSchoolDrive={onConnectSchoolDrive}
+                  onRefreshDriveQuota={onRefreshDriveQuota}
+                  onAddCurriculumFile={onAddCurriculumFile}
+                  uploadSessions={uploadSessions}
+                  onEnqueueUploadFiles={onEnqueueUploadFiles}
+                  onPauseUploadSession={onPauseUploadSession}
+                  onResumeUploadSession={onResumeUploadSession}
+                  onCancelUploadSession={onCancelUploadSession}
+                  onReselectUploadSessionFile={onReselectUploadSessionFile}
+                  onClearFinishedUploadSessions={onClearFinishedUploadSessions}
+                  pendingReviews={pendingReviews}
+                  onApprovePendingReview={onApprovePendingReview}
+                  onDeletePendingReview={onDeletePendingReview}
+                  onReclassifyPendingFromDrive={onReclassifyPendingFromDrive}
+                  onManualUploadSlot={(slot: CurriculumPlanSlot) => {
+                    setLibGrade('الصف الثاني الإعدادي');
+                    setLibSubject(slot.subjectId);
+                    setLibTerm(slot.term);
+                    setLibType(normalizeCanonicalFileType(slot.fileType));
+                    setLibSeries(slot.series);
+                    setLibUnit(slot.unit);
+                    setLibLesson(slot.lesson);
+                    setLibTitle(slot.label);
+                    setLibAutoClassify(false);
+                  }}
+                />
+              </div>
+            </details>
 
             {/* Manual Single or Multi-File Device Upload Form */}
             <form
@@ -1631,112 +1673,6 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                   <span>استعادة من JSON</span>
                 </button>
               </div>
-            </div>
-
-            {/* Indexed Files List (Dynamic across all grades) */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-black text-[#0d254c]">
-                  الملفات المعتمدة المفهرسة ({curriculumFiles.length})
-                </h3>
-                <select
-                  value={gradeFilter}
-                  onChange={(e) => setGradeFilter(e.target.value)}
-                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-[#0d254c]"
-                >
-                  <option value="الكل">كل الصفوف ({curriculumFiles.length})</option>
-                  {ALL_EGYPTIAN_GRADES.map((g) => {
-                    const cnt = curriculumFiles.filter(
-                      (f) => (f.grade || 'الصف الثاني الإعدادي') === g.grade
-                    ).length;
-                    if (cnt === 0 && g.grade !== 'الصف الثاني الإعدادي') return null;
-                    return (
-                      <option key={g.grade} value={g.grade}>
-                        {g.grade} ({cnt})
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-
-              {curriculumFiles.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-5 text-center text-xs font-bold text-slate-500">
-                  لا توجد ملفات مرفوعة بعد. اربطي Google Drive وارفعي أول كتاب أو مذكرة.
-                </div>
-              ) : (
-                curriculumFiles
-                  .filter(
-                    (f) => gradeFilter === 'الكل' || (f.grade || 'الصف الثاني الإعدادي') === gradeFilter
-                  )
-                  .map((f) => {
-                    const s = getSubjectById(f.subjectId);
-                    return (
-                      <div
-                        key={f.id}
-                        className="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs space-y-1.5"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="text-xs font-black text-[#0d254c] truncate">{f.title}</p>
-                            <p className="text-[10.5px] font-semibold text-slate-500">
-                              {f.grade || 'الصف الثاني الإعدادي'} · {f.subjectName || s.name} ·{' '}
-                              {f.term === 'term1' ? 'ترم 1' : 'ترم 2'} · {f.fileType} · {f.series}
-                            </p>
-                            {f.driveFolderPath && (
-                              <p className="text-[10px] font-bold text-[#057a55] flex items-center gap-1 mt-0.5 truncate">
-                                <FolderTree className="w-3 h-3 shrink-0" />
-                                <span className="truncate">{f.driveFolderPath}</span>
-                              </p>
-                            )}
-                          </div>
-                          <span className="shrink-0 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 text-[9.5px] font-bold">
-                            {f.driveFileId ? 'Google Drive' : f.savedInFirebase ? 'Firestore' : 'محلي'}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[10.5px]">
-                          <span className="text-slate-500 flex items-center gap-1 truncate">
-                            <FileText className="w-3 h-3 shrink-0" />
-                            <span>
-                              {f.fileSize} · {f.year || '2026/2027'}
-                              {f.confidence !== undefined ? ` · ثقة ${f.confidence}%` : ''}
-                              {f.fileHash ? ` · #${f.fileHash.slice(0, 8)}` : ''}
-                            </span>
-                          </span>
-                          <div className="flex items-center gap-2 shrink-0">
-                            {f.downloadUrl && f.downloadUrl !== '#' && (
-                              <a
-                                href={f.downloadUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-[#057a55] font-bold flex items-center gap-0.5"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                                فتح
-                              </a>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setDeleteConfirmTarget({ kind: 'file', item: f })}
-                              className="text-red-600 font-bold flex items-center gap-0.5 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              حذف
-                            </button>
-                          </div>
-                        </div>
-                        {isOwner && onStartIndexBook && onPauseIndexBook && (
-                          <BookIndexStatusRow
-                            file={f}
-                            isActiveIndexing={Boolean(indexingBooks[f.id])}
-                            liveProgressText={indexingBooks[f.id]}
-                            onStartIndex={onStartIndexBook}
-                            onPauseIndex={onPauseIndexBook}
-                          />
-                        )}
-                      </div>
-                    );
-                  })
-              )}
             </div>
           </section>
         )}

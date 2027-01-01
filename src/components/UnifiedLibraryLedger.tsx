@@ -1,0 +1,437 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  HardDrive,
+  Loader2,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  AutoPipelineState,
+  CurriculumFileRecord,
+  PendingReviewLibraryItem,
+  UnifiedEntryStatus,
+  UnifiedLibraryCounts,
+  UnifiedLibraryEntry,
+} from '../types';
+import { groupUnifiedLibrary } from '../lib/unifiedLibrary';
+
+interface UnifiedLibraryLedgerProps {
+  entries: UnifiedLibraryEntry[];
+  counts: UnifiedLibraryCounts;
+  pipeline: AutoPipelineState;
+  driveConnected: boolean;
+  driveConnecting: boolean;
+  indexingBooks: Record<string, string>;
+  onConnectSchoolDrive: () => Promise<unknown>;
+  onRunAutoPipelineNow: () => void;
+  onDismissNotice: (id: string) => void;
+  onStartIndexBook: (file: CurriculumFileRecord) => void;
+  onPauseIndexBook: (fileId: string) => void;
+  onDeleteFile: (file: CurriculumFileRecord) => void;
+  onApproveDecision?: (item: PendingReviewLibraryItem) => void;
+  onDeleteDecision?: (item: PendingReviewLibraryItem) => void;
+}
+
+const STATUS_FILTERS: Array<{ id: 'all' | UnifiedEntryStatus; label: string }> = [
+  { id: 'all', label: 'الكل' },
+  { id: 'ready', label: 'جاهز لسونيا' },
+  { id: 'preparing', label: 'بيتجهز' },
+  { id: 'needs_decision', label: 'محتاج قرار' },
+  { id: 'missing_file', label: 'ناقص' },
+];
+
+export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
+  entries,
+  counts,
+  pipeline,
+  driveConnected,
+  driveConnecting,
+  indexingBooks,
+  onConnectSchoolDrive,
+  onRunAutoPipelineNow,
+  onDismissNotice,
+  onStartIndexBook,
+  onPauseIndexBook,
+  onDeleteFile,
+  onApproveDecision,
+  onDeleteDecision,
+}) => {
+  const [statusFilter, setStatusFilter] = useState<'all' | UnifiedEntryStatus>('all');
+  const [openSubjects, setOpenSubjects] = useState<Record<string, boolean>>({});
+  const [showFailures, setShowFailures] = useState(false);
+
+  const filteredEntries = useMemo(() => {
+    if (statusFilter === 'all') return entries;
+    return entries.filter((e) => e.status === statusFilter);
+  }, [entries, statusFilter]);
+
+  const groups = useMemo(() => groupUnifiedLibrary(filteredEntries), [filteredEntries]);
+  const decisionEntries = useMemo(
+    () => entries.filter((e) => e.status === 'needs_decision'),
+    [entries]
+  );
+
+  const toggleSubject = (subjectId: string) => {
+    setOpenSubjects((prev) => ({
+      ...prev,
+      [subjectId]: !(prev[subjectId] ?? true),
+    }));
+  };
+
+  return (
+    <div className="space-y-2.5">
+      {/* 1. Single simple status line for the autonomous pipeline */}
+      <div className="rounded-2xl border border-[#d4af37]/70 bg-[#0d2546] text-white px-3 py-2.5 space-y-1.5">
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-1.5 min-w-0 font-black text-[#fbf0be]">
+            {pipeline.running ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#f5b82e] shrink-0" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5 text-[#f5b82e] shrink-0" />
+            )}
+            <span className="truncate">
+              {pipeline.stepIndex > 0
+                ? `درجة ${pipeline.stepIndex}/${pipeline.totalSteps}: ${pipeline.stepLabel}`
+                : pipeline.stepLabel}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!driveConnected && (
+              <button
+                type="button"
+                disabled={driveConnecting}
+                onClick={() => void onConnectSchoolDrive()}
+                className="rounded-lg bg-[#f5b82e] text-[#0d2546] px-2 py-1 text-[10px] font-black flex items-center gap-1 cursor-pointer disabled:opacity-60"
+              >
+                <HardDrive className="w-3 h-3" />
+                <span>{driveConnecting ? 'جاري الربط...' : 'ربط Drive'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={pipeline.running}
+              onClick={onRunAutoPipelineNow}
+              title="إعادة تشغيل دورة الفحص التلقائي"
+              className="rounded-lg bg-white/10 hover:bg-white/20 text-[#fbf0be] px-2 py-1 text-[10px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${pipeline.running ? 'animate-spin' : ''}`} />
+              <span>تحديث</span>
+            </button>
+          </div>
+        </div>
+        <p className="text-[10.5px] text-white/85 font-semibold truncate">{pipeline.detail}</p>
+        {pipeline.running && (
+          <div className="h-1 rounded-full bg-white/15 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[#f5b82e] transition-all"
+              style={{ width: `${Math.max(4, Math.min(100, pipeline.progressPercent))}%` }}
+            />
+          </div>
+        )}
+        {pipeline.failedItems.length > 0 && (
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowFailures((v) => !v)}
+              className="text-[10px] font-bold text-amber-300 underline cursor-pointer"
+            >
+              {pipeline.failedItems.length} عنصر يحتاج متابعة (اضغطي لعرض السبب بالعربي)
+            </button>
+            {showFailures && (
+              <ul className="mt-1 space-y-0.5 text-[10px] text-amber-100 bg-white/5 rounded-lg p-2 max-h-28 overflow-y-auto">
+                {pipeline.failedItems.map((fi) => (
+                  <li key={fi.id}>
+                    • <strong>{fi.title}:</strong> {fi.reason}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Tiny non-blocking notifications when a book becomes ready or missing file found */}
+      {pipeline.notices.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {pipeline.notices.slice(0, 4).map((n) => (
+            <div
+              key={n.id}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[10.5px] font-bold border ${
+                n.kind === 'ready'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : n.kind === 'found'
+                    ? 'bg-sky-50 border-sky-200 text-sky-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              <span>{n.text}</span>
+              <button
+                type="button"
+                aria-label="إغلاق التنبيه"
+                onClick={() => onDismissNotice(n.id)}
+                className="opacity-60 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 2. ONE SINGLE unified counter bar (source of truth!) */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2 shadow-xs">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[14px] font-black text-[#0d254c] flex items-center gap-1.5">
+            <BookOpen className="w-4 h-4 text-[#057a55]" />
+            <span>السجل الموحد للمكتبة</span>
+          </h2>
+          {counts.duplicateMergedCount > 0 && (
+            <span className="text-[10px] font-bold text-slate-500">
+              تم دمج {counts.duplicateMergedCount} مكرر
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-5 gap-1.5 text-center">
+          <div className="rounded-xl bg-slate-100 py-1.5 px-1">
+            <p className="text-[15px] font-black text-[#0d254c]">{counts.existing}</p>
+            <p className="text-[9.5px] font-bold text-slate-600">موجود</p>
+          </div>
+          <div className="rounded-xl bg-emerald-50 border border-emerald-200 py-1.5 px-1">
+            <p className="text-[15px] font-black text-emerald-800">{counts.ready}</p>
+            <p className="text-[9.5px] font-bold text-emerald-700">جاهز</p>
+          </div>
+          <div className="rounded-xl bg-sky-50 border border-sky-200 py-1.5 px-1">
+            <p className="text-[15px] font-black text-sky-800">{counts.preparing}</p>
+            <p className="text-[9.5px] font-bold text-sky-700">بيتجهز</p>
+          </div>
+          <div className="rounded-xl bg-amber-50 border border-amber-200 py-1.5 px-1">
+            <p className="text-[15px] font-black text-amber-800">{counts.needsDecision}</p>
+            <p className="text-[9.5px] font-bold text-amber-700">قرار</p>
+          </div>
+          <div className="rounded-xl bg-rose-50 border border-rose-200 py-1.5 px-1">
+            <p className="text-[15px] font-black text-rose-800">{counts.missing}</p>
+            <p className="text-[9.5px] font-bold text-rose-700">ناقص</p>
+          </div>
+        </div>
+
+        {/* Status filter row */}
+        <div className="flex flex-wrap gap-1 pt-0.5">
+          {STATUS_FILTERS.map((sf) => (
+            <button
+              key={sf.id}
+              type="button"
+              onClick={() => setStatusFilter(sf.id)}
+              className={`rounded-lg px-2 py-1 text-[10px] font-bold cursor-pointer transition ${
+                statusFilter === sf.id
+                  ? 'bg-[#0d254c] text-[#fbf0be]'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              {sf.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 3. Short Owner Decisions List (ONLY real owner decisions: Azhari-only / conflict) */}
+      {decisionEntries.length > 0 && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50/80 p-3 space-y-1.5">
+          <p className="text-[11.5px] font-black text-amber-950 flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span>قرارات سريعة للمالك فقط ({decisionEntries.length})</span>
+          </p>
+          <div className="space-y-1">
+            {decisionEntries.map((item) => (
+              <div
+                key={item.key}
+                className="rounded-xl bg-white border border-amber-200 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10.5px]"
+              >
+                <div className="min-w-0">
+                  <p className="font-black text-[#0d254c] truncate">{item.title}</p>
+                  <p className="text-[10px] font-semibold text-amber-800 truncate">
+                    {item.reason || item.statusLabel}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {item.pendingReview && onApproveDecision && (
+                    <button
+                      type="button"
+                      onClick={() => onApproveDecision(item.pendingReview!)}
+                      className="rounded-lg bg-emerald-600 text-white px-2 py-1 text-[10px] font-black cursor-pointer"
+                    >
+                      اعتماد
+                    </button>
+                  )}
+                  {item.pendingReview && onDeleteDecision && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteDecision(item.pendingReview!)}
+                      className="rounded-lg bg-rose-100 text-rose-800 px-2 py-1 text-[10px] font-bold cursor-pointer"
+                    >
+                      حذف
+                    </button>
+                  )}
+                  {item.downloadUrl && item.downloadUrl !== '#' && (
+                    <a
+                      href={item.downloadUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-sky-700 p-1"
+                      title="فتح الملف"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 4. Clean Tree View: Subject -> Term -> File Type (1 compact row per book) */}
+      <div className="space-y-2">
+        {groups.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-4 text-center text-xs font-bold text-slate-500">
+            لا توجد كتب مطابقة لهذا التصنيف حالياً.
+          </div>
+        ) : (
+          groups.map((grp) => {
+            const isOpen = openSubjects[grp.subjectId] ?? true;
+            return (
+              <div
+                key={grp.subjectId}
+                className="rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleSubject(grp.subjectId)}
+                  className="w-full px-3 py-2 flex items-center justify-between gap-2 bg-slate-50 hover:bg-slate-100 text-right cursor-pointer"
+                >
+                  <span className="text-xs font-black text-[#0d254c]">{grp.subjectName}</span>
+                  <div className="flex items-center gap-2 text-[10px] font-bold">
+                    <span className="text-emerald-700">موجود {grp.counts.existing}</span>
+                    {grp.counts.ready > 0 && (
+                      <span className="text-emerald-800">جاهز {grp.counts.ready}</span>
+                    )}
+                    {grp.counts.missing > 0 && (
+                      <span className="text-rose-700">ناقص {grp.counts.missing}</span>
+                    )}
+                    {isOpen ? (
+                      <ChevronUp className="w-4 h-4 text-slate-500" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-slate-500" />
+                    )}
+                  </div>
+                </button>
+
+                {isOpen && (
+                  <div className="divide-y divide-slate-100 px-2.5 pb-2">
+                    {grp.terms.map((tm) => (
+                      <div key={tm.term} className="pt-2 space-y-1.5">
+                        <p className="text-[10.5px] font-black text-[#1c417a]">{tm.termLabel}</p>
+                        {tm.types.map((tp) => (
+                          <div key={tp.fileType} className="space-y-1">
+                            <p className="text-[10px] font-bold text-slate-500 pr-1">
+                              {tp.fileType} ({tp.items.length})
+                            </p>
+                            {tp.items.map((item) => {
+                              const liveIdxText = item.fileId ? indexingBooks[item.fileId] : undefined;
+                              const badgeClass =
+                                item.status === 'ready'
+                                  ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                                  : item.status === 'preparing'
+                                    ? 'text-sky-700 bg-sky-50 border-sky-200'
+                                    : item.status === 'needs_decision'
+                                      ? 'text-amber-800 bg-amber-50 border-amber-200'
+                                      : 'text-rose-700 bg-rose-50 border-rose-200';
+                              return (
+                                <div
+                                  key={item.key}
+                                  className="rounded-xl border border-slate-100 bg-slate-50/60 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10.5px]"
+                                  title={item.reason || item.statusLabel}
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                    {item.status === 'ready' && (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                    )}
+                                    <span className="font-bold text-[#0d254c] truncate">
+                                      {item.title}
+                                    </span>
+                                    <span className="shrink-0 text-[9.5px] text-slate-500">
+                                      {item.sizeLabel}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span
+                                      className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-black whitespace-nowrap ${badgeClass}`}
+                                    >
+                                      {liveIdxText || item.statusLabel}
+                                    </span>
+                                    {item.fileRecord &&
+                                      item.status !== 'missing_file' &&
+                                      item.status !== 'needs_decision' &&
+                                      (liveIdxText ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => onPauseIndexBook(item.fileRecord!.id)}
+                                          className="text-[9.5px] font-bold text-amber-800 cursor-pointer"
+                                        >
+                                          إيقاف
+                                        </button>
+                                      ) : item.status !== 'ready' ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => onStartIndexBook(item.fileRecord!)}
+                                          className="text-[9.5px] font-bold text-[#0d254c] underline cursor-pointer"
+                                        >
+                                          فهرسة
+                                        </button>
+                                      ) : null)}
+                                    {item.downloadUrl && item.downloadUrl !== '#' && (
+                                      <a
+                                        href={item.downloadUrl}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="text-[#057a55]"
+                                        title="فتح الملف"
+                                      >
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                    {item.fileRecord && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onDeleteFile(item.fileRecord!)}
+                                        className="text-rose-600 cursor-pointer"
+                                        title="حذف البطاقة"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+};

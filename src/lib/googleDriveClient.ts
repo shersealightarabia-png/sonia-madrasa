@@ -3,6 +3,7 @@ import {
   DriveQuotaInfo,
   EducationGrade,
   EducationStage,
+  SchoolDriveFileItem,
 } from '../types';
 import { clearDriveAccessToken } from './firebase';
 import {
@@ -795,3 +796,113 @@ export async function downloadDriveFileHeadSlice(
   }
   return await resp.blob();
 }
+
+/**
+ * Lists all real (non-trashed, non-folder, non-backup) library files in the school Google Drive
+ * account along with their resolved human-readable folder paths.
+ */
+export async function listSchoolLibraryDriveFiles(
+  token: string
+): Promise<SchoolDriveFileItem[]> {
+  const folderMap = new Map<string, { name: string; parentId?: string }>();
+  const rawFiles: Array<{
+    id: string;
+    name: string;
+    mimeType: string;
+    size?: string;
+    md5Checksum?: string;
+    parents?: string[];
+    webViewLink?: string;
+    webContentLink?: string;
+    createdTime?: string;
+  }> = [];
+
+  let pageToken = '';
+  for (let page = 0; page < 8; page += 1) {
+    const params = new URLSearchParams({
+      q: 'trashed = false',
+      fields:
+        'nextPageToken,files(id,name,mimeType,size,md5Checksum,parents,webViewLink,webContentLink,createdTime)',
+      pageSize: '200',
+      spaces: 'drive',
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+
+    const resp = await fetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!resp.ok) {
+      await handleDriveHttpError(resp, 'تعذر قراءة قائمة ملفات مكتبة Google Drive');
+    }
+
+    const data = (await resp.json()) as {
+      nextPageToken?: string;
+      files?: typeof rawFiles;
+    };
+
+    for (const f of data.files || []) {
+      if (!f?.id) continue;
+      if (f.mimeType === 'application/vnd.google-apps.folder') {
+        folderMap.set(f.id, {
+          name: f.name || '',
+          parentId: f.parents && f.parents[0] ? f.parents[0] : undefined,
+        });
+      } else {
+        rawFiles.push(f);
+      }
+    }
+
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+
+  const resolveFolderPath = (parents: string[] | undefined): string => {
+    if (!parents || parents.length === 0) return '';
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    let cur: string | undefined = parents[0];
+    while (cur && !seen.has(cur) && parts.length < 8) {
+      seen.add(cur);
+      const node = folderMap.get(cur);
+      if (!node) break;
+      if (node.name) parts.unshift(node.name);
+      cur = node.parentId;
+    }
+    return parts.join(' / ');
+  };
+
+  return rawFiles
+    .map((f) => {
+      const folderPath = resolveFolderPath(f.parents);
+      const sizeBytes = Number(f.size || 0);
+      return {
+        id: f.id,
+        name: f.name || 'ملف بدون اسم',
+        mimeType: f.mimeType || 'application/pdf',
+        sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+        sizeLabel: formatBytesArabic(sizeBytes),
+        md5Checksum: f.md5Checksum,
+        parents: f.parents || [],
+        folderPath,
+        webViewLink: f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`,
+        downloadUrl:
+          f.webContentLink || `https://drive.google.com/uc?export=download&id=${f.id}`,
+        createdTime: f.createdTime,
+      };
+    })
+    .filter((f) => {
+      // Skip JSON backups inside the backup folder or named sonia-library-backup
+      const lower = f.name.toLowerCase();
+      if (f.folderPath.includes(LIBRARY_BACKUP_FOLDER_NAME) && lower.endsWith('.json')) {
+        return false;
+      }
+      if (lower.startsWith('sonia-library-backup') && lower.endsWith('.json')) {
+        return false;
+      }
+      return true;
+    });
+}
+

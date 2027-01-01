@@ -719,3 +719,98 @@ export type ConductorPhase =
   | 'awaiting_assessment_answer'
   | 'awaiting_student_summary'
   | 'completed';
+
+// ===========================================================================
+// Unified Library Ledger & Autonomous Background Pipeline
+// ===========================================================================
+
+export type UnifiedEntryStatus = 'ready' | 'preparing' | 'needs_decision' | 'missing_file';
+
+export type UnifiedEntrySource =
+  | 'drive_and_card'
+  | 'drive_only'
+  | 'card_only'
+  | 'pending_review'
+  | 'manifest_only';
+
+export interface SchoolDriveFileItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  md5Checksum?: string;
+  parents: string[];
+  folderPath: string;
+  webViewLink: string;
+  downloadUrl: string;
+  createdTime?: string;
+}
+
+export interface UnifiedLibraryEntry {
+  key: string;
+  title: string;
+  grade: EducationGrade;
+  stage: EducationStage;
+  subjectId: SubjectId;
+  subjectName: string;
+  term: 'term1' | 'term2' | 'unknown';
+  fileType: CurriculumFileType;
+  series: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  status: UnifiedEntryStatus;
+  statusLabel: string;
+  reason?: string;
+  source: UnifiedEntrySource;
+  decisionKind?: 'azhari_only' | 'conflict' | 'other';
+  fileId?: string;
+  driveFileId?: string;
+  downloadUrl?: string;
+  indexedPagesCount: number;
+  totalPagesCount: number;
+  fileRecord?: CurriculumFileRecord;
+  pendingReview?: PendingReviewLibraryItem;
+  driveFile?: SchoolDriveFileItem;
+  duplicateCount: number;
+  priorityRank: number;
+}
+
+export interface UnifiedLibraryCounts {
+  total: number;
+  existing: number;
+  ready: number;
+  preparing: number;
+  needsDecision: number;
+  missing: number;
+  orphanDriveCount: number;
+  duplicateMergedCount: number;
+}
+
+export interface AutoPipelineFailure {
+  id: string;
+  title: string;
+  reason: string;
+  at: string;
+}
+
+export interface AutoPipelineNotice {
+  id: string;
+  text: string;
+  kind: 'ready' | 'found' | 'warn';
+  at: string;
+}
+
+export interface AutoPipelineState {
+  running: boolean;
+  stepIndex: number;
+  totalSteps: number;
+  stepLabel: string;
+  detail: string;
+  progressPercent: number;
+  failedItems: AutoPipelineFailure[];
+  notices: AutoPipelineNotice[];
+  lastRunAt: string;
+  lastReportSummary: string;
+  priorityBookId?: string;
+}
