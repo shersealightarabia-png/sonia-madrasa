@@ -1,6 +1,4 @@
 import express from 'express';
-import compression from 'compression';
-import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
@@ -19,13 +17,30 @@ const execFileAsync = promisify(execFile);
 
 dotenv.config();
 
+// Clean up leaking globals from preload hooks that break ESM packages like vite-plugin-pwa in Node 22
+if (typeof (globalThis as any).__dirname !== 'undefined') {
+  delete (globalThis as any).__dirname;
+}
+if (typeof (globalThis as any).__filename !== 'undefined') {
+  delete (globalThis as any).__filename;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(compression());
 app.use(express.json({ limit: '10mb' }));
-app.use(cors());
+
+// Native CORS middleware
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(200);
+  }
+  next();
+});
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '';
 const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
@@ -292,6 +307,9 @@ if (process.env.NODE_ENV === 'production') {
   // In development, let Vite handle frontend middleware
   const { createServer: createViteServer } = await import('vite');
   const vite = await createViteServer({
+    root: __dirname,
+    configFile: path.resolve(__dirname, 'vite.config.ts'),
+    configLoader: 'native',
     server: { middlewareMode: true },
     appType: 'spa',
   });
