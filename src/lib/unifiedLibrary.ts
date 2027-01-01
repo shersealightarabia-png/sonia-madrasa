@@ -117,6 +117,19 @@ function buildIndexingLabel(
       statusLabel: indexingBooks[file.id],
     };
   }
+  const missingCount = file.missingPagesCount ?? (file.missingPageNumbers?.length || 0);
+  if (file.indexStatus === 'partial' || (file.indexStatus === 'ready' && missingCount > 0)) {
+    const pages = file.indexedPagesCount || file.totalPagesCount || 0;
+    const numsPreview =
+      file.missingPageNumbers && file.missingPageNumbers.length > 0
+        ? ` (ص ${file.missingPageNumbers.slice(0, 6).join('، ')})`
+        : '';
+    return {
+      status: 'preparing',
+      statusLabel: `جاهز ناقص ${missingCount || 1} صفحة`,
+      reason: `تمت فهرسة ${pages} صفحة وتبقت صفحات تحتاج إعادة قراءة${numsPreview}`,
+    };
+  }
   if (file.indexStatus === 'ready') {
     const pages = file.indexedPagesCount || file.totalPagesCount || 0;
     return {
@@ -129,7 +142,12 @@ function buildIndexingLabel(
     const total = file.totalPagesCount || 0;
     return {
       status: 'preparing',
-      statusLabel: total > 0 ? `بيتفهرس: ص ${reached} من ${total}` : `بيتفهرس: ص ${reached}`,
+      statusLabel:
+        missingCount > 0
+          ? `بيتفهرس: ص ${reached}${total > 0 ? `/${total}` : ''} · ناقص ${missingCount}`
+          : total > 0
+            ? `بيتفهرس: ص ${reached} من ${total}`
+            : `بيتفهرس: ص ${reached}`,
       reason: file.indexError || undefined,
     };
   }
@@ -583,19 +601,24 @@ export function pickNextPriorityBooksToIndex(
   skippedIds: Set<string>,
   priorityBookId?: string
 ): CurriculumFileRecord[] {
-  const candidates = files.filter(
-    (f) =>
-      !skippedIds.has(f.id) &&
-      f.indexStatus !== 'ready' &&
-      !f.needsReview &&
-      (Boolean(f.driveFileId) || Boolean((f.contentText || '').trim().length > 20))
-  );
+  const candidates = files.filter((f) => {
+    if (skippedIds.has(f.id) || f.needsReview) return false;
+    if (!(Boolean(f.driveFileId) || Boolean((f.contentText || '').trim().length > 20))) return false;
+    const hasMissing = (f.missingPagesCount ?? (f.missingPageNumbers?.length || 0)) > 0;
+    return f.indexStatus !== 'ready' || hasMissing;
+  });
 
   return candidates.sort((a, b) => {
     if (priorityBookId) {
       if (a.id === priorityBookId && b.id !== priorityBookId) return -1;
       if (b.id === priorityBookId && a.id !== priorityBookId) return 1;
     }
+    // Prioritize books that only need missing pages re-read (quick win!)
+    const aMiss = (a.missingPagesCount ?? (a.missingPageNumbers?.length || 0)) > 0 && a.indexStatus === 'partial';
+    const bMiss = (b.missingPagesCount ?? (b.missingPageNumbers?.length || 0)) > 0 && b.indexStatus === 'partial';
+    if (aMiss && !bMiss) return -1;
+    if (bMiss && !aMiss) return 1;
+
     const rA = computePriorityRank(a.grade, a.term);
     const rB = computePriorityRank(b.grade, b.term);
     if (rA !== rB) return rA - rB;

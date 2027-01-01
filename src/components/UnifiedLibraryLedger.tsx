@@ -135,30 +135,43 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
           </div>
         </div>
         <p className="text-[10.5px] text-white/85 font-semibold truncate">{pipeline.detail}</p>
-        {pipeline.activeIndexProgress && (
-          <div className="rounded-xl bg-white/10 px-2.5 py-1.5 text-[10px] font-bold text-[#fbf0be] flex flex-wrap items-center justify-between gap-2">
-            <span className="truncate">
-              {pipeline.activeIndexProgress.stalled ? 'علقة مؤقتة: ' : ''}
-              {pipeline.activeIndexProgress.title} — ص{' '}
-              {pipeline.activeIndexProgress.currentPage}
-              {pipeline.activeIndexProgress.totalPages > 0
-                ? ` من ${pipeline.activeIndexProgress.totalPages}`
-                : ''}{' '}
-              ({pipeline.activeIndexProgress.stageLabel})
-            </span>
-            <span className="shrink-0 text-[#f5b82e]">
-              آخر تقدم: منذ{' '}
-              {Math.max(
-                0,
-                Math.round((Date.now() - pipeline.activeIndexProgress.lastProgressAt) / 1000)
-              )}{' '}
-              ث
-              {pipeline.activeIndexProgress.pagesPerMin > 0
-                ? ` · ${pipeline.activeIndexProgress.pagesPerMin.toFixed(1)} ص/د`
-                : ''}
-            </span>
-          </div>
-        )}
+        {pipeline.activeIndexProgress && (() => {
+          const ap = pipeline.activeIndexProgress;
+          const ageSec = Math.max(0, Math.round((Date.now() - ap.lastProgressAt) / 1000));
+          const etaLabel =
+            typeof ap.etaSeconds === 'number' && ap.etaSeconds > 0
+              ? ap.etaSeconds >= 60
+                ? `متبقي ~${Math.ceil(ap.etaSeconds / 60)} د`
+                : `متبقي ~${Math.max(1, Math.round(ap.etaSeconds))} ث`
+              : '';
+          return (
+            <div className="rounded-xl bg-white/10 px-2.5 py-1.5 text-[10px] font-bold text-[#fbf0be] space-y-0.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="truncate">
+                  {ap.stalled ? 'علقة مؤقتة: ' : ''}
+                  {ap.title} — ص {ap.currentPage}
+                  {ap.totalPages > 0 ? ` من ${ap.totalPages}` : ''} ({ap.stageLabel})
+                </span>
+                <span className="shrink-0 text-[#f5b82e]">
+                  آخر تقدم: منذ {ageSec} ث
+                  {ap.pagesPerMin > 0 ? ` · ${ap.pagesPerMin.toFixed(1)} ص/د` : ''}
+                  {etaLabel ? ` · ${etaLabel}` : ''}
+                </span>
+              </div>
+              {((ap.textLayerCount || 0) > 0 ||
+                (ap.ocrCount || 0) > 0 ||
+                (ap.missingCount || 0) > 0) && (
+                <div className="flex flex-wrap items-center gap-2 text-[9.5px] text-white/80">
+                  {(ap.textLayerCount || 0) > 0 && <span>نص مدمج: {ap.textLayerCount}</span>}
+                  {(ap.ocrCount || 0) > 0 && <span>OCR: {ap.ocrCount}</span>}
+                  {(ap.missingCount || 0) > 0 && (
+                    <span className="text-amber-300">صفحات ناقصة: {ap.missingCount}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {pipeline.running && (
           <div className="h-1 rounded-full bg-white/15 overflow-hidden">
             <div
@@ -424,7 +437,10 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
                                           onClick={() => onStartIndexBook(item.fileRecord!)}
                                           className="text-[9.5px] font-bold text-[#0d254c] underline cursor-pointer"
                                         >
-                                          فهرسة
+                                          {item.fileRecord.indexStatus === 'partial' ||
+                                          (item.fileRecord.missingPagesCount || 0) > 0
+                                            ? 'إعادة الناقص'
+                                            : 'فهرسة'}
                                         </button>
                                       ) : null)}
                                     {item.downloadUrl && item.downloadUrl !== '#' && (

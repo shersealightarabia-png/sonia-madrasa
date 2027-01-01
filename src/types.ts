@@ -144,6 +144,8 @@ export interface CurriculumFileRecord {
   indexLessons?: string[];
   indexError?: string;
   indexedAt?: string;
+  missingPageNumbers?: number[];
+  missingPagesCount?: number;
 }
 
 export interface PendingReviewLibraryItem {
@@ -642,7 +644,9 @@ export interface LessonResumeState {
 // Core School Repair: Full-Book Page-by-Page Indexing & Sonia-Led Lesson Flow
 // ===========================================================================
 
-export type BookIndexStatus = 'unindexed' | 'indexing' | 'paused' | 'ready' | 'error';
+export type BookIndexStatus = 'unindexed' | 'indexing' | 'paused' | 'partial' | 'ready' | 'error';
+
+export type PageExtractionMethod = 'text_layer' | 'ocr_gemini' | 'ocr_gemini_light' | 'missing';
 
 export interface BookPageQuestion {
   number: string;
@@ -662,6 +666,7 @@ export interface IndexedBookPage {
   bodyText: string;
   summaryPoints: string[];
   questions: BookPageQuestion[];
+  extractionMethod?: PageExtractionMethod;
   updatedAt?: string;
 }
 
@@ -812,6 +817,10 @@ export interface BookIndexLiveProgress {
   stageLabel: string;
   lastProgressAt: number;
   pagesPerMin: number;
+  etaSeconds?: number;
+  textLayerCount?: number;
+  ocrCount?: number;
+  missingCount?: number;
   stalled: boolean;
   retryCount: number;
   errorReason?: string;

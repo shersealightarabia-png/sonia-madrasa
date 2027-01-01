@@ -397,6 +397,8 @@ export async function requestIndexBookBatch(params: {
   subjectId: string;
   startPage: number;
   batchSize?: number;
+  targetPages?: number[];
+  lightMode?: boolean;
   lastLessonTitle?: string;
   lastUnitTitle?: string;
   timeoutMs?: number;
@@ -420,6 +422,8 @@ export async function requestIndexBookBatch(params: {
       answerHint: string;
       difficulty: 'easy' | 'medium' | 'hard';
     }>;
+    extractionMethod?: 'text_layer' | 'ocr_gemini' | 'ocr_gemini_light' | 'missing';
+    missing?: boolean;
     pageError?: string;
   }>;
   nextPage?: number;
@@ -427,15 +431,19 @@ export async function requestIndexBookBatch(params: {
   quotaExhausted?: boolean;
   authExpired?: boolean;
   timedOut?: boolean;
-  stage?: 'drive_download' | 'pdf_parse' | 'ocr' | 'gemini_quota' | 'timeout' | 'done' | 'network';
+  stage?: 'drive_download' | 'pdf_parse' | 'text_layer' | 'ocr' | 'gemini_quota' | 'timeout' | 'done' | 'network';
   durationMs?: number;
+  textLayerCount?: number;
+  ocrCount?: number;
+  failedCount?: number;
+  missingPages?: number[];
   lastLessonTitle?: string;
   lastUnitTitle?: string;
   error?: string;
 } | null> {
   const baseUrl = params.baseUrl || resolveBackendBaseUrl();
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), params.timeoutMs ?? 55_000);
+  const timer = window.setTimeout(() => controller.abort(), params.timeoutMs ?? 65_000);
   try {
     const res = await fetch(`${baseUrl}/api/owner/index-book-batch`, {
       method: 'POST',
@@ -451,7 +459,9 @@ export async function requestIndexBookBatch(params: {
         title: params.title,
         subjectId: params.subjectId,
         startPage: params.startPage,
-        batchSize: params.batchSize ?? 1,
+        batchSize: params.batchSize ?? 3,
+        ...(params.targetPages?.length ? { targetPages: params.targetPages } : {}),
+        ...(params.lightMode ? { lightMode: true } : {}),
         lastLessonTitle: params.lastLessonTitle || '',
         lastUnitTitle: params.lastUnitTitle || '',
       }),
@@ -473,7 +483,7 @@ export async function requestIndexBookBatch(params: {
       timedOut: isAbort,
       stage: isAbort ? 'timeout' : 'network',
       error: isAbort
-        ? 'انتهت مهلة انتظار الخادم للصفحة (55 ثانية) — قد يكون الخادم نائماً أو الملف كبير جداً.'
+        ? 'انتهت مهلة انتظار الخادم لدفعة الصفحات (65 ثانية) — قد يكون الخادم نائماً أو الملف كبير جداً.'
         : e?.message || 'تعذر الاتصال بالخادم أثناء الفهرسة.',
     };
   } finally {

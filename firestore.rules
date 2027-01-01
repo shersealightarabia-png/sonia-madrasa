@@ -226,6 +226,7 @@ service cloud.firestore {
           'driveFileId', 'driveFolderId', 'driveFolderPath', 'scopeTag', 'needsReview', 'reviewReason',
           'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath',
           'indexStatus', 'indexedPagesCount', 'totalPagesCount', 'indexLessons', 'indexError', 'indexedAt',
+          'missingPageNumbers', 'missingPagesCount',
           'ownerId', 'createdAt'
         ])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
@@ -255,12 +256,14 @@ service cloud.firestore {
         && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 40))
         && (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 1000))
         && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
-        && (!('indexStatus' in data) || data.indexStatus in ['unindexed', 'indexing', 'paused', 'ready', 'error'])
+        && (!('indexStatus' in data) || data.indexStatus in ['unindexed', 'indexing', 'paused', 'partial', 'ready', 'error'])
         && (!('indexedPagesCount' in data) || (data.indexedPagesCount is int && data.indexedPagesCount >= 0 && data.indexedPagesCount <= 5000))
         && (!('totalPagesCount' in data) || (data.totalPagesCount is int && data.totalPagesCount >= 0 && data.totalPagesCount <= 5000))
         && (!('indexLessons' in data) || (data.indexLessons is list && data.indexLessons.size() <= 160))
         && (!('indexError' in data) || (data.indexError is string && data.indexError.size() <= 500))
         && (!('indexedAt' in data) || (data.indexedAt is string && data.indexedAt.size() <= 60))
+        && (!('missingPageNumbers' in data) || (data.missingPageNumbers is list && data.missingPageNumbers.size() <= 500))
+        && (!('missingPagesCount' in data) || (data.missingPagesCount is int && data.missingPagesCount >= 0 && data.missingPagesCount <= 5000))
         && data.createdAt is timestamp;
     }
 
@@ -758,7 +761,8 @@ service cloud.firestore {
           'pageRange', 'fileType', 'series', 'year', 'confidence', 'fileHash', 'fileSizeBytes',
           'driveFileId', 'driveFolderId', 'driveFolderPath', 'scopeTag', 'needsReview', 'reviewReason',
           'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath',
-          'indexStatus', 'indexedPagesCount', 'totalPagesCount', 'indexLessons', 'indexError', 'indexedAt'
+          'indexStatus', 'indexedPagesCount', 'totalPagesCount', 'indexLessons', 'indexError', 'indexedAt',
+          'missingPageNumbers', 'missingPagesCount'
         ]);
       allow delete: if isValidId(fileId) && isAdmin();
 
@@ -775,7 +779,7 @@ service cloud.firestore {
           && incoming().keys().hasOnly([
             'fileId', 'filePageNumber', 'printedPageNumber', 'unitTitle',
             'lessonTitle', 'isCoverOrToc', 'bodyText', 'summaryPoints',
-            'questions', 'ownerId', 'updatedAt'
+            'questions', 'extractionMethod', 'ownerId', 'updatedAt'
           ])
           && incoming().fileId == fileId
           && incoming().ownerId == request.auth.uid
@@ -787,6 +791,7 @@ service cloud.firestore {
           && incoming().bodyText is string && incoming().bodyText.size() <= 12000
           && incoming().summaryPoints is list && incoming().summaryPoints.size() <= 20
           && incoming().questions is list && incoming().questions.size() <= 30
+          && (!('extractionMethod' in incoming()) || incoming().extractionMethod in ['text_layer', 'ocr_gemini', 'ocr_gemini_light', 'missing'])
           && incoming().updatedAt == request.time;
         allow delete: if isValidId(fileId) && isValidId(pageId) && isAdmin();
       }

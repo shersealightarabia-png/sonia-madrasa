@@ -260,6 +260,7 @@ export default function App() {
   );
   const autoPipelineRunningRef = React.useRef(false);
   const autoPipelineSkippedIdsRef = React.useRef<Set<string>>(new Set());
+  const autoPipelineMissingScanDoneRef = React.useRef<Set<string>>(new Set());
   const priorityBookIdRef = React.useRef<string | undefined>(undefined);
   const autoPipelineLastScanRef = React.useRef<number>(0);
   const autoPipelineTriggeredForOfficeRef = React.useRef(false);
@@ -941,6 +942,17 @@ export default function App() {
               indexLessons: Array.isArray(f.indexLessons) ? f.indexLessons : [],
               indexError: f.indexError || '',
               indexedAt: f.indexedAt || '',
+              missingPageNumbers: Array.isArray(f.missingPageNumbers)
+                ? f.missingPageNumbers
+                    .map((n: any) => Math.round(Number(n)))
+                    .filter((n: number) => Number.isFinite(n) && n >= 1 && n <= 5000)
+                : [],
+              missingPagesCount:
+                typeof f.missingPagesCount === 'number'
+                  ? f.missingPagesCount
+                  : Array.isArray(f.missingPageNumbers)
+                    ? f.missingPageNumbers.length
+                    : 0,
             });
           });
           setCurriculumFiles(list);
@@ -4401,18 +4413,20 @@ export default function App() {
             return 'تنزيل الملف من Drive';
           case 'pdf_parse':
             return 'قراءة PDF على الخادم';
+          case 'text_layer':
+            return 'نص PDF مدمج';
           case 'ocr':
-            return 'OCR عبر Gemini';
+            return 'OCR ذكي';
           case 'gemini_quota':
             return 'حد Gemini';
           case 'timeout':
-            return 'مهلة الخادم (60 ث)';
+            return 'مهلة الخادم (65 ث)';
           case 'network':
             return 'اتصال الخادم';
           case 'firestore':
             return 'حفظ في Firestore';
           default:
-            return 'قراءة الصفحة (Drive/PDF/OCR)';
+            return 'قراءة متوازية (نص مدمج / OCR)';
         }
       };
 
@@ -4506,8 +4520,18 @@ export default function App() {
         }
 
         const idToken = await firebaseUser.getIdToken();
+        const existingMissing = Array.isArray(file.missingPageNumbers)
+          ? file.missingPageNumbers.filter((n) => Number.isFinite(n) && n >= 1)
+          : [];
+        const retryOnlyMode =
+          existingMissing.length > 0 &&
+          (file.indexStatus === 'partial' ||
+            (file.indexStatus === 'ready' && existingMissing.length > 0));
+
         let nextPage =
-          file.indexStatus === 'ready' ? 1 : Math.max(1, (file.indexedPagesCount || 0) + 1);
+          file.indexStatus === 'ready' && !retryOnlyMode
+            ? 1
+            : Math.max(1, (file.indexedPagesCount || 0) + 1);
         let totalPages = file.totalPagesCount || 0;
         let lastLessonTitle =
           file.indexLessons && file.indexLessons.length > 0
@@ -4515,12 +4539,28 @@ export default function App() {
             : '';
         let lastUnitTitle = '';
         const lessonsSet = new Set<string>(file.indexLessons || []);
+        const missingPagesSet = new Set<number>(existingMissing);
 
         const bookStartAt = Date.now();
         let pagesDoneInRun = 0;
+        let textLayerTotal = 0;
+        let ocrTotal = 0;
         let lastProgressAt = Date.now();
-        const pageRetries = new Map<number, number>();
-        let skippedPagesInBook = 0;
+        const batchRetries = new Map<string, number>();
+
+        const computeMetrics = (currentPage: number) => {
+          const elapsedMin = Math.max(0.05, (Date.now() - bookStartAt) / 60_000);
+          const pagesPerMin = pagesDoneInRun > 0 ? pagesDoneInRun / elapsedMin : 0;
+          const remaining =
+            retryOnlyMode
+              ? missingPagesSet.size
+              : totalPages > 0
+                ? Math.max(0, totalPages - Math.max(0, currentPage - 1)) + missingPagesSet.size
+                : 0;
+          const etaSeconds =
+            pagesPerMin > 0 && remaining > 0 ? (remaining / pagesPerMin) * 60 : undefined;
+          return { pagesPerMin, etaSeconds };
+        };
 
         const emitLiveProgress = (opts: {
           page: number;
@@ -4529,19 +4569,19 @@ export default function App() {
           retryCount?: number;
           errorReason?: string;
         }) => {
-          const elapsedMin = Math.max(0.05, (Date.now() - bookStartAt) / 60_000);
-          const pagesPerMin = pagesDoneInRun > 0 ? pagesDoneInRun / elapsedMin : 0;
+          const { pagesPerMin, etaSeconds } = computeMetrics(opts.page);
+          const missTxt = missingPagesSet.size > 0 ? ` · ناقص ${missingPagesSet.size}` : '';
           setIndexingBooks((prev) => ({
             ...prev,
             [file.id]: `${opts.stalled ? 'علقة: ' : ''}ص ${opts.page}${
               totalPages > 0 ? ` من ${totalPages}` : ''
-            } (${opts.stageLabel})`,
+            } (${opts.stageLabel}${missTxt})`,
           }));
           setAutoPipeline((prev) => ({
             ...prev,
             detail: `${file.title} — ص ${opts.page}${
               totalPages > 0 ? ` من ${totalPages}` : ''
-            } (${opts.stageLabel})`,
+            } (${opts.stageLabel}${missTxt})`,
             activeIndexProgress: {
               fileId: file.id,
               title: file.title,
@@ -4550,6 +4590,10 @@ export default function App() {
               stageLabel: opts.stageLabel,
               lastProgressAt,
               pagesPerMin,
+              etaSeconds,
+              textLayerCount: textLayerTotal,
+              ocrCount: ocrTotal,
+              missingCount: missingPagesSet.size,
               stalled: Boolean(opts.stalled),
               retryCount: opts.retryCount || 0,
               errorReason: opts.errorReason || '',
@@ -4557,9 +4601,190 @@ export default function App() {
           }));
         };
 
-        if (nextPage > 1) {
-          pushIdxNotice(`تم استئناف فهرسة «${file.title}» تلقائياً من صفحة ${nextPage}`, 'found');
-        }
+        const saveBatchPages = async (
+          pages: Array<{
+            filePageNumber: number;
+            printedPageNumber: string;
+            unitTitle: string;
+            lessonTitle: string;
+            isCoverOrToc: boolean;
+            bodyText: string;
+            summaryPoints: string[];
+            questions: Array<{
+              number: string;
+              text: string;
+              options: string[];
+              answerHint: string;
+              difficulty: 'easy' | 'medium' | 'hard';
+            }>;
+            extractionMethod?: 'text_layer' | 'ocr_gemini' | 'ocr_gemini_light' | 'missing';
+            missing?: boolean;
+            pageError?: string;
+          }>
+        ): Promise<string | null> => {
+          for (const p of pages) {
+            const pageNum = Math.max(1, Math.min(5000, Math.round(p.filePageNumber)));
+            const safeQuestions = (p.questions || []).slice(0, 30).map((q) => ({
+              number: String(q.number || '1').slice(0, 20),
+              text: String(q.text || '').slice(0, 1200),
+              options: (q.options || []).slice(0, 6).map((o) => String(o).slice(0, 250)),
+              answerHint: String(q.answerHint || '').slice(0, 400),
+              difficulty:
+                q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
+            }));
+            const safeLesson = String(p.lessonTitle || '').slice(0, 200);
+            const bodyStr = String(p.bodyText || '').slice(0, 12000);
+            const isActuallyMissing =
+              Boolean(p.missing) ||
+              p.extractionMethod === 'missing' ||
+              (!p.isCoverOrToc && bodyStr.trim().length < 10 && safeQuestions.length === 0);
+
+            if (!p.isCoverOrToc && safeLesson && safeLesson !== 'unknown') {
+              lessonsSet.add(safeLesson);
+            }
+            if (p.extractionMethod === 'text_layer') textLayerTotal += 1;
+            else if (
+              p.extractionMethod === 'ocr_gemini' ||
+              p.extractionMethod === 'ocr_gemini_light'
+            ) {
+              ocrTotal += 1;
+            }
+
+            if (isActuallyMissing) {
+              missingPagesSet.add(pageNum);
+              if (p.pageError) {
+                pushIdxFailure(
+                  `${file.id}_p${pageNum}`,
+                  `${file.title} (ص ${pageNum})`,
+                  `ناقص قراءة: ${p.pageError}`
+                );
+              }
+            } else {
+              missingPagesSet.delete(pageNum);
+            }
+
+            try {
+              await setDoc(doc(db, 'curriculum_files', file.id, 'pages', `p_${pageNum}`), {
+                fileId: file.id,
+                filePageNumber: pageNum,
+                printedPageNumber: String(p.printedPageNumber || 'unknown').slice(0, 24),
+                unitTitle: String(p.unitTitle || '').slice(0, 180),
+                lessonTitle: safeLesson,
+                isCoverOrToc: Boolean(p.isCoverOrToc),
+                bodyText: bodyStr,
+                summaryPoints: (p.summaryPoints || [])
+                  .slice(0, 20)
+                  .map((s) => String(s).slice(0, 320)),
+                questions: safeQuestions,
+                extractionMethod: p.extractionMethod || (isActuallyMissing ? 'missing' : 'ocr_gemini'),
+                ownerId: firebaseUser.uid,
+                updatedAt: serverTimestamp(),
+              });
+              pagesDoneInRun += 1;
+              lastProgressAt = Date.now();
+            } catch (saveErr: any) {
+              return `حفظ في Firestore: ${String(
+                saveErr?.message || saveErr?.code || 'تعذر حفظ الصفحة'
+              )}`;
+            }
+          }
+          return null;
+        };
+
+        const runMissingRetryPass = async (
+          targetList: number[],
+          labelPrefix: string
+        ): Promise<{ paused?: boolean; authOrQuotaErr?: string }> => {
+          const sorted = Array.from(new Set(targetList)).sort((a, b) => a - b);
+          for (let i = 0; i < sorted.length; i += 2) {
+            if (indexPauseSetRef.current.has(file.id)) return { paused: true };
+            const chunk = sorted.slice(i, i + 2);
+            emitLiveProgress({
+              page: chunk[0],
+              stageLabel: `${labelPrefix} (ص ${chunk.join('، ')})`,
+              retryCount: 1,
+            });
+            const rResp = await requestIndexBookBatch({
+              idToken,
+              driveAccessToken: driveToken!,
+              fileId: file.id,
+              driveFileId: file.driveFileId!,
+              title: file.title,
+              subjectId: file.subjectId,
+              startPage: chunk[0],
+              batchSize: chunk.length,
+              targetPages: chunk,
+              lightMode: true,
+              lastLessonTitle,
+              lastUnitTitle,
+              timeoutMs: 65_000,
+            });
+            if (!rResp || (!rResp.ok && !rResp.pages?.length)) {
+              if (rResp?.quotaExhausted || rResp?.authExpired) {
+                return {
+                  paused: true,
+                  authOrQuotaErr: `${mapIndexStageLabel(rResp.stage)}: ${rResp.error || 'توقفت إعادة القراءة مؤقتاً.'}`,
+                };
+              }
+              continue;
+            }
+            if (typeof rResp.totalPages === 'number' && rResp.totalPages > 0) {
+              totalPages = Math.min(5000, Math.round(rResp.totalPages));
+            }
+            const saveErr = await saveBatchPages(rResp.pages || []);
+            if (saveErr) {
+              pushIdxFailure(file.id, file.title, saveErr);
+              return { paused: true, authOrQuotaErr: saveErr };
+            }
+            if (rResp.quotaExhausted || rResp.authExpired) {
+              return {
+                paused: true,
+                authOrQuotaErr: `${mapIndexStageLabel(rResp.stage)}: ${rResp.error || 'توقفت إعادة القراءة مؤقتاً.'}`,
+              };
+            }
+          }
+          return {};
+        };
+
+        const finalizeBookStatus = async (reachedPages: number) => {
+          const nowIso = new Date().toISOString();
+          const finalTotal = totalPages > 0 ? totalPages : reachedPages;
+          const missingArr = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
+          const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+          const finalStatus = missingArr.length > 0 ? 'partial' : 'ready';
+          const errNote =
+            missingArr.length > 0
+              ? `جاهز ناقص ${missingArr.length} صفحة (ص ${missingArr.slice(0, 12).join('، ')})`
+              : '';
+          patchLocalFile({
+            indexStatus: finalStatus,
+            indexedPagesCount: finalTotal,
+            totalPagesCount: finalTotal,
+            indexLessons: lessonsArr,
+            missingPageNumbers: missingArr,
+            missingPagesCount: missingArr.length,
+            indexError: errNote,
+            indexedAt: nowIso,
+          });
+          await updateDoc(doc(db, 'curriculum_files', file.id), {
+            indexStatus: finalStatus,
+            indexedPagesCount: finalTotal,
+            totalPagesCount: finalTotal,
+            indexLessons: lessonsArr,
+            missingPageNumbers: missingArr,
+            missingPagesCount: missingArr.length,
+            indexError: errNote,
+            indexedAt: nowIso,
+          }).catch(() => {});
+          if (missingArr.length > 0) {
+            pushIdxNotice(
+              `«${file.title}» جاهز ناقص ${missingArr.length} صفحة — سيتم إعادة قراءتها تلقائياً`,
+              'warn'
+            );
+          } else {
+            pushIdxNotice(`«${file.title}» جاهز لسونيا بالكامل ✓`, 'ready');
+          }
+        };
 
         patchLocalFile({ indexStatus: 'indexing', indexError: '' });
         await updateDoc(doc(db, 'curriculum_files', file.id), {
@@ -4567,33 +4792,74 @@ export default function App() {
           indexError: '',
         }).catch(() => {});
 
+        // Fast targeted mode: if book already finished main pass and ONLY has missing/skipped pages, retry ONLY those!
+        if (retryOnlyMode) {
+          pushIdxNotice(
+            `إعادة قراءة ${existingMissing.length} صفحة ناقصة في «${file.title}» (بدون إعادة الكتاب كله)`,
+            'found'
+          );
+          const retryOutcome = await runMissingRetryPass(existingMissing, 'إعادة قراءة الناقص');
+          if (retryOutcome.paused) {
+            const missingArr = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
+            const st = retryOutcome.authOrQuotaErr ? 'paused' : 'partial';
+            patchLocalFile({
+              indexStatus: st,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
+              indexError: retryOutcome.authOrQuotaErr || '',
+            });
+            await updateDoc(doc(db, 'curriculum_files', file.id), {
+              indexStatus: st,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
+              indexError: retryOutcome.authOrQuotaErr || '',
+            }).catch(() => {});
+          } else {
+            await finalizeBookStatus(file.indexedPagesCount || totalPages);
+          }
+          return;
+        }
+
+        if (nextPage > 1) {
+          pushIdxNotice(`تم استئناف فهرسة «${file.title}» تلقائياً من صفحة ${nextPage}`, 'found');
+        }
+
+        // Main pass: bounded parallel batches (batchSize: 3; server extracts text layer first & runs OCR max 2 parallel)
         while (true) {
           if (indexPauseSetRef.current.has(file.id)) {
             const reached = Math.max(0, nextPage - 1);
             const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+            const missingArr = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
             patchLocalFile({
               indexStatus: 'paused',
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
             });
             await updateDoc(doc(db, 'curriculum_files', file.id), {
               indexStatus: 'paused',
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
             }).catch(() => {});
             break;
           }
 
-          const currentRetry = pageRetries.get(nextPage) || 0;
+          const batchKey = `b_${nextPage}`;
+          const currentRetry = batchRetries.get(batchKey) || 0;
           emitLiveProgress({
             page: nextPage,
-            stageLabel: currentRetry > 0 ? 'إعادة محاولة قراءة الصفحة' : 'قراءة الصفحة (Drive/PDF/OCR)',
+            stageLabel:
+              currentRetry > 0
+                ? 'إعادة محاولة الدفعة بإعدادات أخف'
+                : 'قراءة متوازية (نص مدمج / OCR)',
             retryCount: currentRetry,
           });
 
-          // 60-second client stall watchdog around single-page request
           const resp = await requestIndexBookBatch({
             idToken,
             driveAccessToken: driveToken,
@@ -4602,10 +4868,11 @@ export default function App() {
             title: file.title,
             subjectId: file.subjectId,
             startPage: nextPage,
-            batchSize: 1,
+            batchSize: currentRetry > 0 ? 1 : 3,
+            lightMode: currentRetry > 0,
             lastLessonTitle,
             lastUnitTitle,
-            timeoutMs: 55_000,
+            timeoutMs: 65_000,
           });
 
           if (!resp || (!resp.ok && !resp.pages?.length)) {
@@ -4613,17 +4880,19 @@ export default function App() {
             const lessonsArr = Array.from(lessonsSet).slice(0, 160);
             const stageLabel = mapIndexStageLabel(resp?.stage);
             const rawErr = (
-              resp?.error || 'توقفت الفهرسة عند هذه الصفحة بدون رد واضح من الخادم.'
+              resp?.error || 'توقفت الفهرسة عند هذه الدفعة بدون رد واضح من الخادم.'
             ).slice(0, 360);
             const fullErr = `${stageLabel}: ${rawErr}`;
 
-            // Quota or Drive auth expiry: pause immediately without skipping
             if (resp?.quotaExhausted || resp?.authExpired) {
+              const missingArr = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
               patchLocalFile({
                 indexStatus: 'paused',
                 indexedPagesCount: reached,
                 totalPagesCount: totalPages,
                 indexLessons: lessonsArr,
+                missingPageNumbers: missingArr,
+                missingPagesCount: missingArr.length,
                 indexError: fullErr,
               });
               await updateDoc(doc(db, 'curriculum_files', file.id), {
@@ -4631,15 +4900,17 @@ export default function App() {
                 indexedPagesCount: reached,
                 totalPagesCount: totalPages,
                 indexLessons: lessonsArr,
+                missingPageNumbers: missingArr,
+                missingPagesCount: missingArr.length,
                 indexError: fullErr,
               }).catch(() => {});
               pushIdxFailure(file.id, file.title, fullErr);
               break;
             }
 
-            // Retry SAME page once on stall/timeout/transient failure
+            // Retry once with lighter single-page settings instead of dropping!
             if (currentRetry < 1) {
-              pageRetries.set(nextPage, currentRetry + 1);
+              batchRetries.set(batchKey, currentRetry + 1);
               emitLiveProgress({
                 page: nextPage,
                 stageLabel,
@@ -4647,28 +4918,32 @@ export default function App() {
                 retryCount: currentRetry + 1,
                 errorReason: fullErr,
               });
-              pushIdxNotice(`علقة في «${file.title}» ص ${nextPage} (${stageLabel}) — إعادة محاولة واحدة`, 'warn');
+              pushIdxNotice(`إعادة قراءة ص ${nextPage} بإعدادات أخف (${stageLabel})`, 'warn');
               await new Promise((r) => window.setTimeout(r, 1500));
               continue;
             }
 
-            // Retry also failed: record Arabic reason and skip page (or book if unknown total / too many skips)
+            // Still failed: record page as missing so end-of-book retry pass re-tries it — never drop silently!
+            missingPagesSet.add(nextPage);
             pushIdxFailure(`${file.id}_p${nextPage}`, `${file.title} (ص ${nextPage})`, fullErr);
-            skippedPagesInBook += 1;
-            const canSkipPage =
-              totalPages > 0 && nextPage < totalPages && skippedPagesInBook <= 5;
-            if (canSkipPage) {
-              pushIdxNotice(`تم تخطي ص ${nextPage} في «${file.title}» والانتقال للصفحة التالية`, 'warn');
+            if (totalPages > 0 && nextPage < totalPages) {
+              pushIdxNotice(
+                `تأجيل ص ${nextPage} في «${file.title}» لنهاية الكتاب لإعادة قراءتها`,
+                'warn'
+              );
               nextPage += 1;
               lastProgressAt = Date.now();
               continue;
             }
 
+            const missingArr = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
             patchLocalFile({
               indexStatus: 'error',
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
               indexError: fullErr,
             });
             await updateDoc(doc(db, 'curriculum_files', file.id), {
@@ -4676,6 +4951,8 @@ export default function App() {
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
               indexError: fullErr,
             }).catch(() => {});
             pushIdxFailure(file.id, file.title, fullErr);
@@ -4688,63 +4965,26 @@ export default function App() {
           if (resp.lastLessonTitle) lastLessonTitle = resp.lastLessonTitle;
           if (resp.lastUnitTitle) lastUnitTitle = resp.lastUnitTitle;
 
-          emitLiveProgress({ page: nextPage, stageLabel: 'حفظ في Firestore' });
-          let firestoreSaveError: string | null = null;
-          for (const p of resp.pages || []) {
-            const pageNum = Math.max(1, Math.min(5000, Math.round(p.filePageNumber)));
-            const safeQuestions = (p.questions || []).slice(0, 30).map((q) => ({
-              number: String(q.number || '1').slice(0, 20),
-              text: String(q.text || '').slice(0, 1200),
-              options: (q.options || []).slice(0, 6).map((o) => String(o).slice(0, 250)),
-              answerHint: String(q.answerHint || '').slice(0, 400),
-              difficulty:
-                q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
-            }));
-            const safeLesson = String(p.lessonTitle || '').slice(0, 200);
-            if (!p.isCoverOrToc && safeLesson && safeLesson !== 'unknown') {
-              lessonsSet.add(safeLesson);
-            }
-            if (p.pageError) {
-              pushIdxFailure(
-                `${file.id}_p${pageNum}`,
-                `${file.title} (ص ${pageNum})`,
-                `OCR/قراءة: ${p.pageError}`
-              );
-            }
-            try {
-              await setDoc(doc(db, 'curriculum_files', file.id, 'pages', `p_${pageNum}`), {
-                fileId: file.id,
-                filePageNumber: pageNum,
-                printedPageNumber: String(p.printedPageNumber || 'unknown').slice(0, 24),
-                unitTitle: String(p.unitTitle || '').slice(0, 180),
-                lessonTitle: safeLesson,
-                isCoverOrToc: Boolean(p.isCoverOrToc),
-                bodyText: String(p.bodyText || '').slice(0, 12000),
-                summaryPoints: (p.summaryPoints || [])
-                  .slice(0, 20)
-                  .map((s) => String(s).slice(0, 320)),
-                questions: safeQuestions,
-                ownerId: firebaseUser.uid,
-                updatedAt: serverTimestamp(),
-              });
-              pagesDoneInRun += 1;
-              lastProgressAt = Date.now();
-            } catch (saveErr: any) {
-              firestoreSaveError = `حفظ في Firestore: ${String(
-                saveErr?.message || saveErr?.code || 'تعذر حفظ الصفحة'
-              )}`;
-              break;
-            }
-          }
+          emitLiveProgress({
+            page: nextPage,
+            stageLabel:
+              (resp.textLayerCount || 0) > 0 && (resp.ocrCount || 0) === 0
+                ? 'حفظ نص PDF مدمج في Firestore'
+                : 'حفظ الدفعة في Firestore',
+          });
+          const firestoreSaveError = await saveBatchPages(resp.pages || []);
 
           if (firestoreSaveError) {
             const reached = Math.max(0, nextPage - 1);
             const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+            const missingArr = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
             patchLocalFile({
               indexStatus: 'error',
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
               indexError: firestoreSaveError,
             });
             await updateDoc(doc(db, 'curriculum_files', file.id), {
@@ -4752,6 +4992,8 @@ export default function App() {
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArr,
+              missingPagesCount: missingArr.length,
               indexError: firestoreSaveError,
             }).catch(() => {});
             pushIdxFailure(file.id, file.title, firestoreSaveError);
@@ -4763,6 +5005,7 @@ export default function App() {
             typeof resp.nextPage === 'number' ? resp.nextPage - 1 : nextPage
           );
           const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+          const missingArrNow = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
 
           if (resp.quotaExhausted || resp.authExpired) {
             const stageLabel = mapIndexStageLabel(
@@ -4779,6 +5022,8 @@ export default function App() {
               indexedPagesCount: newReached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArrNow,
+              missingPagesCount: missingArrNow.length,
               indexError: errMsg,
             });
             await updateDoc(doc(db, 'curriculum_files', file.id), {
@@ -4786,6 +5031,8 @@ export default function App() {
               indexedPagesCount: newReached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
+              missingPageNumbers: missingArrNow,
+              missingPagesCount: missingArrNow.length,
               indexError: errMsg,
             }).catch(() => {});
             pushIdxFailure(file.id, file.title, errMsg);
@@ -4793,24 +5040,40 @@ export default function App() {
           }
 
           if (resp.done) {
-            const nowIso = new Date().toISOString();
-            const finalCount = totalPages > 0 ? totalPages : newReached;
-            patchLocalFile({
-              indexStatus: 'ready',
-              indexedPagesCount: finalCount,
-              totalPagesCount: finalCount,
-              indexLessons: lessonsArr,
-              indexError: '',
-              indexedAt: nowIso,
-            });
-            await updateDoc(doc(db, 'curriculum_files', file.id), {
-              indexStatus: 'ready',
-              indexedPagesCount: finalCount,
-              totalPagesCount: finalCount,
-              indexLessons: lessonsArr,
-              indexError: '',
-              indexedAt: nowIso,
-            }).catch(() => {});
+            // End-of-book retry pass for ANY pages that failed/timed out during the main pass
+            if (missingPagesSet.size > 0) {
+              pushIdxNotice(
+                `العودة لإعادة قراءة ${missingPagesSet.size} صفحة ناقصة في نهاية «${file.title}»`,
+                'warn'
+              );
+              const retryOutcome = await runMissingRetryPass(
+                Array.from(missingPagesSet),
+                'إعادة محاولة آخر الكتاب'
+              );
+              if (retryOutcome.authOrQuotaErr) {
+                const remArr = Array.from(missingPagesSet).sort((a, b) => a - b).slice(0, 500);
+                patchLocalFile({
+                  indexStatus: 'paused',
+                  indexedPagesCount: totalPages > 0 ? totalPages : newReached,
+                  totalPagesCount: totalPages > 0 ? totalPages : newReached,
+                  indexLessons: lessonsArr,
+                  missingPageNumbers: remArr,
+                  missingPagesCount: remArr.length,
+                  indexError: retryOutcome.authOrQuotaErr,
+                });
+                await updateDoc(doc(db, 'curriculum_files', file.id), {
+                  indexStatus: 'paused',
+                  indexedPagesCount: totalPages > 0 ? totalPages : newReached,
+                  totalPagesCount: totalPages > 0 ? totalPages : newReached,
+                  indexLessons: lessonsArr,
+                  missingPageNumbers: remArr,
+                  missingPagesCount: remArr.length,
+                  indexError: retryOutcome.authOrQuotaErr,
+                }).catch(() => {});
+                break;
+              }
+            }
+            await finalizeBookStatus(newReached);
             break;
           }
 
@@ -4819,16 +5082,24 @@ export default function App() {
             indexedPagesCount: newReached,
             totalPagesCount: totalPages,
             indexLessons: lessonsArr,
+            missingPageNumbers: missingArrNow,
+            missingPagesCount: missingArrNow.length,
           });
           await updateDoc(doc(db, 'curriculum_files', file.id), {
             indexStatus: 'indexing',
             indexedPagesCount: newReached,
             totalPagesCount: totalPages,
             indexLessons: lessonsArr,
+            missingPageNumbers: missingArrNow,
+            missingPagesCount: missingArrNow.length,
           }).catch(() => {});
 
-          nextPage = typeof resp.nextPage === 'number' ? resp.nextPage : nextPage + 1;
-          emitLiveProgress({ page: nextPage, stageLabel: 'تم حفظ الصفحة السابقة' });
+          nextPage = typeof resp.nextPage === 'number' ? resp.nextPage : nextPage + (resp.pages?.length || 1);
+          emitLiveProgress({
+            page: nextPage,
+            stageLabel:
+              resp.stage === 'text_layer' ? 'نص مدمج سريع' : 'تم حفظ الدفعة السابقة',
+          });
         }
       } catch (err: any) {
         const errMsg = `خطأ فهرسة: ${String(err?.message || 'حدث خطأ أثناء فهرسة الكتاب.').slice(0, 440)}`;
@@ -5218,13 +5489,84 @@ export default function App() {
           }
         }
 
-        // Stage 5: Priority page-by-page indexing (requested book -> Prep 2 Term 1 -> rest)
+        // Stage 5: Discover any empty/skipped pages in previously indexed books & auto-reread them WITHOUT re-indexing the whole book
         updatePipeline({
           stepIndex: 5,
           stepLabel: 'فهرسة صفحة صفحة بالأولوية',
-          detail: 'ترتيب الكتب: المطلوب الآن ثم تانية إعدادي الترم الأول...',
+          detail: 'فحص الصفحات المتعدية سابقاً وترتيب الكتب بالأولوية...',
           progressPercent: 68,
         });
+        if (schoolDriveVerified) {
+          const toScanOld = curriculumFilesRef.current
+            .filter(
+              (f) =>
+                Boolean(f.driveFileId) &&
+                !f.needsReview &&
+                (f.indexedPagesCount || 0) > 0 &&
+                !autoPipelineMissingScanDoneRef.current.has(f.id)
+            )
+            .slice(0, 4);
+          for (const rec of toScanOld) {
+            autoPipelineMissingScanDoneRef.current.add(rec.id);
+            try {
+              const pSnap = await getDocs(collection(db, 'curriculum_files', rec.id, 'pages'));
+              const discoveredEmpty: number[] = [];
+              pSnap.forEach((pd) => {
+                const p = pd.data();
+                const pNum = Math.round(Number(p.filePageNumber || 0));
+                const body = String(p.bodyText || '').trim();
+                const qs = Array.isArray(p.questions) ? p.questions : [];
+                if (
+                  pNum >= 1 &&
+                  !p.isCoverOrToc &&
+                  (p.extractionMethod === 'missing' || (body.length < 10 && qs.length === 0))
+                ) {
+                  discoveredEmpty.push(pNum);
+                }
+              });
+              if (discoveredEmpty.length > 0) {
+                const mergedMissing = Array.from(
+                  new Set([...(rec.missingPageNumbers || []), ...discoveredEmpty])
+                )
+                  .sort((a, b) => a - b)
+                  .slice(0, 500);
+                const updStatus =
+                  rec.indexStatus === 'ready' ? ('partial' as const) : rec.indexStatus || 'partial';
+                const errTxt = `جاهز ناقص ${mergedMissing.length} صفحة (ص ${mergedMissing
+                  .slice(0, 12)
+                  .join('، ')})`;
+                await updateDoc(doc(db, 'curriculum_files', rec.id), {
+                  indexStatus: updStatus,
+                  missingPageNumbers: mergedMissing,
+                  missingPagesCount: mergedMissing.length,
+                  indexError: errTxt,
+                }).catch(() => {});
+                setCurriculumFiles((prev) => {
+                  const updated = prev.map((x) =>
+                    x.id === rec.id
+                      ? {
+                          ...x,
+                          indexStatus: updStatus,
+                          missingPageNumbers: mergedMissing,
+                          missingPagesCount: mergedMissing.length,
+                          indexError: errTxt,
+                        }
+                      : x
+                  );
+                  curriculumFilesRef.current = updated;
+                  return updated;
+                });
+                pushPipelineNotice(
+                  `اكتشفنا ${mergedMissing.length} صفحة متعدية في «${rec.title}» — ستدخل إعادة قراءة تلقائياً`,
+                  'warn'
+                );
+              }
+            } catch {
+              // Non-fatal scan error
+            }
+          }
+        }
+
         const queue = pickNextPriorityBooksToIndex(
           curriculumFilesRef.current,
           autoPipelineSkippedIdsRef.current,
@@ -5235,8 +5577,13 @@ export default function App() {
           const batchTargets = queue.slice(0, 3);
           for (let i = 0; i < batchTargets.length; i++) {
             const target = batchTargets[i];
+            const missingNow = target.missingPageNumbers || [];
             const startPageHint =
-              target.indexStatus === 'ready' ? 1 : Math.max(1, (target.indexedPagesCount || 0) + 1);
+              target.indexStatus === 'partial' && missingNow.length > 0
+                ? missingNow[0]
+                : target.indexStatus === 'ready'
+                  ? 1
+                  : Math.max(1, (target.indexedPagesCount || 0) + 1);
             updatePipeline({
               stepIndex: 5,
               stepLabel: 'فهرسة صفحة صفحة بالأولوية',
@@ -5250,13 +5597,19 @@ export default function App() {
               const after = curriculumFilesRef.current.find((f) => f.id === target.id);
               if (after?.indexStatus === 'ready') {
                 pushPipelineNotice(`كتاب «${target.title}» بقى جاهز لسونيا بالكامل ✓`, 'ready');
+              } else if (after?.indexStatus === 'partial') {
+                autoPipelineSkippedIdsRef.current.add(target.id);
+                const mc = after.missingPagesCount ?? (after.missingPageNumbers?.length || 0);
+                pushPipelineNotice(
+                  `«${target.title}» جاهز ناقص ${mc} صفحة — سيُعاد فحصها في الدورة القادمة`,
+                  'warn'
+                );
               } else if (after?.indexStatus === 'error') {
                 autoPipelineSkippedIdsRef.current.add(target.id);
                 pushPipelineFailure(target.id, target.title, after.indexError || 'فشلت الفهرسة');
                 pushPipelineNotice(`تم تخطي «${target.title}» مؤقتاً والانتقال للكتاب التالي`, 'warn');
               } else if (after?.indexStatus === 'paused') {
                 autoPipelineSkippedIdsRef.current.add(target.id);
-                // If quota/auth stopped indexing, break the queue immediately
                 if (
                   after.indexError?.includes('حد Gemini') ||
                   after.indexError?.includes('انتهت جلسة')

@@ -37,14 +37,19 @@ export const BookIndexStatusRow: React.FC<{
   const indexed = file.indexedPagesCount || 0;
   const total = file.totalPagesCount || 0;
   const lessonsCount = (file.indexLessons || []).length;
+  const missingNums = file.missingPageNumbers || [];
+  const missingCount = file.missingPagesCount ?? missingNums.length;
+  const isPartial = status === 'partial' || (status === 'ready' && missingCount > 0);
   const pct = total > 0 ? Math.min(100, Math.round((indexed / total) * 100)) : 0;
 
   return (
     <div className="mt-1.5 rounded-xl border border-[#e3d2af] bg-[#fffaf0] p-2 text-[10.5px] space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0 flex items-center gap-1.5 font-extrabold text-[#0d254c]">
-          {status === 'ready' ? (
+          {status === 'ready' && !isPartial ? (
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+          ) : isPartial ? (
+            <PauseCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
           ) : status === 'indexing' ? (
             <Loader2 className="w-3.5 h-3.5 text-[#b98924] animate-spin shrink-0" />
           ) : status === 'paused' ? (
@@ -53,15 +58,19 @@ export const BookIndexStatusRow: React.FC<{
             <BookOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
           )}
           <span className="truncate">
-            {status === 'ready'
-              ? `جاهز لسونيا بالكامل ✓ (${indexed} صفحة · ${lessonsCount} درس)`
-              : status === 'indexing'
-                ? liveProgressText || `جاري الفهرسة: ص ${indexed} من ${total || '...'}`
-                : status === 'paused'
-                  ? `متوقف عند ص ${indexed} من ${total || '?'} (${lessonsCount} درس)`
-                  : status === 'error'
-                    ? file.indexError || 'فشلت الفهرسة — اضغط إعادة'
-                    : 'غير مفهرس صفحة صفحة بعد (اضغط لتعرفه سونيا كله)'}
+            {isPartial
+              ? `جاهز ناقص ${missingCount} صفحة (${indexed}/${total || indexed} · ${lessonsCount} درس)`
+              : status === 'ready'
+                ? `جاهز لسونيا بالكامل ✓ (${indexed} صفحة · ${lessonsCount} درس)`
+                : status === 'indexing'
+                  ? liveProgressText || `جاري الفهرسة: ص ${indexed} من ${total || '...'}`
+                  : status === 'paused'
+                    ? `متوقف عند ص ${indexed} من ${total || '?'} (${lessonsCount} درس)${
+                        missingCount > 0 ? ` · ناقص ${missingCount}` : ''
+                      }`
+                    : status === 'error'
+                      ? file.indexError || 'فشلت الفهرسة — اضغط إعادة'
+                      : 'غير مفهرس صفحة صفحة بعد (اضغط لتعرفه سونيا كله)'}
           </span>
         </div>
 
@@ -78,12 +87,19 @@ export const BookIndexStatusRow: React.FC<{
             type="button"
             onClick={() => onStartIndex(file)}
             className={`shrink-0 rounded-lg px-2 py-1 text-[10px] font-black flex items-center gap-1 cursor-pointer ${
-              status === 'ready'
-                ? 'border border-emerald-300 bg-emerald-50 text-emerald-800'
-                : 'bg-[#0d254c] text-[#f5b82e]'
+              isPartial
+                ? 'border border-amber-400 bg-amber-100 text-amber-950'
+                : status === 'ready'
+                  ? 'border border-emerald-300 bg-emerald-50 text-emerald-800'
+                  : 'bg-[#0d254c] text-[#f5b82e]'
             }`}
           >
-            {status === 'ready' ? (
+            {isPartial ? (
+              <>
+                <RefreshCw className="w-3 h-3" />
+                <span>إعادة قراءة الناقص ({missingCount})</span>
+              </>
+            ) : status === 'ready' ? (
               <>
                 <RefreshCw className="w-3 h-3" />
                 <span>إعادة فهرسة</span>
@@ -102,6 +118,13 @@ export const BookIndexStatusRow: React.FC<{
           </button>
         )}
       </div>
+
+      {missingCount > 0 && missingNums.length > 0 && (
+        <p className="text-[9.5px] font-bold text-amber-900 bg-amber-50/90 border border-amber-200 rounded-lg px-2 py-1">
+          صفحات ناقصة قراءة: ص {missingNums.slice(0, 15).join('، ')}
+          {missingNums.length > 15 ? ` ... (+${missingNums.length - 15})` : ''}
+        </p>
+      )}
 
       {(status === 'indexing' || (status === 'paused' && total > 0)) && total > 0 && (
         <div className="h-1.5 overflow-hidden rounded-full bg-slate-200">
