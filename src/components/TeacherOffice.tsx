@@ -24,6 +24,12 @@ import {
   Search,
   Mail,
   Copy,
+  HardDrive,
+  RefreshCw,
+  ShieldCheck,
+  FolderTree,
+  Unlink,
+  Check,
 } from 'lucide-react';
 import {
   OfficeTab,
@@ -31,6 +37,14 @@ import {
   SubjectId,
   CurriculumFileRecord,
   CurriculumFileType,
+  PendingReviewLibraryItem,
+  DriveQuotaInfo,
+  LibraryBackupPayload,
+  EducationGrade,
+  EducationStage,
+  UploadBatchReport,
+  UploadBatchFailureItem,
+  AddCurriculumFileResult,
   LessonPageContext,
   QuizAttempt,
   QuizQuestion,
@@ -42,17 +56,20 @@ import {
   AnswerOutcome,
 } from '../types';
 import {
+  ALL_EGYPTIAN_GRADES,
   GOVERNMENT_SUBJECTS,
   MARKET_SERIES,
-  FILE_TYPES,
+  LIBRARY_FILE_TYPES,
   CURRICULUM_PLAN_SLOTS,
   CurriculumPlanSlot,
   PRONUNCIATION_SENTENCES,
   COMMERCIAL_SERIES_SET,
+  getStageForGrade,
   getSubjectById,
   isSlotFulfilled,
+  normalizeCanonicalFileType,
 } from '../data/curriculumData';
-import { BatchCurriculumDownloader, AddCurriculumFileResult } from './BatchCurriculumDownloader';
+import { BatchCurriculumDownloader } from './BatchCurriculumDownloader';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
 import {
   buildParentMailtoUrl,
@@ -60,6 +77,7 @@ import {
   formatDurationArabic,
 } from '../lib/reportUtils';
 import { resolveBackendBaseUrl } from '../lib/koreVoiceClient';
+import { formatBytesArabic } from '../lib/googleDriveClient';
 import {
   buildAdaptiveQuestions,
   computePointsForOutcome,
@@ -75,6 +93,24 @@ interface TeacherOfficeProps {
   student: StudentProfile;
   selectedSubjectId: SubjectId;
   curriculumFiles: CurriculumFileRecord[];
+  pendingReviews?: PendingReviewLibraryItem[];
+  driveQuota?: DriveQuotaInfo | null;
+  driveError?: string | null;
+  driveConnecting?: boolean;
+  onConnectSchoolDrive?: () => Promise<DriveQuotaInfo | null>;
+  onRefreshDriveQuota?: () => Promise<DriveQuotaInfo | null>;
+  onDisconnectSchoolDrive?: () => void;
+  onApprovePendingReview?: (
+    item: PendingReviewLibraryItem,
+    edits?: Partial<PendingReviewLibraryItem>
+  ) => Promise<void>;
+  onDeletePendingReview?: (item: PendingReviewLibraryItem) => Promise<void>;
+  onExportLibraryBackup?: (
+    saveToDrive?: boolean
+  ) => Promise<{ payload: LibraryBackupPayload; driveWebViewLink?: string }>;
+  onRestoreLibraryBackup?: (
+    payload: LibraryBackupPayload
+  ) => Promise<{ restoredFiles: number; restoredPending: number; skippedDuplicates: number }>;
   quizzes: QuizAttempt[];
   homework: HomeworkItem[];
   pronunciationLogs: PronunciationLog[];
@@ -90,7 +126,12 @@ interface TeacherOfficeProps {
   onAddCurriculumFile: (
     data: Omit<CurriculumFileRecord, 'id' | 'ownerId' | 'createdAt' | 'downloadUrl' | 'storagePath' | 'savedInFirebase'>,
     rawFile: File | null,
-    fallbackDownloadUrl?: string
+    fallbackDownloadUrl?: string,
+    ingestOptions?: {
+      autoClassify?: boolean;
+      overrideGrade?: EducationGrade;
+      overrideStage?: EducationStage;
+    }
   ) => Promise<AddCurriculumFileResult | void>;
   onDeleteCurriculumFile: (file: CurriculumFileRecord) => Promise<void>;
   onSaveQuizAttempt: (attempt: Omit<QuizAttempt, 'id' | 'createdAt'>) => Promise<void>;
@@ -119,6 +160,17 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   student,
   selectedSubjectId,
   curriculumFiles,
+  pendingReviews = [],
+  driveQuota = null,
+  driveError = null,
+  driveConnecting = false,
+  onConnectSchoolDrive = async () => null,
+  onRefreshDriveQuota = async () => null,
+  onDisconnectSchoolDrive = () => {},
+  onApprovePendingReview = async () => {},
+  onDeletePendingReview = async () => {},
+  onExportLibraryBackup,
+  onRestoreLibraryBackup,
   quizzes,
   homework,
   pronunciationLogs,
@@ -160,19 +212,54 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const [addingSecond, setAddingSecond] = useState(false);
   const [secondNameInput, setSecondNameInput] = useState(student.secondStudentName || '');
 
-  // Library Upload state
+  // Library Upload state (All 12 Egyptian grades + Multi-file device picker + Google Drive)
   const [libTitle, setLibTitle] = useState('');
+  const [libGrade, setLibGrade] = useState<EducationGrade>('الصف الثاني الإعدادي');
   const [libSubject, setLibSubject] = useState<SubjectId>(selectedSubjectId);
-  const [libType, setLibType] = useState<CurriculumFileType>('مذكرة شرح');
+  const [libType, setLibType] = useState<CurriculumFileType>('مذكرات');
   const [libTerm, setLibTerm] = useState<'term1' | 'term2'>('term1');
   const [libSeries, setLibSeries] = useState<string>('كتاب الوزارة');
+  const [libYear, setLibYear] = useState('2026/2027');
   const [libUnit, setLibUnit] = useState('');
   const [libLesson, setLibLesson] = useState('');
   const [libPages, setLibPages] = useState('');
   const [libText, setLibText] = useState('');
-  const [libFile, setLibFile] = useState<File | null>(null);
+  const [libFiles, setLibFiles] = useState<File[]>([]);
+  const [libAutoClassify, setLibAutoClassify] = useState(true);
   const [libSaving, setLibSaving] = useState(false);
+  const [libUploadProgress, setLibUploadProgress] = useState('');
+  const [libBatchReport, setLibBatchReport] = useState<UploadBatchReport | null>(null);
   const [libMessage, setLibMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [gradeFilter, setGradeFilter] = useState<string>('الكل');
+
+  // Pending Review (محتاج تأكيد) inline edits & action lock
+  const [reviewEdits, setReviewEdits] = useState<
+    Record<
+      string,
+      {
+        grade?: EducationGrade;
+        subjectId?: SubjectId;
+        term?: 'term1' | 'term2';
+        fileType?: CurriculumFileType;
+      }
+    >
+  >({});
+  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
+  const [reviewActionMsg, setReviewActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Confirmation modal before Drive + Firestore deletion
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<
+    | { kind: 'file'; item: CurriculumFileRecord }
+    | { kind: 'pending'; item: PendingReviewLibraryItem }
+    | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  // Backup & Restore state
+  const [backupSaveToDrive, setBackupSaveToDrive] = useState(true);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   // Adaptive Exam state
   const [examCount, setExamCount] = useState<number>(5);
@@ -232,62 +319,266 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const term2Count = curriculumFiles.filter((f) => f.term === 'term2').length;
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0] || null;
-    setLibFile(file);
-    if (file && !libTitle) {
-      setLibTitle(file.name.replace(/\.[^.]+$/, ''));
-    }
-    if (file && (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name))) {
-      try {
-        const text = await file.text();
-        setLibText(text.slice(0, 150000));
-      } catch {}
+    const picked = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (picked.length === 0) return;
+
+    setLibFiles(picked);
+    setLibBatchReport(null);
+    setLibMessage(null);
+
+    if (picked.length === 1) {
+      const file = picked[0];
+      if (!libTitle) {
+        setLibTitle(file.name.replace(/\.[^.]+$/, ''));
+      }
+      if (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name)) {
+        try {
+          const text = await file.text();
+          setLibText(text.slice(0, 150000));
+        } catch {}
+      }
     }
   };
 
+  const totalLibFilesBytes = libFiles.reduce((sum, f) => sum + f.size, 0);
+
   const handleSaveFile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!libTitle.trim()) {
-      setLibMessage({ type: 'err', text: 'اكتب اسم الكتاب أو المذكرة أولاً' });
+    setLibMessage(null);
+    setLibBatchReport(null);
+
+    if (libFiles.length === 0 && !libText.trim()) {
+      setLibMessage({
+        type: 'err',
+        text: 'اختاري ملفاً أو عدة ملفات من الجهاز (PDF / TXT / MD) أو الصقي نص الدرس أولاً.',
+      });
       return;
     }
-    setLibSaving(true);
-    setLibMessage(null);
-    try {
-      const res = await onAddCurriculumFile(
-        {
-          title: libTitle.trim(),
-          subjectId: libSubject,
-          term: libTerm,
-          unit: libUnit.trim() || 'الوحدة الأولى',
-          lesson: libLesson.trim() || 'الدرس الأول',
-          pageRange: libPages.trim() || '-',
-          fileType: libType,
-          series: libSeries,
-          contentText: libText.trim(),
-          fileName: libFile?.name || `${libTitle.trim()}.txt`,
-          fileSize: libFile ? `${(libFile.size / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(libText.length / 1024))} KB`,
-        },
-        libFile
-      );
-      setLibTitle('');
-      setLibUnit('');
-      setLibLesson('');
-      setLibPages('');
-      setLibText('');
-      setLibFile(null);
+
+    if (libFiles.length > 0 && !driveQuota) {
       setLibMessage({
-        type: 'ok',
-        text: res?.storageNote
-          ? `تم حفظ الفهرس في Firestore مجاناً ✅ — ${res.storageNote}`
-          : isFirebaseUser
-          ? 'تم رفع وفهرسة الملف في Firebase بنجاح ✅'
-          : 'تم حفظ وفهرسة الملف محلياً (سجّل بـ Google لمزامنته على Firebase)',
+        type: 'err',
+        text: 'اربط Google Drive لحساب المدرسة (soniaalmodaresa@gmail.com) أولاً ليتم حفظ الملفات في Drive.',
       });
-    } catch (err: any) {
-      setLibMessage({ type: 'err', text: err?.message || 'حدث خطأ أثناء رفع الملف' });
+      return;
+    }
+
+    if (libFiles.length > 0 && driveQuota && totalLibFilesBytes > driveQuota.freeBytes) {
+      setLibMessage({
+        type: 'err',
+        text: `المساحة المتاحة في Google Drive (${formatBytesArabic(driveQuota.freeBytes)}) غير كافية لإجمالي الملفات (${formatBytesArabic(totalLibFilesBytes)}).`,
+      });
+      return;
+    }
+
+    setLibSaving(true);
+    setLibUploadProgress('');
+
+    try {
+      // Text-only note index (no binary upload)
+      if (libFiles.length === 0) {
+        const cleanTitle = libTitle.trim() || `${libType} — ${getSubjectById(libSubject).name}`;
+        const res = await onAddCurriculumFile(
+          {
+            title: cleanTitle,
+            stage: getStageForGrade(libGrade),
+            grade: libGrade,
+            subjectId: libSubject,
+            subjectName: getSubjectById(libSubject).name,
+            term: libTerm,
+            unit: libUnit.trim() || 'الوحدة الأولى',
+            lesson: libLesson.trim() || 'الدرس الأول',
+            pageRange: libPages.trim() || '-',
+            fileType: libType,
+            series: libSeries,
+            year: libYear.trim() || '2026/2027',
+            contentText: libText.trim(),
+            fileName: `${cleanTitle}.txt`,
+            fileSize: formatBytesArabic(libText.length),
+          },
+          null,
+          undefined,
+          {
+            autoClassify: libAutoClassify,
+            overrideStage: libAutoClassify ? undefined : getStageForGrade(libGrade),
+            overrideGrade: libAutoClassify ? undefined : libGrade,
+          }
+        );
+        setLibTitle('');
+        setLibUnit('');
+        setLibLesson('');
+        setLibPages('');
+        setLibText('');
+        setLibMessage({
+          type: 'ok',
+          text: res?.storageNote || 'تم حفظ البطاقة والفهرس في Firestore بنجاح ✓',
+        });
+        return;
+      }
+
+      // Single or Multi-file upload through Drive + SHA-256 + Classifier
+      let uploadedCount = 0;
+      let autoClassifiedCount = 0;
+      let needsReviewCount = 0;
+      let duplicateCount = 0;
+      let failedCount = 0;
+      const failures: UploadBatchFailureItem[] = [];
+      const stillFailed: File[] = [];
+
+      for (let i = 0; i < libFiles.length; i++) {
+        const file = libFiles[i];
+        setLibUploadProgress(`جاري رفع وفحص (${i + 1}/${libFiles.length}): ${file.name}`);
+
+        const useTitle =
+          libFiles.length === 1 && libTitle.trim()
+            ? libTitle.trim()
+            : file.name.replace(/\.[^.]+$/, '');
+        let extractedTxt = libFiles.length === 1 ? libText.trim() : '';
+        if (!extractedTxt && (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name))) {
+          try {
+            extractedTxt = (await file.text()).slice(0, 180000);
+          } catch {}
+        }
+
+        const shouldAuto = libFiles.length > 1 ? true : libAutoClassify;
+
+        try {
+          const res = await onAddCurriculumFile(
+            {
+              title: useTitle,
+              stage: shouldAuto ? undefined : getStageForGrade(libGrade),
+              grade: shouldAuto ? undefined : libGrade,
+              subjectId: libSubject,
+              subjectName: getSubjectById(libSubject).name,
+              term: libTerm,
+              unit: libUnit.trim() || 'الوحدة الأولى',
+              lesson: libLesson.trim() || useTitle,
+              pageRange: libPages.trim() || 'PDF',
+              fileType: libType,
+              series: libSeries,
+              year: libYear.trim() || '2026/2027',
+              contentText: extractedTxt,
+              fileName: file.name,
+              fileSize: formatBytesArabic(file.size),
+            },
+            file,
+            undefined,
+            {
+              autoClassify: shouldAuto,
+              overrideStage: shouldAuto ? undefined : getStageForGrade(libGrade),
+              overrideGrade: shouldAuto ? undefined : libGrade,
+            }
+          );
+
+          uploadedCount += 1;
+          if (res?.needsReview) {
+            needsReviewCount += 1;
+          } else {
+            autoClassifiedCount += 1;
+          }
+        } catch (err: any) {
+          const msg = String(err?.message || 'حدث خطأ أثناء الرفع');
+          if (msg.startsWith('DUPLICATE_FILE::')) {
+            duplicateCount += 1;
+            failures.push({ fileName: file.name, reason: msg.replace('DUPLICATE_FILE::', '') });
+          } else {
+            failedCount += 1;
+            stillFailed.push(file);
+            failures.push({ fileName: file.name, reason: msg });
+            if (err?.code === 'DRIVE_TOKEN_EXPIRED' || msg.includes('انتهت صلاحية')) {
+              void onRefreshDriveQuota();
+            }
+          }
+        }
+      }
+
+      setLibFiles(stillFailed);
+      if (stillFailed.length === 0) {
+        setLibTitle('');
+        setLibUnit('');
+        setLibLesson('');
+        setLibPages('');
+        setLibText('');
+      }
+      setLibBatchReport({
+        totalSelected: libFiles.length,
+        uploadedCount,
+        autoClassifiedCount,
+        needsReviewCount,
+        duplicateCount,
+        failedCount,
+        failures,
+        finishedAt: new Date().toISOString(),
+      });
     } finally {
       setLibSaving(false);
+      setLibUploadProgress('');
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteConfirmTarget) return;
+    setDeleteBusy(true);
+    try {
+      if (deleteConfirmTarget.kind === 'file') {
+        await onDeleteCurriculumFile(deleteConfirmTarget.item);
+      } else {
+        await onDeletePendingReview(deleteConfirmTarget.item);
+      }
+      setDeleteConfirmTarget(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleExportBackupClick = async () => {
+    if (!onExportLibraryBackup) return;
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const { payload, driveWebViewLink } = await onExportLibraryBackup(backupSaveToDrive);
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sonia-library-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      setBackupMsg({
+        type: 'ok',
+        text: driveWebViewLink
+          ? `تم تصدير ${payload.filesCount} بطاقة معتمدة و ${payload.pendingCount} قيد المراجعة وحفظ نسخة في Google Drive ✓`
+          : `تم تصدير ${payload.filesCount} بطاقة معتمدة و ${payload.pendingCount} قيد المراجعة على جهازك ✓`,
+      });
+    } catch (err: any) {
+      setBackupMsg({ type: 'err', text: err?.message || 'فشل تصدير النسخة الاحتياطية.' });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onRestoreLibraryBackup) return;
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const raw = await file.text();
+      const parsed = JSON.parse(raw) as LibraryBackupPayload;
+      const res = await onRestoreLibraryBackup(parsed);
+      setBackupMsg({
+        type: 'ok',
+        text: `تمت الاستعادة بنجاح: ${res.restoredFiles} بطاقة معتمدة، ${res.restoredPending} قيد التأكيد، وتخطي ${res.skippedDuplicates} مكرر ✓`,
+      });
+    } catch (err: any) {
+      setBackupMsg({ type: 'err', text: err?.message || 'تعذر قراءة أو استعادة ملف النسخة الاحتياطية.' });
+    } finally {
+      setBackupBusy(false);
     }
   };
 
@@ -701,45 +992,111 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
           </>
         )}
 
-        {/* TAB 2: منهج 2 إعدادي (خطة الرفع والفهرسة) */}
-        {/* TAB 2: خطة رفع وفهرسة المنهج (OWNER ONLY) */}
+        {/* TAB 2: منهج 2 إعدادي والصفوف الـ 12 (OWNER ONLY) */}
         {isOwner && activeTab === 'plan' && (
           <section className="space-y-3">
+            {/* School Google Drive Connection & Free Space Card */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-[#0c2246] text-[#f3d77c] px-2 py-0.5 text-[10px] font-black">
+                    <HardDrive className="w-3 h-3" />
+                    <span>تخزين المدرسة: Google Drive (مجاناً)</span>
+                  </span>
+                  <p className="text-xs font-black text-[#0d254c] truncate">
+                    {driveQuota ? `مربوط: ${driveQuota.email}` : 'حساب المدرسة: soniaalmodaresa@gmail.com'}
+                  </p>
+                </div>
+                {driveQuota ? (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshDriveQuota()}
+                      title="تحديث مساحة Drive"
+                      className="rounded-xl border border-slate-300 bg-slate-50 p-1.5 text-[#0d254c] cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDisconnectSchoolDrive}
+                      title="فصل حساب Drive"
+                      className="rounded-xl border border-rose-200 bg-rose-50 p-1.5 text-rose-700 cursor-pointer"
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={driveConnecting}
+                    onClick={() => void onConnectSchoolDrive()}
+                    className="shrink-0 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white px-3 py-1.5 text-xs font-black cursor-pointer disabled:opacity-60"
+                  >
+                    {driveConnecting ? 'جاري الربط...' : 'ربط Google Drive للمدرسة'}
+                  </button>
+                )}
+              </div>
+
+              {driveQuota && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                    <span>المتاح: {formatBytesArabic(driveQuota.freeBytes)}</span>
+                    <span>
+                      المستخدم: {formatBytesArabic(driveQuota.usageBytes)} / {formatBytesArabic(driveQuota.limitBytes)}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
+                    <div
+                      className="h-full bg-[#057a55]"
+                      style={{
+                        width: `${driveQuota.limitBytes > 0 ? Math.min(100, Math.round((driveQuota.usageBytes / driveQuota.limitBytes) * 100)) : 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {driveError && (
+                <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-bold text-red-900">
+                  {driveError}
+                </div>
+              )}
+            </div>
+
             <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
               <h2 className="text-[16px] font-black text-[#0d254c]">
-                خطة الصف الثاني الإعدادي (2026/2027)
+                مكتبة سونيا الشاملة (تبدأ بالصف الثاني الإعدادي 2026/2027)
               </h2>
               <p className="text-xs font-semibold text-slate-600 leading-relaxed">
-                مسار الحفظ على Firebase Storage:{' '}
-                <code className="bg-slate-100 rounded px-1.5 py-0.5 text-[11px] text-[#0d254c]" dir="ltr">
-                  /curriculum/prep_2
+                الملفات الفعلية محفوظة في Google Drive داخل شجرة منظمة:{' '}
+                <code className="bg-slate-100 rounded px-1.5 py-0.5 text-[11px] text-[#0d254c]">
+                  مكتبة سونيا / المرحلة / الصف / المادة / الترم / النوع
                 </code>{' '}
-                والفهرس على{' '}
+                والبطاقات والفهرس فقط في{' '}
                 <code className="bg-slate-100 rounded px-1.5 py-0.5 text-[11px] text-[#0d254c]" dir="ltr">
                   curriculum_files
                 </code>
-                . الأستاذة سونيا تجاوب وتختبر من الملفات المرفوعة والمفهرسة فقط دون اختراع أي معلومة.
+                .
               </p>
 
-              <div className="rounded-2xl bg-slate-50 border border-slate-200 px-3 py-2.5 text-xs font-bold text-[#0d254c] text-center">
-                سلاسل السوق المطلوبة: {MARKET_SERIES.slice(1, 8).join(' · ')}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2 text-center pt-1">
-                <div className="rounded-2xl bg-slate-50 border border-slate-200 py-2">
-                  <p className="text-[10px] font-bold text-slate-500">المواد المفهرسة</p>
+              <div className="grid grid-cols-4 gap-1.5 text-center pt-1">
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 py-2 px-1">
+                  <p className="text-[9.5px] font-bold text-slate-500">المواد</p>
                   <p className="text-sm font-black text-[#0d254c]">
                     {indexedSubjectIds.size} / {GOVERNMENT_SUBJECTS.length}
                   </p>
                 </div>
-                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 py-2">
-                  <p className="text-[10px] font-bold text-emerald-700">ملفات مرفوعة</p>
-                  <p className="text-sm font-black text-[#057a55]">
-                    {curriculumFiles.length} / {CURRICULUM_PLAN_SLOTS.length}
-                  </p>
+                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 py-2 px-1">
+                  <p className="text-[9.5px] font-bold text-emerald-700">معتمد</p>
+                  <p className="text-sm font-black text-[#057a55]">{curriculumFiles.length}</p>
                 </div>
-                <div className="rounded-2xl bg-amber-50 border border-amber-200 py-2">
-                  <p className="text-[10px] font-bold text-amber-800">جاهز ترم 1 / 2</p>
+                <div className="rounded-2xl bg-amber-50 border border-amber-200 py-2 px-1">
+                  <p className="text-[9.5px] font-bold text-amber-800">محتاج تأكيد</p>
+                  <p className="text-sm font-black text-amber-950">{pendingReviews.length}</p>
+                </div>
+                <div className="rounded-2xl bg-sky-50 border border-sky-200 py-2 px-1">
+                  <p className="text-[9.5px] font-bold text-sky-800">ترم 1 / 2</p>
                   <p className="text-sm font-black text-[#0d254c]">
                     {term1Count} / {term2Count}
                   </p>
@@ -751,32 +1108,38 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 onClick={() => setActiveTab('library')}
                 className="w-full rounded-2xl bg-[#057a55] hover:bg-[#046c4e] text-white py-2.5 text-xs font-black flex items-center justify-center gap-2 shadow cursor-pointer"
               >
-                <Play className="w-3.5 h-3.5 fill-white" />
-                <span>الذهاب لرفع ملف يدوي في المكتبة</span>
+                <Upload className="w-3.5 h-3.5" />
+                <span>الذهاب لرفع الملفات والفرز في المكتبة</span>
               </button>
             </div>
 
-            {/* Single One-Click Automated Download All Pipeline */}
             <BatchCurriculumDownloader
               curriculumFiles={curriculumFiles}
               isFirebaseUser={isFirebaseUser}
+              driveQuota={driveQuota}
+              driveError={driveError}
+              driveConnecting={driveConnecting}
+              onConnectSchoolDrive={onConnectSchoolDrive}
+              onRefreshDriveQuota={onRefreshDriveQuota}
               onAddCurriculumFile={onAddCurriculumFile}
               onManualUploadSlot={(slot: CurriculumPlanSlot) => {
+                setLibGrade('الصف الثاني الإعدادي');
                 setLibSubject(slot.subjectId);
                 setLibTerm(slot.term);
-                setLibType(slot.fileType);
+                setLibType(normalizeCanonicalFileType(slot.fileType));
                 setLibSeries(slot.series);
                 setLibUnit(slot.unit);
                 setLibLesson(slot.lesson);
                 setLibTitle(slot.label);
+                setLibAutoClassify(false);
                 setActiveTab('library');
               }}
             />
 
-            {/* Real Checklist: What's uploaded vs Missing */}
+            {/* Real Checklist: 2nd Prep Uploaded vs Missing */}
             <div className="rounded-3xl border border-slate-200 bg-white p-3.5 shadow-sm space-y-2">
-              <h3 className="text-sm font-black text-[#0d254c]">متابعة الملفات (المرفوع والناقص)</h3>
-              <div className="space-y-1.5 max-h-[320px] overflow-y-auto pr-0.5">
+              <h3 className="text-sm font-black text-[#0d254c]">متابعة عناصر الصف الثاني الإعدادي (الموجود والناقص)</h3>
+              <div className="space-y-1.5 max-h-[300px] overflow-y-auto pr-0.5">
                 {CURRICULUM_PLAN_SLOTS.map((slot) => {
                   const found = isSlotFulfilled(slot, curriculumFiles);
                   const isCommercialManual = COMMERCIAL_SERIES_SET.has(slot.series);
@@ -804,13 +1167,15 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            setLibGrade('الصف الثاني الإعدادي');
                             setLibSubject(slot.subjectId);
                             setLibTerm(slot.term);
-                            setLibType(slot.fileType);
+                            setLibType(normalizeCanonicalFileType(slot.fileType));
                             setLibSeries(slot.series);
                             setLibUnit(slot.unit);
                             setLibLesson(slot.lesson);
                             setLibTitle(slot.label);
+                            setLibAutoClassify(false);
                             setActiveTab('library');
                           }}
                           className="shrink-0 text-[10px] font-black text-[#057a55] bg-white border border-[#057a55]/40 rounded-lg px-2 py-0.5 cursor-pointer"
@@ -826,31 +1191,112 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
           </section>
         )}
 
-        {/* TAB 3: المكتبة (تحميل الكل تلقائياً + رفع كتاب أو ملخص يدوياً) (OWNER ONLY) */}
+        {/* TAB 3: المكتبة (ربط Drive + الرفع الفردي والجماعي + قائمة محتاج تأكيد + النسخ الاحتياطي) (OWNER ONLY) */}
         {isOwner && activeTab === 'library' && (
           <section className="space-y-3">
+            {/* School Drive Connection Card */}
+            <div className="rounded-3xl border-2 border-[#d4af37]/60 bg-white p-4 shadow-sm space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-[#0c2246] text-[#f3d77c] px-2 py-0.5 text-[10px] font-black">
+                    <HardDrive className="w-3 h-3" />
+                    <span>Google Drive حساب المدرسة (مكتبة سونيا)</span>
+                  </span>
+                  <p className="text-xs font-black text-[#0d254c] truncate">
+                    {driveQuota ? `متصل: ${driveQuota.email}` : 'غير مربوط بـ soniaalmodaresa@gmail.com'}
+                  </p>
+                </div>
+                {driveQuota ? (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshDriveQuota()}
+                      className="rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-[11px] font-black text-[#0d254c] flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>تحديث</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDisconnectSchoolDrive}
+                      className="rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-black text-rose-700 cursor-pointer"
+                    >
+                      فصل
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={driveConnecting}
+                    onClick={() => void onConnectSchoolDrive()}
+                    className="shrink-0 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white px-3 py-2 text-xs font-black cursor-pointer disabled:opacity-60"
+                  >
+                    {driveConnecting ? 'جاري الربط...' : 'ربط Drive للمدرسة'}
+                  </button>
+                )}
+              </div>
+
+              {driveQuota && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                    <span className="text-[#057a55]">المتاح قبل الرفع: {formatBytesArabic(driveQuota.freeBytes)}</span>
+                    <span>
+                      المستخدم: {formatBytesArabic(driveQuota.usageBytes)} / {formatBytesArabic(driveQuota.limitBytes)}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
+                    <div
+                      className="h-full bg-[#057a55]"
+                      style={{
+                        width: `${driveQuota.limitBytes > 0 ? Math.min(100, Math.round((driveQuota.usageBytes / driveQuota.limitBytes) * 100)) : 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {driveError && (
+                <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-bold text-red-900">
+                  {driveError}
+                </div>
+              )}
+            </div>
+
             <BatchCurriculumDownloader
               curriculumFiles={curriculumFiles}
               isFirebaseUser={isFirebaseUser}
+              driveQuota={driveQuota}
+              driveError={driveError}
+              driveConnecting={driveConnecting}
+              onConnectSchoolDrive={onConnectSchoolDrive}
+              onRefreshDriveQuota={onRefreshDriveQuota}
               onAddCurriculumFile={onAddCurriculumFile}
               onManualUploadSlot={(slot: CurriculumPlanSlot) => {
+                setLibGrade('الصف الثاني الإعدادي');
                 setLibSubject(slot.subjectId);
                 setLibTerm(slot.term);
-                setLibType(slot.fileType);
+                setLibType(normalizeCanonicalFileType(slot.fileType));
                 setLibSeries(slot.series);
                 setLibUnit(slot.unit);
                 setLibLesson(slot.lesson);
                 setLibTitle(slot.label);
+                setLibAutoClassify(false);
               }}
             />
 
+            {/* Manual Single or Multi-File Device Upload Form */}
             <form
               onSubmit={handleSaveFile}
               className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm space-y-3"
             >
-              <h2 className="text-[16px] font-black text-[#0d254c]">
-                رفع كتاب أو ملخص أو مذكرة إلى Firebase Storage
-              </h2>
+              <div className="space-y-0.5">
+                <h2 className="text-[16px] font-black text-[#0d254c]">
+                  رفع كتاب أو مذكرة أو عدة ملفات من الجهاز إلى Google Drive
+                </h2>
+                <p className="text-[11px] font-semibold text-slate-500">
+                  لا يحتاج رابط إنترنت — اختاري ملفاً أو عدة ملفات مباشرة من تليفونك (يدعم الـ 12 صفاً).
+                </p>
+              </div>
 
               {libMessage && (
                 <div
@@ -869,80 +1315,153 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 </div>
               )}
 
-              <input
-                type="text"
-                value={libTitle}
-                onChange={(e) => setLibTitle(e.target.value)}
-                placeholder="اسم الكتاب أو المذكرة (مثال: مذكرة النحو - الفصل الأول)"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-[#0d254c] focus:outline-none focus:ring-2 focus:ring-[#057a55]"
-              />
+              <label className="w-full rounded-xl border-2 border-dashed border-[#057a55] bg-emerald-50/50 py-3 px-3 flex items-center justify-center gap-2 text-xs font-black text-[#057a55] cursor-pointer hover:bg-emerald-50">
+                <Upload className="w-4 h-4 shrink-0" />
+                <span className="truncate">
+                  {libFiles.length === 0
+                    ? 'اختاري ملفاً أو عدة ملفات من الهاتف (PDF / TXT / MD / صورة)'
+                    : libFiles.length === 1
+                    ? `${libFiles[0].name} (${formatBytesArabic(libFiles[0].size)})`
+                    : `${libFiles.length} ملفات مختارة (${formatBytesArabic(totalLibFilesBytes)})`}
+                </span>
+                <input
+                  type="file"
+                  multiple
+                  accept=".pdf,.txt,.md,image/*"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+              </label>
 
-              <div className="grid grid-cols-2 gap-2">
-                <select
-                  value={libSubject}
-                  onChange={(e) => setLibSubject(e.target.value as SubjectId)}
-                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-2.5 text-xs font-bold text-[#0d254c]"
-                >
-                  {GOVERNMENT_SUBJECTS.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={libType}
-                  onChange={(e) => {
-                    const nextType = e.target.value as CurriculumFileType;
-                    setLibType(nextType);
-                    if (!COMMERCIAL_SERIES_SET.has(libSeries)) {
-                      setLibSeries(nextType === 'كتاب الوزارة' ? 'كتاب الوزارة' : 'مذكرات المدرسين');
-                    }
-                  }}
-                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-2.5 text-xs font-bold text-[#0d254c]"
-                >
-                  {FILE_TYPES.map((t) => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {/* Pre-upload file sizes vs Drive free space */}
+              {libFiles.length > 0 && (
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between font-black text-[#0d254c]">
+                    <span>إجمالي المختار: {formatBytesArabic(totalLibFilesBytes)}</span>
+                    <span className={driveQuota && totalLibFilesBytes > driveQuota.freeBytes ? 'text-red-700' : 'text-[#057a55]'}>
+                      المتاح في Drive: {driveQuota ? formatBytesArabic(driveQuota.freeBytes) : 'غير مربوط'}
+                    </span>
+                  </div>
+                  <div className="space-y-1 max-h-[110px] overflow-y-auto">
+                    {libFiles.map((f, idx) => (
+                      <div key={`${f.name}_${idx}`} className="flex items-center justify-between gap-2 text-[10.5px] font-bold text-slate-700 bg-white rounded-lg px-2 py-1 border border-slate-200">
+                        <span className="truncate">{f.name}</span>
+                        <span className="shrink-0 text-slate-500">{formatBytesArabic(f.size)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-              <div className="grid grid-cols-2 gap-2">
-                <select
-                  value={libTerm}
-                  onChange={(e) => setLibTerm(e.target.value as 'term1' | 'term2')}
-                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-[#0d254c]"
-                >
-                  <option value="term1">الترم الأول</option>
-                  <option value="term2">الترم الثاني</option>
-                </select>
-                <select
-                  value={libSeries}
-                  onChange={(e) => setLibSeries(e.target.value)}
-                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-[#0d254c]"
-                >
-                  {MARKET_SERIES.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <label className="flex items-center gap-2 text-xs font-bold text-[#0d254c] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={libAutoClassify}
+                  onChange={(e) => setLibAutoClassify(e.target.checked)}
+                  className="accent-[#057a55] w-4 h-4"
+                />
+                <span>فرز وتصنيف تلقائي من اسم الملف والصفحات الأولى (12 صف + 7 أنواع + عام/أزهر)</span>
+              </label>
+
+              {libFiles.length <= 1 && (
+                <input
+                  type="text"
+                  value={libTitle}
+                  onChange={(e) => setLibTitle(e.target.value)}
+                  placeholder="اسم الكتاب أو المذكرة (يُملأ تلقائياً من اسم الملف)"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-[#0d254c] focus:outline-none focus:ring-2 focus:ring-[#057a55]"
+                />
+              )}
+
+              {!libAutoClassify && libFiles.length <= 1 && (
+                <>
+                  <select
+                    value={libGrade}
+                    onChange={(e) => setLibGrade(e.target.value as EducationGrade)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-[#0d254c]"
+                  >
+                    {ALL_EGYPTIAN_GRADES.map((g) => (
+                      <option key={g.grade} value={g.grade}>
+                        {g.stage} — {g.grade}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={libSubject}
+                      onChange={(e) => setLibSubject(e.target.value as SubjectId)}
+                      className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-[#0d254c]"
+                    >
+                      {GOVERNMENT_SUBJECTS.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={libType}
+                      onChange={(e) => {
+                        const nextType = e.target.value as CurriculumFileType;
+                        setLibType(nextType);
+                        if (!COMMERCIAL_SERIES_SET.has(libSeries)) {
+                          setLibSeries(nextType === 'كتاب الوزارة' ? 'كتاب الوزارة' : 'مذكرات المدرسين');
+                        }
+                      }}
+                      className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-[#0d254c]"
+                    >
+                      {LIBRARY_FILE_TYPES.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <select
+                      value={libTerm}
+                      onChange={(e) => setLibTerm(e.target.value as 'term1' | 'term2')}
+                      className="rounded-xl border border-slate-300 bg-white px-2 py-2 text-xs font-bold text-[#0d254c]"
+                    >
+                      <option value="term1">الترم الأول</option>
+                      <option value="term2">الترم الثاني</option>
+                    </select>
+                    <select
+                      value={libSeries}
+                      onChange={(e) => setLibSeries(e.target.value)}
+                      className="rounded-xl border border-slate-300 bg-white px-2 py-2 text-xs font-bold text-[#0d254c]"
+                    >
+                      {MARKET_SERIES.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={libYear}
+                      onChange={(e) => setLibYear(e.target.value)}
+                      placeholder="السنة"
+                      className="rounded-xl border border-slate-300 bg-white px-2 py-2 text-xs font-bold text-[#0d254c]"
+                    />
+                  </div>
+                </>
+              )}
 
               <div className="grid grid-cols-3 gap-1.5">
                 <input
                   type="text"
                   value={libUnit}
                   onChange={(e) => setLibUnit(e.target.value)}
-                  placeholder="الوحدة"
+                  placeholder="الوحدة (اختياري)"
                   className="rounded-xl border border-slate-300 px-2.5 py-2 text-[11px] font-bold text-[#0d254c]"
                 />
                 <input
                   type="text"
                   value={libLesson}
                   onChange={(e) => setLibLesson(e.target.value)}
-                  placeholder="الدرس"
+                  placeholder="الدرس (اختياري)"
                   className="rounded-xl border border-slate-300 px-2.5 py-2 text-[11px] font-bold text-[#0d254c]"
                 />
                 <input
@@ -954,94 +1473,380 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 />
               </div>
 
-              <label className="w-full rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 py-3 px-3 flex items-center justify-center gap-2 text-xs font-bold text-slate-700 cursor-pointer hover:border-[#057a55]">
-                <Upload className="w-4 h-4 text-[#057a55]" />
-                <span className="truncate">
-                  {libFile ? libFile.name : 'اختر ملف (PDF / TXT / MD / صورة)'}
-                </span>
-                <input
-                  type="file"
-                  accept=".pdf,.txt,.md,image/*"
-                  onChange={handleFileChange}
-                  className="hidden"
-                />
-              </label>
-
               <textarea
-                rows={4}
+                rows={3}
                 value={libText}
                 onChange={(e) => setLibText(e.target.value)}
-                placeholder="الصق نص الدرس أو الأسئلة من الكتاب/المذكرة هنا عشان سونيا تشرح وتختبر منه فقط (ممنوع الهبد)..."
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-semibold text-[#0d254c] focus:outline-none focus:ring-2 focus:ring-[#057a55]"
+                placeholder="اختياري: نص إضافي للدرس (يُستخرج نص الصفحات الأولى تلقائياً من PDF عند الرفع)"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-[#0d254c] focus:outline-none focus:ring-2 focus:ring-[#057a55]"
               />
 
               <button
                 type="submit"
-                disabled={libSaving}
+                disabled={libSaving || (libFiles.length > 0 && !driveQuota)}
                 className="w-full rounded-2xl bg-[#057a55] hover:bg-[#046c4e] text-white py-3 text-sm font-black shadow cursor-pointer disabled:opacity-60"
               >
-                {libSaving ? 'جاري الرفع والفهرسة...' : 'حفظ في المكتبة'}
+                {libSaving
+                  ? libUploadProgress || 'جاري الرفع والفرز...'
+                  : libFiles.length > 1
+                  ? `رفع وفرز ${libFiles.length} ملفات في Google Drive`
+                  : 'حفظ في Google Drive والمكتبة'}
               </button>
+
+              {libBatchReport && (
+                <div className="rounded-2xl border border-[#d4af37]/60 bg-[#fdfaf0] p-3 space-y-2 text-[11px]">
+                  <p className="font-black text-[#0d254c]">
+                    نتيجة الرفع ({libBatchReport.totalSelected} ملف):
+                  </p>
+                  <div className="grid grid-cols-5 gap-1 text-center text-[10px]">
+                    <div className="rounded-lg bg-emerald-100 py-1 font-bold">اترفع: {libBatchReport.uploadedCount}</div>
+                    <div className="rounded-lg bg-sky-100 py-1 font-bold">اتصنف: {libBatchReport.autoClassifiedCount}</div>
+                    <div className="rounded-lg bg-amber-100 py-1 font-bold">تأكيد: {libBatchReport.needsReviewCount}</div>
+                    <div className="rounded-lg bg-slate-200 py-1 font-bold">مكرر: {libBatchReport.duplicateCount}</div>
+                    <div className="rounded-lg bg-rose-100 py-1 font-bold">فشل: {libBatchReport.failedCount}</div>
+                  </div>
+                  {libBatchReport.failures.length > 0 && (
+                    <div className="space-y-0.5 text-[10px] font-bold text-rose-900">
+                      {libBatchReport.failures.map((f, idx) => (
+                        <p key={idx}>• {f.fileName}: {f.reason}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </form>
 
-            {/* Indexed Files List */}
-            <div className="space-y-2">
-              <h3 className="text-sm font-black text-[#0d254c]">
-                الملفات المفهرسة ({curriculumFiles.length})
-              </h3>
-              {curriculumFiles.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-5 text-center text-xs font-bold text-slate-500">
-                  لا توجد ملفات مرفوعة بعد. ارفعي أول كتاب أو مذكرة لتبدأ الأستاذة سونيا الشرح منها.
+            {/* Owner Review Queue: محتاج تأكيد */}
+            {pendingReviews.length > 0 && (
+              <div className="rounded-3xl border-2 border-amber-400 bg-amber-50/70 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-amber-200 text-amber-950 px-2 py-0.5 text-[10px] font-black">
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>مجلد: مكتبة سونيا / محتاج تأكيد</span>
+                    </span>
+                    <h3 className="text-[15px] font-black text-[#0d254c]">
+                      ملفات تحتاج مراجعة وتأكيد المالك ({pendingReviews.length})
+                    </h3>
+                  </div>
                 </div>
-              ) : (
-                curriculumFiles.map((f) => {
-                  const s = getSubjectById(f.subjectId);
-                  return (
-                    <div
-                      key={f.id}
-                      className="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs space-y-1.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-xs font-black text-[#0d254c] truncate">{f.title}</p>
-                          <p className="text-[10.5px] font-semibold text-slate-500">
-                            {s.name} · {f.term === 'term1' ? 'ترم أول' : 'ترم ثاني'} · {f.series} · {f.unit}
-                          </p>
-                        </div>
-                        <span className="shrink-0 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 text-[9.5px] font-bold">
-                          {f.savedInFirebase ? 'Firebase' : 'محلي'}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[10.5px]">
-                        <span className="text-slate-500 flex items-center gap-1">
-                          <FileText className="w-3 h-3" />
-                          {f.fileSize} · ص {f.pageRange || '-'}
-                        </span>
-                        <div className="flex items-center gap-2">
-                          {f.downloadUrl && f.downloadUrl !== '#' && (
+
+                {reviewActionMsg && (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-xs font-bold border ${
+                      reviewActionMsg.type === 'ok'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-900'
+                    }`}
+                  >
+                    {reviewActionMsg.text}
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  {pendingReviews.map((item) => {
+                    const ed = reviewEdits[item.id] || {};
+                    const activeGrade = ed.grade || item.grade;
+                    const activeSubject = ed.subjectId || item.subjectId;
+                    const activeTerm = ed.term || item.term;
+                    const activeType = ed.fileType || normalizeCanonicalFileType(item.fileType);
+                    return (
+                      <div key={item.id} className="rounded-2xl border border-amber-300 bg-white p-3 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-xs font-black text-[#0d254c] truncate">{item.title}</p>
+                            <p className="text-[10.5px] font-bold text-amber-900">{item.reviewReason}</p>
+                            <p className="text-[10px] font-semibold text-slate-600">
+                              الثقة: {item.confidence}% · النطاق: {item.scopeTag} · {item.fileSize} · {item.year}
+                            </p>
+                          </div>
+                          {item.downloadUrl && item.downloadUrl !== '#' && (
                             <a
-                              href={f.downloadUrl}
+                              href={item.downloadUrl}
                               target="_blank"
                               rel="noreferrer"
-                              className="text-[#057a55] font-bold flex items-center gap-0.5"
+                              className="shrink-0 rounded-lg border border-sky-300 bg-sky-50 text-sky-800 px-2 py-1 text-[10px] font-black"
                             >
-                              <Download className="w-3.5 h-3.5" />
-                              تحميل
+                              معاينة Drive
                             </a>
                           )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
+                          <select
+                            value={activeGrade}
+                            onChange={(e) =>
+                              setReviewEdits((prev) => ({
+                                ...prev,
+                                [item.id]: { ...prev[item.id], grade: e.target.value as EducationGrade },
+                              }))
+                            }
+                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
+                          >
+                            {ALL_EGYPTIAN_GRADES.map((g) => (
+                              <option key={g.grade} value={g.grade}>
+                                {g.grade}
+                              </option>
+                            ))}
+                          </select>
+
+                          <select
+                            value={activeSubject}
+                            onChange={(e) =>
+                              setReviewEdits((prev) => ({
+                                ...prev,
+                                [item.id]: { ...prev[item.id], subjectId: e.target.value as SubjectId },
+                              }))
+                            }
+                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
+                          >
+                            {GOVERNMENT_SUBJECTS.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          <select
+                            value={activeTerm}
+                            onChange={(e) =>
+                              setReviewEdits((prev) => ({
+                                ...prev,
+                                [item.id]: { ...prev[item.id], term: e.target.value as 'term1' | 'term2' },
+                              }))
+                            }
+                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
+                          >
+                            <option value="term1">الترم الأول</option>
+                            <option value="term2">الترم الثاني</option>
+                          </select>
+
+                          <select
+                            value={activeType}
+                            onChange={(e) =>
+                              setReviewEdits((prev) => ({
+                                ...prev,
+                                [item.id]: { ...prev[item.id], fileType: e.target.value as CurriculumFileType },
+                              }))
+                            }
+                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
+                          >
+                            {LIBRARY_FILE_TYPES.map((t) => (
+                              <option key={t} value={t}>
+                                {t}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1 border-t border-slate-100">
                           <button
                             type="button"
-                            onClick={() => onDeleteCurriculumFile(f)}
-                            className="text-red-600 font-bold flex items-center gap-0.5 cursor-pointer"
+                            disabled={reviewBusyId === item.id || !driveQuota}
+                            onClick={async () => {
+                              setReviewBusyId(item.id);
+                              setReviewActionMsg(null);
+                              try {
+                                await onApprovePendingReview(item, {
+                                  grade: activeGrade,
+                                  stage: getStageForGrade(activeGrade),
+                                  subjectId: activeSubject,
+                                  subjectName: getSubjectById(activeSubject).name,
+                                  term: activeTerm,
+                                  fileType: activeType,
+                                  scopeTag: 'عام',
+                                });
+                                setReviewActionMsg({
+                                  type: 'ok',
+                                  text: `تم نقل «${item.title}» إلى مجلد ${activeGrade} في Google Drive واعتماده للطلبة ✓`,
+                                });
+                              } catch (err: any) {
+                                setReviewActionMsg({
+                                  type: 'err',
+                                  text: err?.message || 'تعذر نقل واعتماد الملف.',
+                                });
+                              } finally {
+                                setReviewBusyId(null);
+                              }
+                            }}
+                            className="flex-1 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white py-2 px-3 text-[11px] font-black flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>اعتماد ونقل لمكانه في Drive</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={reviewBusyId === item.id}
+                            onClick={() => setDeleteConfirmTarget({ kind: 'pending', item })}
+                            className="rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 py-2 px-3 text-[11px] font-black flex items-center gap-1 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
-                            حذف
+                            <span>حذف</span>
                           </button>
                         </div>
                       </div>
-                    </div>
-                  );
-                })
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* JSON Library Backup & Restore Card */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm space-y-2.5">
+              <h3 className="text-sm font-black text-[#0d254c]">
+                نسخة احتياطية واستعادة فهرس المكتبة (JSON)
+              </h3>
+              <p className="text-[11px] font-semibold text-slate-600">
+                تصدير كل بطاقات المكتبة وبصماتها واستعادتها لاحقاً مع منع تكرار أي ملف تلقائياً.
+              </p>
+
+              <label className="flex items-center gap-2 text-[11px] font-bold text-[#0d254c] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={backupSaveToDrive}
+                  onChange={(e) => setBackupSaveToDrive(e.target.checked)}
+                  className="accent-[#057a55] w-3.5 h-3.5"
+                />
+                <span>حفظ نسخة أيضاً داخل مجلد «مكتبة سونيا / نسخ احتياطي» في Drive</span>
+              </label>
+
+              {backupMsg && (
+                <div
+                  className={`rounded-xl px-3 py-2 text-[11px] font-bold border ${
+                    backupMsg.type === 'ok'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  {backupMsg.text}
+                </div>
+              )}
+
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={handleRestoreFilePicked}
+              />
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={backupBusy || !onExportLibraryBackup}
+                  onClick={() => void handleExportBackupClick()}
+                  className="rounded-xl bg-[#0c2246] text-[#fbf0be] py-2 px-3 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>تصدير JSON</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={backupBusy || !onRestoreLibraryBackup}
+                  onClick={() => restoreInputRef.current?.click()}
+                  className="rounded-xl border border-[#057a55] bg-emerald-50 text-[#057a55] py-2 px-3 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>استعادة من JSON</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Indexed Files List (Dynamic across all grades) */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-black text-[#0d254c]">
+                  الملفات المعتمدة المفهرسة ({curriculumFiles.length})
+                </h3>
+                <select
+                  value={gradeFilter}
+                  onChange={(e) => setGradeFilter(e.target.value)}
+                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-[#0d254c]"
+                >
+                  <option value="الكل">كل الصفوف ({curriculumFiles.length})</option>
+                  {ALL_EGYPTIAN_GRADES.map((g) => {
+                    const cnt = curriculumFiles.filter(
+                      (f) => (f.grade || 'الصف الثاني الإعدادي') === g.grade
+                    ).length;
+                    if (cnt === 0 && g.grade !== 'الصف الثاني الإعدادي') return null;
+                    return (
+                      <option key={g.grade} value={g.grade}>
+                        {g.grade} ({cnt})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {curriculumFiles.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-5 text-center text-xs font-bold text-slate-500">
+                  لا توجد ملفات مرفوعة بعد. اربطي Google Drive وارفعي أول كتاب أو مذكرة.
+                </div>
+              ) : (
+                curriculumFiles
+                  .filter(
+                    (f) => gradeFilter === 'الكل' || (f.grade || 'الصف الثاني الإعدادي') === gradeFilter
+                  )
+                  .map((f) => {
+                    const s = getSubjectById(f.subjectId);
+                    return (
+                      <div
+                        key={f.id}
+                        className="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-black text-[#0d254c] truncate">{f.title}</p>
+                            <p className="text-[10.5px] font-semibold text-slate-500">
+                              {f.grade || 'الصف الثاني الإعدادي'} · {f.subjectName || s.name} ·{' '}
+                              {f.term === 'term1' ? 'ترم 1' : 'ترم 2'} · {f.fileType} · {f.series}
+                            </p>
+                            {f.driveFolderPath && (
+                              <p className="text-[10px] font-bold text-[#057a55] flex items-center gap-1 mt-0.5 truncate">
+                                <FolderTree className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{f.driveFolderPath}</span>
+                              </p>
+                            )}
+                          </div>
+                          <span className="shrink-0 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 text-[9.5px] font-bold">
+                            {f.driveFileId ? 'Google Drive' : f.savedInFirebase ? 'Firestore' : 'محلي'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[10.5px]">
+                          <span className="text-slate-500 flex items-center gap-1 truncate">
+                            <FileText className="w-3 h-3 shrink-0" />
+                            <span>
+                              {f.fileSize} · {f.year || '2026/2027'}
+                              {f.confidence !== undefined ? ` · ثقة ${f.confidence}%` : ''}
+                              {f.fileHash ? ` · #${f.fileHash.slice(0, 8)}` : ''}
+                            </span>
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {f.downloadUrl && f.downloadUrl !== '#' && (
+                              <a
+                                href={f.downloadUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-[#057a55] font-bold flex items-center gap-0.5"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                فتح
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setDeleteConfirmTarget({ kind: 'file', item: f })}
+                              className="text-red-600 font-bold flex items-center gap-0.5 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              حذف
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
               )}
             </div>
           </section>
@@ -1630,6 +2435,38 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
           </section>
         )}
       </main>
+
+      {/* Custom React Confirmation Modal before deleting any Drive + Firestore record */}
+      {deleteConfirmTarget && (
+        <div className="fixed inset-0 z-50 bg-[#081834]/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-3xl border-2 border-[#e0b94b] bg-[#fdfaf0] p-5 text-[#0d254c] shadow-2xl space-y-3">
+            <h3 className="text-sm font-black">تأكيد حذف الملف</h3>
+            <p className="text-xs font-bold text-slate-700 leading-relaxed">
+              هل أنت متأكد من حذف{' '}
+              <strong className="text-[#0c2246]">«{deleteConfirmTarget.item.title}»</strong>؟
+              سيتم حذف البطاقة من المكتبة وحذف الملف من Google Drive لحساب المدرسة.
+            </p>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => void handleConfirmDelete()}
+                className="flex-1 rounded-xl bg-rose-600 hover:bg-rose-700 text-white py-2 text-xs font-black cursor-pointer disabled:opacity-60"
+              >
+                {deleteBusy ? 'جاري الحذف...' : 'نعم، احذف نهائياً'}
+              </button>
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => setDeleteConfirmTarget(null)}
+                className="flex-1 rounded-xl border border-slate-300 bg-white text-[#0d254c] py-2 text-xs font-black cursor-pointer disabled:opacity-60"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

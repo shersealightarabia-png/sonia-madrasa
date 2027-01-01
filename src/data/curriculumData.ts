@@ -1,4 +1,37 @@
-import { SubjectInfo, SubjectId, SubjectProgress } from '../types';
+import {
+  SubjectInfo,
+  SubjectId,
+  SubjectProgress,
+  EducationStage,
+  EducationGrade,
+  CurriculumFileType,
+} from '../types';
+
+export const ALL_EGYPTIAN_STAGES: EducationStage[] = [
+  'المرحلة الابتدائية',
+  'المرحلة الإعدادية',
+  'المرحلة الثانوية',
+];
+
+export const ALL_EGYPTIAN_GRADES: Array<{ grade: EducationGrade; stage: EducationStage }> = [
+  { grade: 'الصف الأول الابتدائي', stage: 'المرحلة الابتدائية' },
+  { grade: 'الصف الثاني الابتدائي', stage: 'المرحلة الابتدائية' },
+  { grade: 'الصف الثالث الابتدائي', stage: 'المرحلة الابتدائية' },
+  { grade: 'الصف الرابع الابتدائي', stage: 'المرحلة الابتدائية' },
+  { grade: 'الصف الخامس الابتدائي', stage: 'المرحلة الابتدائية' },
+  { grade: 'الصف السادس الابتدائي', stage: 'المرحلة الابتدائية' },
+  { grade: 'الصف الأول الإعدادي', stage: 'المرحلة الإعدادية' },
+  { grade: 'الصف الثاني الإعدادي', stage: 'المرحلة الإعدادية' },
+  { grade: 'الصف الثالث الإعدادي', stage: 'المرحلة الإعدادية' },
+  { grade: 'الصف الأول الثانوي', stage: 'المرحلة الثانوية' },
+  { grade: 'الصف الثاني الثانوي', stage: 'المرحلة الثانوية' },
+  { grade: 'الصف الثالث الثانوي', stage: 'المرحلة الثانوية' },
+];
+
+export function getStageForGrade(grade: EducationGrade): EducationStage {
+  const found = ALL_EGYPTIAN_GRADES.find((g) => g.grade === grade);
+  return found ? found.stage : 'المرحلة الإعدادية';
+}
 
 export const MARKET_SERIES = [
   'كتاب الوزارة',
@@ -9,16 +42,48 @@ export const MARKET_SERIES = [
   'الشاطر',
   'المتفوق',
   'الإنقاذ',
+  'سلاح التلميذ',
+  'قطر الندى',
+  'بكار',
   'مذكرات المدرسين',
 ] as const;
 
+export const LIBRARY_FILE_TYPES: CurriculumFileType[] = [
+  'كتاب الوزارة',
+  'كتاب خارجي',
+  'مذكرات',
+  'ملخصات',
+  'بنك أسئلة',
+  'امتحانات بالإجابات',
+  'مراجعات نهائية',
+];
+
 export const FILE_TYPES = [
   'كتاب الوزارة',
-  'مذكرة شرح',
-  'مراجعة نهائية',
+  'كتاب خارجي',
+  'مذكرات',
+  'ملخصات',
   'بنك أسئلة',
-  'نموذج امتحان',
+  'امتحانات بالإجابات',
+  'مراجعات نهائية',
 ] as const;
+
+export function normalizeCanonicalFileType(fileType: string): CurriculumFileType {
+  const t = (fileType || '').trim();
+  if (t === 'مذكرة شرح' || t === 'مذكرات') return 'مذكرات';
+  if (t === 'مراجعة نهائية' || t === 'مراجعات نهائية') return 'مراجعات نهائية';
+  if (t === 'نموذج امتحان' || t === 'امتحانات بالإجابات') return 'امتحانات بالإجابات';
+  if (t === 'كتاب الوزارة') return 'كتاب الوزارة';
+  if (t === 'كتاب خارجي') return 'كتاب خارجي';
+  if (t === 'ملخصات') return 'ملخصات';
+  if (t === 'بنك أسئلة') return 'بنك أسئلة';
+  return 'مذكرات';
+}
+
+export function areEquivalentFileTypes(a: string, b: string): boolean {
+  if (a.trim() === b.trim()) return true;
+  return normalizeCanonicalFileType(a) === normalizeCanonicalFileType(b);
+}
 
 // Strictly 8 subjects for 2nd Prep Egyptian Government Arabic (2026/2027)
 // No languages schools, experimental, private, Azhari, or French.
@@ -354,17 +419,29 @@ export function isSlotFulfilled(
     term: 'term1' | 'term2';
     fileType: string;
     series: string;
+    grade?: string;
+    needsReview?: boolean;
   }>
 ): boolean {
   const targetKey = getSlotDedupeKey(slot);
   return files.some((f) => {
+    if (f.needsReview) return false;
+    if (f.grade && f.grade !== 'الصف الثاني الإعدادي') return false;
     if (getSlotDedupeKey(f) === targetKey) return true;
     if (
       !COMMERCIAL_SERIES_SET.has(slot.series.trim()) &&
       !COMMERCIAL_SERIES_SET.has((f.series || '').trim()) &&
       f.subjectId === slot.subjectId &&
       f.term === slot.term &&
-      f.fileType.trim() === slot.fileType.trim()
+      areEquivalentFileTypes(f.fileType, slot.fileType)
+    ) {
+      return true;
+    }
+    if (
+      COMMERCIAL_SERIES_SET.has(slot.series.trim()) &&
+      f.series.trim() === slot.series.trim() &&
+      f.subjectId === slot.subjectId &&
+      f.term === slot.term
     ) {
       return true;
     }

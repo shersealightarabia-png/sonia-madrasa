@@ -5,6 +5,13 @@ import {
   SubjectId,
   SubjectProgress,
   CurriculumFileRecord,
+  CurriculumFileType,
+  EducationGrade,
+  EducationStage,
+  PendingReviewLibraryItem,
+  DriveQuotaInfo,
+  AddCurriculumFileResult,
+  LibraryBackupPayload,
   LessonPageContext,
   QuizAttempt,
   HomeworkItem,
@@ -15,7 +22,12 @@ import {
   ScreenRoute,
   OfficeTab,
 } from './types';
-import { createInitialProgress, getSubjectById } from './data/curriculumData';
+import {
+  createInitialProgress,
+  getStageForGrade,
+  getSubjectById,
+  normalizeCanonicalFileType,
+} from './data/curriculumData';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { unlockAudioPlayback } from './lib/audioUnlock';
 import { wakeUpSoniaBackend } from './lib/koreVoiceClient';
@@ -42,15 +54,16 @@ import { RegistrationScreen } from './components/RegistrationScreen';
 import { AccountScreen } from './components/AccountScreen';
 import { Classroom } from './components/Classroom';
 import { TeacherOffice } from './components/TeacherOffice';
-import { AddCurriculumFileResult } from './components/BatchCurriculumDownloader';
 import { StudentSubjectsDownloads } from './components/StudentSubjectsDownloads';
 import { BottomDock, DockTarget } from './components/BottomDock';
 import {
   auth,
   db,
-  storage,
   googleProvider,
   facebookProvider,
+  connectSchoolGoogleDrive,
+  getDriveAccessToken,
+  clearDriveAccessToken,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
@@ -67,14 +80,22 @@ import {
   where,
   limit,
   serverTimestamp,
-  ref,
-  uploadBytes,
-  getDownloadURL,
-  deleteObject,
   OperationType,
   handleFirestoreError,
   User,
 } from './lib/firebase';
+import {
+  SCHOOL_DRIVE_EMAIL,
+  getDriveAccountAndQuota,
+  ensureOrganizedLibraryFolder,
+  uploadFileToDriveFolder,
+  moveDriveFileToFolder,
+  deleteDriveFile,
+  saveBackupFileToDrive,
+  formatBytesArabic,
+} from './lib/googleDriveClient';
+import { computeFileSha256, extractFirstPagesText } from './lib/pdfFirstPages';
+import { classifyCurriculumFile } from './lib/curriculumClassifier';
 
 const STORAGE_KEYS = {
   profile: 'sonia_v2_profile',
@@ -125,7 +146,6 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const storageUnavailableRef = React.useRef<string | null>(null);
 
   const isOwner = Boolean(
     firebaseUser &&
@@ -142,6 +162,10 @@ export default function App() {
   const [curriculumFiles, setCurriculumFiles] = useState<CurriculumFileRecord[]>(() =>
     readLocal<CurriculumFileRecord[]>(STORAGE_KEYS.files, [])
   );
+  const [pendingReviews, setPendingReviews] = useState<PendingReviewLibraryItem[]>([]);
+  const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(null);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [driveConnecting, setDriveConnecting] = useState(false);
   const [quizzes, setQuizzes] = useState<QuizAttempt[]>(() =>
     readLocal<QuizAttempt[]>(STORAGE_KEYS.quizzes, [])
   );
@@ -519,28 +543,44 @@ export default function App() {
           }
         }
 
-        // Load shared curriculum files
+        // Load shared curriculum files (cards & text index only)
         const filesSnap = await getDocs(
           query(
             collection(db, 'curriculum_files'),
             where('subjectId', 'in', ['arabic', 'math', 'science', 'social', 'english', 'religion', 'art', 'ict']),
-            limit(250)
+            limit(300)
           )
         );
         if (!cancelled) {
           const list: CurriculumFileRecord[] = [];
           filesSnap.forEach((d) => {
             const f = d.data();
+            const grade = (f.grade as EducationGrade) || 'الصف الثاني الإعدادي';
+            const stage = (f.stage as EducationStage) || getStageForGrade(grade);
+            const subId = (f.subjectId as SubjectId) || 'arabic';
             list.push({
               id: d.id,
               title: f.title || '',
-              subjectId: f.subjectId as SubjectId,
+              stage,
+              grade,
+              subjectId: subId,
+              subjectName: f.subjectName || getSubjectById(subId).name,
               term: f.term === 'term2' ? 'term2' : 'term1',
               unit: f.unit || '',
               lesson: f.lesson || '',
               pageRange: f.pageRange || '-',
-              fileType: f.fileType || 'مذكرة شرح',
+              fileType: (f.fileType as CurriculumFileType) || 'مذكرات',
               series: f.series || 'كتاب الوزارة',
+              year: f.year || '2026/2027',
+              confidence: typeof f.confidence === 'number' ? f.confidence : 100,
+              fileHash: f.fileHash || '',
+              fileSizeBytes: typeof f.fileSizeBytes === 'number' ? f.fileSizeBytes : 0,
+              driveFileId: f.driveFileId || '',
+              driveFolderId: f.driveFolderId || '',
+              driveFolderPath: f.driveFolderPath || '',
+              scopeTag: f.scopeTag || 'عام',
+              needsReview: Boolean(f.needsReview),
+              reviewReason: f.reviewReason || '',
               contentText: f.contentText || '',
               fileName: f.fileName || '',
               fileSize: f.fileSize || '-',
@@ -552,6 +592,61 @@ export default function App() {
             });
           });
           setCurriculumFiles(list);
+        }
+
+        // Load Owner-only Pending Review Queue ('محتاج تأكيد')
+        if (firebaseUser.emailVerified && firebaseUser.email?.toLowerCase() === OWNER_EMAIL) {
+          try {
+            const revSnap = await getDocs(
+              query(
+                collection(db, 'curriculum_pending_review'),
+                where('ownerId', '==', uid),
+                limit(200)
+              )
+            );
+            if (!cancelled) {
+              const revList: PendingReviewLibraryItem[] = [];
+              revSnap.forEach((d) => {
+                const r = d.data();
+                const grade = (r.grade as EducationGrade) || 'الصف الثاني الإعدادي';
+                const stage = (r.stage as EducationStage) || getStageForGrade(grade);
+                const subId = (r.subjectId as SubjectId) || 'arabic';
+                revList.push({
+                  id: d.id,
+                  title: r.title || '',
+                  stage,
+                  grade,
+                  subjectId: subId,
+                  subjectName: r.subjectName || getSubjectById(subId).name,
+                  term: r.term === 'term2' ? 'term2' : 'term1',
+                  unit: r.unit || 'الوحدة الأولى',
+                  lesson: r.lesson || '',
+                  fileType: (r.fileType as CurriculumFileType) || 'مذكرات',
+                  series: r.series || 'مذكرات المدرسين',
+                  year: r.year || '2026/2027',
+                  confidence: typeof r.confidence === 'number' ? r.confidence : 50,
+                  fileHash: r.fileHash || '',
+                  fileSizeBytes: typeof r.fileSizeBytes === 'number' ? r.fileSizeBytes : 0,
+                  fileSize: r.fileSize || '-',
+                  fileName: r.fileName || '',
+                  driveFileId: r.driveFileId || '',
+                  driveFolderId: r.driveFolderId || '',
+                  driveFolderPath: r.driveFolderPath || 'مكتبة سونيا / محتاج تأكيد',
+                  downloadUrl: r.downloadUrl || '#',
+                  scopeTag: r.scopeTag || 'عام',
+                  reviewReason: r.reviewReason || 'بانتظار تأكيد المالك',
+                  contentText: r.contentText || '',
+                  ownerId: r.ownerId || uid,
+                  createdAt: r.createdAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
+                });
+              });
+              setPendingReviews(revList);
+            }
+          } catch (revErr) {
+            console.warn('Could not load pending reviews:', revErr);
+          }
+        } else if (!cancelled) {
+          setPendingReviews([]);
         }
       } catch (err) {
         console.error('Failed loading Firebase data:', err);
@@ -732,109 +827,642 @@ export default function App() {
     }
   };
 
+  const refreshDriveQuota = useCallback(async (): Promise<DriveQuotaInfo | null> => {
+    const token = getDriveAccessToken();
+    if (!token) {
+      setDriveQuota(null);
+      return null;
+    }
+    try {
+      const qInfo = await getDriveAccountAndQuota(token);
+      setDriveQuota(qInfo);
+      setDriveError(null);
+      return qInfo;
+    } catch (err: any) {
+      setDriveQuota(null);
+      setDriveError(err?.message || 'تعذر قراءة مساحة Google Drive');
+      return null;
+    }
+  }, []);
+
+  const handleConnectSchoolDrive = async (): Promise<DriveQuotaInfo | null> => {
+    setDriveError(null);
+    setDriveConnecting(true);
+    try {
+      const { user, accessToken } = await connectSchoolGoogleDrive();
+      setFirebaseUser(user);
+      const qInfo = await getDriveAccountAndQuota(accessToken);
+      setDriveQuota(qInfo);
+      return qInfo;
+    } catch (err: any) {
+      clearDriveAccessToken();
+      setDriveQuota(null);
+      setDriveError(
+        err?.code === 'auth/popup-closed-by-user'
+          ? 'تم إغلاق نافذة ربط Google Drive قبل استكمال الإذن.'
+          : err?.message || `تعذر ربط Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL})`
+      );
+      return null;
+    } finally {
+      setDriveConnecting(false);
+    }
+  };
+
+  const handleDisconnectSchoolDrive = () => {
+    clearDriveAccessToken();
+    setDriveQuota(null);
+    setDriveError(null);
+  };
+
   const handleAddCurriculumFile = async (
     data: Omit<CurriculumFileRecord, 'id' | 'ownerId' | 'createdAt' | 'downloadUrl' | 'storagePath' | 'savedInFirebase'>,
     rawFile: File | null,
-    fallbackDownloadUrl?: string
-  ): Promise<AddCurriculumFileResult> => {
-    if (!isOwner) {
-      throw new Error('هذه الميزة متاحة لحساب المالك فقط (soniaalmodaresa@gmail.com).');
+    fallbackDownloadUrl?: string,
+    ingestOptions?: {
+      autoClassify?: boolean;
+      overrideGrade?: EducationGrade;
+      overrideStage?: EducationStage;
     }
+  ): Promise<AddCurriculumFileResult> => {
+    if (!isOwner || !firebaseUser) {
+      throw new Error(`هذه الميزة متاحة لحساب المالك فقط (${SCHOOL_DRIVE_EMAIL}).`);
+    }
+
     const fileId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    let fileHash = data.fileHash || '';
+    let fileSizeBytes = rawFile ? rawFile.size : Number(data.fileSizeBytes || 0);
+    let extractedText = data.contentText || '';
+
+    if (rawFile) {
+      if (!fileHash) {
+        fileHash = await computeFileSha256(rawFile);
+      }
+      const existingApprovedDup = curriculumFiles.find((f) => f.fileHash && f.fileHash === fileHash);
+      const existingPendingDup = pendingReviews.find((p) => p.fileHash && p.fileHash === fileHash);
+      if (existingApprovedDup || existingPendingDup) {
+        const dupTitle = existingApprovedDup?.title || existingPendingDup?.title || rawFile.name;
+        throw new Error(`DUPLICATE_FILE::ملف مكرر بنفس البصمة (${dupTitle}) — تم رفض التكرار فوراً.`);
+      }
+
+      const firstPages = await extractFirstPagesText(rawFile, rawFile.name);
+      if (firstPages.text && firstPages.text.trim().length > 0) {
+        extractedText = extractedText.trim()
+          ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
+          : firstPages.text;
+      }
+    }
+
+    const classified = ingestOptions?.autoClassify
+      ? classifyCurriculumFile({
+          fileName: data.fileName || data.title || rawFile?.name || 'file.pdf',
+          extractedText,
+          overrideStage: ingestOptions.overrideStage,
+          overrideGrade: ingestOptions.overrideGrade,
+        })
+      : classifyCurriculumFile({
+          fileName: data.fileName || data.title || rawFile?.name || 'file.pdf',
+          extractedText,
+          overrideStage: data.stage || (data.grade ? getStageForGrade(data.grade) : 'المرحلة الإعدادية'),
+          overrideGrade: data.grade || 'الصف الثاني الإعدادي',
+          overrideSubjectId: data.subjectId,
+          overrideTerm: data.term,
+          overrideFileType: normalizeCanonicalFileType(data.fileType),
+          overrideSeries: data.series,
+        });
+
+    const resolvedStage: EducationStage = data.stage || classified.stage;
+    const resolvedGrade: EducationGrade = data.grade || classified.grade;
+    const resolvedSubjectId: SubjectId = ingestOptions?.autoClassify ? classified.subjectId : data.subjectId;
+    const resolvedSubjectName =
+      ingestOptions?.autoClassify
+        ? classified.subjectName
+        : data.subjectName || getSubjectById(resolvedSubjectId).name;
+    const resolvedTerm: 'term1' | 'term2' = ingestOptions?.autoClassify ? classified.term : data.term;
+    const resolvedFileType: CurriculumFileType = ingestOptions?.autoClassify
+      ? classified.fileType
+      : normalizeCanonicalFileType(data.fileType);
+    const resolvedSeries = ingestOptions?.autoClassify ? classified.series : data.series || classified.series;
+    const resolvedYear = data.year || classified.year || '2026/2027';
+    const resolvedNeedsReview =
+      typeof data.needsReview === 'boolean' ? data.needsReview : classified.needsReview;
+    const resolvedReviewReason = data.reviewReason || classified.reviewReason;
+    const resolvedScopeTag = data.scopeTag || classified.scopeTag;
+    const resolvedConfidence =
+      typeof data.confidence === 'number' ? data.confidence : classified.confidence;
+
+    const cleanTitle = (
+      data.title ||
+      (rawFile ? rawFile.name.replace(/\.[^.]+$/, '') : `${resolvedFileType} — ${resolvedSubjectName}`)
+    )
+      .trim()
+      .slice(0, 200);
+
+    const safeFileSize =
+      data.fileSize || (rawFile ? formatBytesArabic(rawFile.size) : formatBytesArabic(extractedText.length));
+    const finalContentText =
+      extractedText.trim() ||
+      `[${cleanTitle}]\nالمادة: ${resolvedSubjectName} (${resolvedGrade} — ${resolvedTerm === 'term1' ? 'الترم الأول' : 'الترم الثاني'})\nالنوع: ${resolvedFileType}\nالسنة: ${resolvedYear}`;
+
     let downloadUrl =
       fallbackDownloadUrl && /^https?:\/\//i.test(fallbackDownloadUrl)
         ? fallbackDownloadUrl.slice(0, 1000)
         : '#';
-    let storagePath = '';
-    let savedInFirebase = false;
+    let driveFileId = data.driveFileId || '';
+    let driveFolderId = data.driveFolderId || '';
+    let driveFolderPath = data.driveFolderPath || '';
     let storageUploaded = false;
-    let storageNote: string | undefined;
 
-    if (firebaseUser) {
-      if (rawFile) {
-        if (storageUnavailableRef.current) {
-          storageNote = storageUnavailableRef.current;
-        } else {
-          try {
-            storagePath = `curriculum/prep_2/${data.subjectId}/${data.term}/${fileId}_${rawFile.name}`;
-            const storageRef = ref(storage, storagePath);
-            await Promise.race([
-              uploadBytes(storageRef, rawFile),
-              new Promise<never>((_, reject) =>
-                window.setTimeout(() => reject(new Error('STORAGE_TIMEOUT')), 6500)
-              ),
-            ]);
-            downloadUrl = await getDownloadURL(storageRef);
-            storageUploaded = true;
-          } catch (storageErr: any) {
-            const code = storageErr?.code || storageErr?.message || 'STORAGE_UNAVAILABLE';
-            storagePath = '';
-            storageNote = `تنبيه Firebase Storage (${code}): رفع ملفات PDF إلى Storage قد يتطلب خطة Blaze في المشاريع الجديدة. تم تفعيل البديل المجاني تلقائياً: حفظ النصوص والفهارس في Firestore (خطة Spark مجانية بدون كارت) وتعمل للطالب بدون نت.`;
-            if (
-              String(code).includes('bucket-not-found') ||
-              String(code).includes('unauthorized') ||
-              String(code).includes('STORAGE_TIMEOUT') ||
-              String(code).includes('retry-limit')
-            ) {
-              storageUnavailableRef.current = storageNote;
-            }
-          }
-        }
+    if (rawFile) {
+      const token = getDriveAccessToken();
+      if (!token) {
+        throw new Error(
+          `يرجى ربط Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً ليتم حفظ الملف في Drive مباشرة.`
+        );
       }
 
-      const path = `curriculum_files/${fileId}`;
+      const quota = await getDriveAccountAndQuota(token);
+      setDriveQuota(quota);
+      if (quota.freeBytes < rawFile.size) {
+        throw new Error(
+          `المساحة المتاحة في Google Drive (${formatBytesArabic(quota.freeBytes)}) غير كافية لحجم الملف (${formatBytesArabic(rawFile.size)}).`
+        );
+      }
+
+      const folder = await ensureOrganizedLibraryFolder(token, {
+        stage: resolvedStage,
+        grade: resolvedGrade,
+        subjectName: resolvedSubjectName,
+        term: resolvedTerm,
+        fileType: resolvedFileType,
+        needsReview: resolvedNeedsReview,
+      });
+      const uploaded = await uploadFileToDriveFolder(
+        token,
+        rawFile,
+        data.fileName || rawFile.name,
+        folder.folderId,
+        `${cleanTitle} | ${resolvedGrade} | ${resolvedSubjectName} | ${resolvedYear}`
+      );
+      driveFileId = uploaded.driveFileId;
+      driveFolderId = uploaded.driveFolderId;
+      driveFolderPath = folder.folderPath;
+      downloadUrl = uploaded.webViewLink || uploaded.downloadUrl;
+      fileSizeBytes = uploaded.sizeBytes || rawFile.size;
+      storageUploaded = true;
+      void refreshDriveQuota();
+    }
+
+    if (resolvedNeedsReview && driveFileId) {
+      const reviewPath = `curriculum_pending_review/${fileId}`;
       try {
-        await setDoc(doc(db, 'curriculum_files', fileId), {
-          title: data.title.slice(0, 200),
-          subjectId: data.subjectId,
-          term: data.term,
-          unit: data.unit.slice(0, 120),
-          lesson: data.lesson.slice(0, 160),
-          pageRange: data.pageRange.slice(0, 60),
-          fileType: data.fileType,
-          series: data.series.slice(0, 80),
-          contentText: data.contentText.slice(0, 180000),
-          fileName: data.fileName.slice(0, 180),
-          fileSize: data.fileSize.slice(0, 40),
+        await setDoc(doc(db, 'curriculum_pending_review', fileId), {
+          title: cleanTitle,
+          stage: resolvedStage,
+          grade: resolvedGrade,
+          subjectId: resolvedSubjectId,
+          subjectName: resolvedSubjectName.slice(0, 80),
+          term: resolvedTerm,
+          unit: (data.unit || 'الوحدة الأولى').slice(0, 120),
+          lesson: (data.lesson || cleanTitle).slice(0, 160),
+          fileType: resolvedFileType,
+          series: resolvedSeries.slice(0, 80),
+          year: resolvedYear.slice(0, 40),
+          confidence: Math.min(100, Math.max(0, Math.round(resolvedConfidence))),
+          fileHash: (fileHash || fileId).slice(0, 128),
+          fileSizeBytes: Math.max(0, Math.round(fileSizeBytes)),
+          fileSize: safeFileSize.slice(0, 40),
+          fileName: (data.fileName || rawFile?.name || cleanTitle).slice(0, 180),
+          driveFileId,
+          driveFolderId,
+          driveFolderPath: driveFolderPath.slice(0, 400),
           downloadUrl,
-          storagePath,
+          scopeTag: resolvedScopeTag,
+          reviewReason: resolvedReviewReason.slice(0, 400),
+          contentText: finalContentText.slice(0, 180000),
           ownerId: firebaseUser.uid,
           createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
-        savedInFirebase = true;
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
+        handleFirestoreError(err, OperationType.CREATE, reviewPath);
       }
+
+      const pendingItem: PendingReviewLibraryItem = {
+        id: fileId,
+        title: cleanTitle,
+        stage: resolvedStage,
+        grade: resolvedGrade,
+        subjectId: resolvedSubjectId,
+        subjectName: resolvedSubjectName,
+        term: resolvedTerm,
+        unit: data.unit || 'الوحدة الأولى',
+        lesson: data.lesson || cleanTitle,
+        fileType: resolvedFileType,
+        series: resolvedSeries,
+        year: resolvedYear,
+        confidence: resolvedConfidence,
+        fileHash: fileHash || fileId,
+        fileSizeBytes,
+        fileSize: safeFileSize,
+        fileName: data.fileName || rawFile?.name || cleanTitle,
+        driveFileId,
+        driveFolderId,
+        driveFolderPath: driveFolderPath || 'مكتبة سونيا / محتاج تأكيد',
+        downloadUrl,
+        scopeTag: resolvedScopeTag,
+        reviewReason: resolvedReviewReason,
+        contentText: finalContentText.slice(0, 180000),
+        ownerId: firebaseUser.uid,
+        createdAt: new Date().toISOString(),
+      };
+      setPendingReviews((prev) => [pendingItem, ...prev]);
+
+      return {
+        savedInFirebase: true,
+        storageUploaded,
+        needsReview: true,
+        reviewReason: resolvedReviewReason,
+        driveFileId,
+        driveFolderPath,
+        fileHash,
+        confidence: resolvedConfidence,
+        detectedStage: resolvedStage,
+        detectedGrade: resolvedGrade,
+        detectedSubjectId: resolvedSubjectId,
+        detectedTerm: resolvedTerm,
+        detectedFileType: resolvedFileType,
+        storageNote: `تم حفظ الملف في Drive (${driveFolderPath}) وإضافته لقائمة «محتاج تأكيد» لمراجعتك.`,
+      };
+    }
+
+    const cardPath = `curriculum_files/${fileId}`;
+    try {
+      await setDoc(doc(db, 'curriculum_files', fileId), {
+        title: cleanTitle,
+        stage: resolvedStage,
+        grade: resolvedGrade,
+        subjectId: resolvedSubjectId,
+        subjectName: resolvedSubjectName.slice(0, 80),
+        term: resolvedTerm,
+        unit: (data.unit || 'الوحدة الأولى').slice(0, 120),
+        lesson: (data.lesson || cleanTitle).slice(0, 160),
+        pageRange: (data.pageRange || 'PDF').slice(0, 60),
+        fileType: resolvedFileType,
+        series: resolvedSeries.slice(0, 80),
+        year: resolvedYear.slice(0, 40),
+        confidence: Math.min(100, Math.max(0, Math.round(resolvedConfidence))),
+        fileHash: (fileHash || '').slice(0, 128),
+        fileSizeBytes: Math.max(0, Math.round(fileSizeBytes)),
+        driveFileId,
+        driveFolderId,
+        driveFolderPath: driveFolderPath.slice(0, 400),
+        scopeTag: resolvedScopeTag,
+        needsReview: false,
+        reviewReason: resolvedReviewReason.slice(0, 300),
+        contentText: finalContentText.slice(0, 180000),
+        fileName: (data.fileName || rawFile?.name || cleanTitle).slice(0, 180),
+        fileSize: safeFileSize.slice(0, 40),
+        downloadUrl,
+        storagePath: driveFolderPath ? `gdrive://${driveFileId}` : '',
+        ownerId: firebaseUser.uid,
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, cardPath);
     }
 
     const record: CurriculumFileRecord = {
       ...data,
       id: fileId,
-      ownerId: firebaseUser?.uid || 'local',
+      title: cleanTitle,
+      stage: resolvedStage,
+      grade: resolvedGrade,
+      subjectId: resolvedSubjectId,
+      subjectName: resolvedSubjectName,
+      term: resolvedTerm,
+      fileType: resolvedFileType,
+      series: resolvedSeries,
+      year: resolvedYear,
+      confidence: resolvedConfidence,
+      fileHash,
+      fileSizeBytes,
+      driveFileId,
+      driveFolderId,
+      driveFolderPath,
+      scopeTag: resolvedScopeTag,
+      needsReview: false,
+      reviewReason: resolvedReviewReason,
+      contentText: finalContentText.slice(0, 180000),
+      fileSize: safeFileSize,
+      ownerId: firebaseUser.uid,
       downloadUrl,
-      storagePath,
+      storagePath: driveFolderPath ? `gdrive://${driveFileId}` : '',
       createdAt: new Date().toISOString(),
-      savedInFirebase,
+      savedInFirebase: true,
     };
     setCurriculumFiles((prev) => [record, ...prev]);
-    return { savedInFirebase, storageUploaded, storageNote };
+
+    return {
+      savedInFirebase: true,
+      storageUploaded,
+      needsReview: false,
+      driveFileId,
+      driveFolderPath,
+      fileHash,
+      confidence: resolvedConfidence,
+      detectedStage: resolvedStage,
+      detectedGrade: resolvedGrade,
+      detectedSubjectId: resolvedSubjectId,
+      detectedTerm: resolvedTerm,
+      detectedFileType: resolvedFileType,
+      storageNote: storageUploaded
+        ? `تم الرفع إلى Google Drive (${driveFolderPath}) وحفظ البطاقة والفهرس في Firestore ✓`
+        : 'تم حفظ البطاقة والفهرس في Firestore بنجاح ✓',
+    };
+  };
+
+  const handleApprovePendingReview = async (
+    item: PendingReviewLibraryItem,
+    edits?: Partial<PendingReviewLibraryItem>
+  ): Promise<void> => {
+    if (!isOwner || !firebaseUser) {
+      throw new Error(`هذه الميزة متاحة لحساب المالك فقط (${SCHOOL_DRIVE_EMAIL}).`);
+    }
+    const token = getDriveAccessToken();
+    if (!token) {
+      throw new Error(`اربط Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً لنقل الملف من مجلد محتاج تأكيد.`);
+    }
+
+    const grade = edits?.grade || item.grade;
+    const stage = edits?.stage || getStageForGrade(grade);
+    const subjectId = edits?.subjectId || item.subjectId;
+    const subjectName = edits?.subjectName || getSubjectById(subjectId).name;
+    const term = edits?.term || item.term;
+    const fileType = normalizeCanonicalFileType(edits?.fileType || item.fileType);
+    const series = edits?.series || item.series;
+    const year = edits?.year || item.year || '2026/2027';
+    const title = (edits?.title || item.title).trim().slice(0, 200);
+    const scopeTag = edits?.scopeTag || (item.scopeTag === 'غير متوافق' ? 'عام' : item.scopeTag);
+
+    const destFolder = await ensureOrganizedLibraryFolder(token, {
+      stage,
+      grade,
+      subjectName,
+      term,
+      fileType,
+      needsReview: false,
+    });
+
+    if (item.driveFileId) {
+      await moveDriveFileToFolder(token, item.driveFileId, item.driveFolderId, destFolder.folderId);
+    }
+
+    await setDoc(doc(db, 'curriculum_files', item.id), {
+      title,
+      stage,
+      grade,
+      subjectId,
+      subjectName: subjectName.slice(0, 80),
+      term,
+      unit: (edits?.unit || item.unit || 'الوحدة الأولى').slice(0, 120),
+      lesson: (edits?.lesson || item.lesson || title).slice(0, 160),
+      pageRange: 'PDF',
+      fileType,
+      series: series.slice(0, 80),
+      year: year.slice(0, 40),
+      confidence: 100,
+      fileHash: item.fileHash.slice(0, 128),
+      fileSizeBytes: Math.max(0, Math.round(item.fileSizeBytes || 0)),
+      driveFileId: item.driveFileId,
+      driveFolderId: destFolder.folderId,
+      driveFolderPath: destFolder.folderPath.slice(0, 400),
+      scopeTag,
+      needsReview: false,
+      reviewReason: 'معتمد ومنقول لمكانه الصحيح بواسطة المالك ✓',
+      contentText: item.contentText.slice(0, 180000),
+      fileName: item.fileName.slice(0, 180),
+      fileSize: item.fileSize.slice(0, 40),
+      downloadUrl: item.downloadUrl,
+      storagePath: `gdrive://${item.driveFileId}`,
+      ownerId: firebaseUser.uid,
+      createdAt: serverTimestamp(),
+    });
+
+    await deleteDoc(doc(db, 'curriculum_pending_review', item.id));
+
+    const approvedRecord: CurriculumFileRecord = {
+      id: item.id,
+      title,
+      stage,
+      grade,
+      subjectId,
+      subjectName,
+      term,
+      unit: edits?.unit || item.unit || 'الوحدة الأولى',
+      lesson: edits?.lesson || item.lesson || title,
+      pageRange: 'PDF',
+      fileType,
+      series,
+      year,
+      confidence: 100,
+      fileHash: item.fileHash,
+      fileSizeBytes: item.fileSizeBytes,
+      driveFileId: item.driveFileId,
+      driveFolderId: destFolder.folderId,
+      driveFolderPath: destFolder.folderPath,
+      scopeTag,
+      needsReview: false,
+      reviewReason: 'معتمد بواسطة المالك ✓',
+      contentText: item.contentText,
+      fileName: item.fileName,
+      fileSize: item.fileSize,
+      downloadUrl: item.downloadUrl,
+      storagePath: `gdrive://${item.driveFileId}`,
+      ownerId: firebaseUser.uid,
+      createdAt: new Date().toISOString(),
+      savedInFirebase: true,
+    };
+
+    setCurriculumFiles((prev) => [approvedRecord, ...prev.filter((f) => f.id !== item.id)]);
+    setPendingReviews((prev) => prev.filter((p) => p.id !== item.id));
+    void refreshDriveQuota();
+  };
+
+  const handleDeletePendingReview = async (item: PendingReviewLibraryItem) => {
+    if (!isOwner) return;
+    const token = getDriveAccessToken();
+    if (item.driveFileId && token) {
+      await deleteDriveFile(token, item.driveFileId);
+    }
+    setPendingReviews((prev) => prev.filter((p) => p.id !== item.id));
+    if (firebaseUser) {
+      try {
+        await deleteDoc(doc(db, 'curriculum_pending_review', item.id));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `curriculum_pending_review/${item.id}`);
+      }
+    }
+    void refreshDriveQuota();
   };
 
   const handleDeleteCurriculumFile = async (file: CurriculumFileRecord) => {
     if (!isOwner) return;
+    const token = getDriveAccessToken();
+    if (file.driveFileId && token) {
+      await deleteDriveFile(token, file.driveFileId);
+    }
     setCurriculumFiles((prev) => prev.filter((f) => f.id !== file.id));
     if (firebaseUser && file.savedInFirebase) {
-      if (file.storagePath) {
-        try {
-          await deleteObject(ref(storage, file.storagePath));
-        } catch {}
-      }
       try {
         await deleteDoc(doc(db, 'curriculum_files', file.id));
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `curriculum_files/${file.id}`);
       }
     }
+    void refreshDriveQuota();
+  };
+
+  const handleExportLibraryBackup = async (saveToDrive = false): Promise<{
+    payload: LibraryBackupPayload;
+    driveWebViewLink?: string;
+  }> => {
+    if (!isOwner) {
+      throw new Error(`النسخ الاحتياطي متاح لحساب المالك فقط (${SCHOOL_DRIVE_EMAIL}).`);
+    }
+    const payload: LibraryBackupPayload = {
+      version: 'sonia_library_v1',
+      exportedAt: new Date().toISOString(),
+      schoolAccount: SCHOOL_DRIVE_EMAIL,
+      filesCount: curriculumFiles.length,
+      pendingCount: pendingReviews.length,
+      files: curriculumFiles,
+      pendingReviews,
+    };
+    let driveWebViewLink: string | undefined;
+    if (saveToDrive) {
+      const token = getDriveAccessToken();
+      if (token) {
+        const fname = `sonia-library-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        const res = await saveBackupFileToDrive(token, JSON.stringify(payload, null, 2), fname);
+        driveWebViewLink = res.webViewLink;
+      }
+    }
+    return { payload, driveWebViewLink };
+  };
+
+  const handleRestoreLibraryBackup = async (payload: LibraryBackupPayload): Promise<{
+    restoredFiles: number;
+    restoredPending: number;
+    skippedDuplicates: number;
+  }> => {
+    if (!isOwner || !firebaseUser) {
+      throw new Error(`استعادة النسخة متاحة لحساب المالك فقط (${SCHOOL_DRIVE_EMAIL}).`);
+    }
+    if (!payload || payload.version !== 'sonia_library_v1' || !Array.isArray(payload.files)) {
+      throw new Error('ملف النسخة الاحتياطية غير صالح أو بصيغة غير مدعومة.');
+    }
+
+    const existingIds = new Set([...curriculumFiles.map((f) => f.id), ...pendingReviews.map((p) => p.id)]);
+    const existingHashes = new Set(
+      [...curriculumFiles.map((f) => f.fileHash), ...pendingReviews.map((p) => p.fileHash)].filter(Boolean)
+    );
+
+    let restoredFiles = 0;
+    let restoredPending = 0;
+    let skippedDuplicates = 0;
+    const addedFiles: CurriculumFileRecord[] = [];
+    const addedPending: PendingReviewLibraryItem[] = [];
+
+    for (const f of payload.files) {
+      if (existingIds.has(f.id) || (f.fileHash && existingHashes.has(f.fileHash))) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      const grade = f.grade || 'الصف الثاني الإعدادي';
+      const stage = f.stage || getStageForGrade(grade);
+      await setDoc(doc(db, 'curriculum_files', f.id), {
+        title: (f.title || f.fileName || 'ملف').slice(0, 200),
+        stage,
+        grade,
+        subjectId: f.subjectId,
+        subjectName: (f.subjectName || getSubjectById(f.subjectId).name).slice(0, 80),
+        term: f.term === 'term2' ? 'term2' : 'term1',
+        unit: (f.unit || 'الوحدة الأولى').slice(0, 120),
+        lesson: (f.lesson || '').slice(0, 160),
+        pageRange: (f.pageRange || 'PDF').slice(0, 60),
+        fileType: normalizeCanonicalFileType(f.fileType),
+        series: (f.series || 'كتاب الوزارة').slice(0, 80),
+        year: (f.year || '2026/2027').slice(0, 40),
+        confidence: typeof f.confidence === 'number' ? f.confidence : 100,
+        fileHash: (f.fileHash || '').slice(0, 128),
+        fileSizeBytes: Math.max(0, Math.round(f.fileSizeBytes || 0)),
+        driveFileId: (f.driveFileId || '').slice(0, 180),
+        driveFolderId: (f.driveFolderId || '').slice(0, 180),
+        driveFolderPath: (f.driveFolderPath || '').slice(0, 400),
+        scopeTag: f.scopeTag || 'عام',
+        needsReview: false,
+        reviewReason: (f.reviewReason || '').slice(0, 300),
+        contentText: (f.contentText || '').slice(0, 180000),
+        fileName: (f.fileName || '').slice(0, 180),
+        fileSize: (f.fileSize || '-').slice(0, 40),
+        downloadUrl: (f.downloadUrl || '#').slice(0, 1000),
+        storagePath: (f.storagePath || '').slice(0, 400),
+        ownerId: firebaseUser.uid,
+        createdAt: serverTimestamp(),
+      });
+      existingIds.add(f.id);
+      if (f.fileHash) existingHashes.add(f.fileHash);
+      addedFiles.push({ ...f, stage, grade, ownerId: firebaseUser.uid, savedInFirebase: true });
+      restoredFiles += 1;
+    }
+
+    for (const p of payload.pendingReviews || []) {
+      if (existingIds.has(p.id) || (p.fileHash && existingHashes.has(p.fileHash))) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (!p.driveFileId) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      await setDoc(doc(db, 'curriculum_pending_review', p.id), {
+        title: p.title.slice(0, 200),
+        stage: p.stage || getStageForGrade(p.grade),
+        grade: p.grade,
+        subjectId: p.subjectId,
+        subjectName: (p.subjectName || getSubjectById(p.subjectId).name).slice(0, 80),
+        term: p.term === 'term2' ? 'term2' : 'term1',
+        unit: (p.unit || 'الوحدة الأولى').slice(0, 120),
+        lesson: (p.lesson || '').slice(0, 160),
+        fileType: normalizeCanonicalFileType(p.fileType),
+        series: (p.series || 'مذكرات المدرسين').slice(0, 80),
+        year: (p.year || '2026/2027').slice(0, 40),
+        confidence: typeof p.confidence === 'number' ? p.confidence : 50,
+        fileHash: (p.fileHash || p.id).slice(0, 128),
+        fileSizeBytes: Math.max(0, Math.round(p.fileSizeBytes || 0)),
+        fileSize: (p.fileSize || '-').slice(0, 40),
+        fileName: (p.fileName || '').slice(0, 180),
+        driveFileId: p.driveFileId,
+        driveFolderId: p.driveFolderId || '',
+        driveFolderPath: (p.driveFolderPath || 'مكتبة سونيا / محتاج تأكيد').slice(0, 400),
+        downloadUrl: (p.downloadUrl || '#').slice(0, 1000),
+        scopeTag: p.scopeTag || 'عام',
+        reviewReason: (p.reviewReason || 'مستعاد من نسخة احتياطية').slice(0, 400),
+        contentText: (p.contentText || '').slice(0, 180000),
+        ownerId: firebaseUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      existingIds.add(p.id);
+      if (p.fileHash) existingHashes.add(p.fileHash);
+      addedPending.push({ ...p, ownerId: firebaseUser.uid });
+      restoredPending += 1;
+    }
+
+    if (addedFiles.length > 0) setCurriculumFiles((prev) => [...addedFiles, ...prev]);
+    if (addedPending.length > 0) setPendingReviews((prev) => [...addedPending, ...prev]);
+
+    return { restoredFiles, restoredPending, skippedDuplicates };
   };
 
   const flushSyncQueue = useCallback(async () => {
@@ -1241,6 +1869,10 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    clearDriveAccessToken();
+    setDriveQuota(null);
+    setDriveError(null);
+    setPendingReviews([]);
     try {
       if (firebaseUser) await signOut(auth);
     } catch {}
@@ -1249,6 +1881,14 @@ export default function App() {
     setNavStack([]);
     setScreen('register');
   };
+
+  // Strict RBAC: Students see ONLY approved files belonging to their registered grade
+  const studentVisibleFiles = React.useMemo(() => {
+    const activeGrade = student?.grade || 'الصف الثاني الإعدادي';
+    return curriculumFiles.filter(
+      (f) => !f.needsReview && (f.grade || 'الصف الثاني الإعدادي') === activeGrade
+    );
+  }, [curriculumFiles, student?.grade]);
 
   return (
     <div className="min-h-[100dvh] bg-[#081834]" dir="rtl">
@@ -1265,7 +1905,7 @@ export default function App() {
         <Classroom
           student={student}
           subjectId={selectedSubjectId}
-          curriculumFiles={curriculumFiles}
+          curriculumFiles={studentVisibleFiles}
           initialLessonPage={activeLessonPage}
           micAcquirePromiseRef={micAcquirePromiseRef}
           onClearInitialLessonPage={() => setActiveLessonPage(null)}
@@ -1296,7 +1936,7 @@ export default function App() {
       ) : screen === 'downloads' ? (
         <>
           <StudentSubjectsDownloads
-            curriculumFiles={curriculumFiles}
+            curriculumFiles={studentVisibleFiles}
             onBack={goBack}
             onOpenSubject={(subId) => {
               prepareMicForClassroom();
@@ -1352,7 +1992,18 @@ export default function App() {
             initialTab={officeTab}
             student={student}
             selectedSubjectId={selectedSubjectId}
-            curriculumFiles={curriculumFiles}
+            curriculumFiles={isOwner ? curriculumFiles : studentVisibleFiles}
+            pendingReviews={isOwner ? pendingReviews : []}
+            driveQuota={driveQuota}
+            driveError={driveError}
+            driveConnecting={driveConnecting}
+            onConnectSchoolDrive={handleConnectSchoolDrive}
+            onRefreshDriveQuota={refreshDriveQuota}
+            onDisconnectSchoolDrive={handleDisconnectSchoolDrive}
+            onApprovePendingReview={handleApprovePendingReview}
+            onDeletePendingReview={handleDeletePendingReview}
+            onExportLibraryBackup={handleExportLibraryBackup}
+            onRestoreLibraryBackup={handleRestoreLibraryBackup}
             quizzes={quizzes}
             homework={homework}
             pronunciationLogs={pronunciationLogs}

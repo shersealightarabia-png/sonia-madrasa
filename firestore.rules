@@ -20,6 +20,13 @@ service cloud.firestore {
     function isValidSubject(sub) {
       return sub in ['arabic', 'math', 'science', 'social', 'english', 'religion', 'art', 'ict'];
     }
+    function isValidLibraryFileType(t) {
+      return t in [
+        'كتاب الوزارة', 'كتاب خارجي', 'مذكرات', 'ملخصات',
+        'بنك أسئلة', 'امتحانات بالإجابات', 'مراجعات نهائية',
+        'مذكرة شرح', 'مراجعة نهائية', 'نموذج امتحان'
+      ];
+    }
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'name', 'grade', 'educationType', 'createdAt', 'updatedAt'])
@@ -203,25 +210,79 @@ service cloud.firestore {
     function isValidCurriculumFile(data) {
       return data.keys().hasAll(['title', 'subjectId', 'term', 'fileType', 'ownerId', 'createdAt'])
         && data.keys().hasOnly([
-          'title', 'subjectId', 'term', 'unit', 'lesson', 'pageRange', 'fileType',
-          'series', 'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath',
+          'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'unit', 'lesson',
+          'pageRange', 'fileType', 'series', 'year', 'confidence', 'fileHash', 'fileSizeBytes',
+          'driveFileId', 'driveFolderId', 'driveFolderPath', 'scopeTag', 'needsReview', 'reviewReason',
+          'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath',
           'ownerId', 'createdAt'
         ])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && (!('stage' in data) || data.stage in ['المرحلة الابتدائية', 'المرحلة الإعدادية', 'المرحلة الثانوية'])
+        && (!('grade' in data) || (data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 60))
         && isValidSubject(data.subjectId)
+        && (!('subjectName' in data) || (data.subjectName is string && data.subjectName.size() <= 80))
         && data.term in ['term1', 'term2']
-        && data.fileType in ['كتاب الوزارة', 'مذكرة شرح', 'مراجعة نهائية', 'بنك أسئلة', 'نموذج امتحان']
+        && isValidLibraryFileType(data.fileType)
         && data.ownerId is string && data.ownerId == request.auth.uid
         && (!('unit' in data) || (data.unit is string && data.unit.size() <= 120))
         && (!('lesson' in data) || (data.lesson is string && data.lesson.size() <= 160))
         && (!('pageRange' in data) || (data.pageRange is string && data.pageRange.size() <= 60))
         && (!('series' in data) || (data.series is string && data.series.size() <= 80))
+        && (!('year' in data) || (data.year is string && data.year.size() <= 40))
+        && (!('confidence' in data) || (data.confidence is int && data.confidence >= 0 && data.confidence <= 100))
+        && (!('fileHash' in data) || (data.fileHash is string && data.fileHash.size() <= 128))
+        && (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 2000000000))
+        && (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 180))
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 180))
+        && (!('driveFolderPath' in data) || (data.driveFolderPath is string && data.driveFolderPath.size() <= 400))
+        && (!('scopeTag' in data) || data.scopeTag in ['عام', 'مشترك عام وأزهر', 'أزهري صرف', 'غير متوافق'])
+        && (!('needsReview' in data) || data.needsReview is bool)
+        && (!('reviewReason' in data) || (data.reviewReason is string && data.reviewReason.size() <= 300))
         && (!('contentText' in data) || (data.contentText is string && data.contentText.size() <= 200000))
         && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 180))
         && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 40))
         && (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 1000))
         && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
         && data.createdAt is timestamp;
+    }
+
+    function isValidCurriculumPendingReview(data) {
+      return data.keys().hasAll([
+        'title', 'stage', 'grade', 'subjectId', 'term', 'fileType',
+        'fileHash', 'driveFileId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'unit', 'lesson',
+          'fileType', 'series', 'year', 'confidence', 'fileHash', 'fileSizeBytes', 'fileSize',
+          'fileName', 'driveFileId', 'driveFolderId', 'driveFolderPath', 'downloadUrl',
+          'scopeTag', 'reviewReason', 'contentText', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.stage in ['المرحلة الابتدائية', 'المرحلة الإعدادية', 'المرحلة الثانوية']
+        && data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 60
+        && isValidSubject(data.subjectId)
+        && (!('subjectName' in data) || (data.subjectName is string && data.subjectName.size() <= 80))
+        && data.term in ['term1', 'term2']
+        && (!('unit' in data) || (data.unit is string && data.unit.size() <= 120))
+        && (!('lesson' in data) || (data.lesson is string && data.lesson.size() <= 160))
+        && isValidLibraryFileType(data.fileType)
+        && (!('series' in data) || (data.series is string && data.series.size() <= 80))
+        && (!('year' in data) || (data.year is string && data.year.size() <= 40))
+        && (!('confidence' in data) || (data.confidence is int && data.confidence >= 0 && data.confidence <= 100))
+        && data.fileHash is string && data.fileHash.size() >= 1 && data.fileHash.size() <= 128
+        && (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 2000000000))
+        && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 40))
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 180))
+        && data.driveFileId is string && data.driveFileId.size() <= 180
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 180))
+        && (!('driveFolderPath' in data) || (data.driveFolderPath is string && data.driveFolderPath.size() <= 400))
+        && (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 1000))
+        && (!('scopeTag' in data) || data.scopeTag in ['عام', 'مشترك عام وأزهر', 'أزهري صرف', 'غير متوافق'])
+        && (!('reviewReason' in data) || (data.reviewReason is string && data.reviewReason.size() <= 400))
+        && (!('contentText' in data) || (data.contentText is string && data.contentText.size() <= 200000))
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidCurriculumSyncStatus(data) {
@@ -470,8 +531,10 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'subjectId', 'term', 'unit', 'lesson', 'pageRange', 'fileType',
-          'series', 'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath'
+          'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'unit', 'lesson',
+          'pageRange', 'fileType', 'series', 'year', 'confidence', 'fileHash', 'fileSizeBytes',
+          'driveFileId', 'driveFolderId', 'driveFolderPath', 'scopeTag', 'needsReview', 'reviewReason',
+          'contentText', 'fileName', 'fileSize', 'downloadUrl', 'storagePath'
         ]);
       allow delete: if isValidId(fileId) && isAdmin();
     }
@@ -574,6 +637,27 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'candidateUrl', 'candidateTitle', 'sourceName', 'confidence',
           'decision', 'failureReason', 'updatedAt'
+        ]);
+      allow delete: if isValidId(reviewId) && isAdmin();
+    }
+
+    // Pending Review Queue ('محتاج تأكيد' Google Drive folder items — strictly Owner-only)
+    match /curriculum_pending_review/{reviewId} {
+      allow get: if isValidId(reviewId) && isAdmin();
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(reviewId) && isAdmin()
+        && isValidCurriculumPendingReview(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(reviewId) && isAdmin()
+        && isValidCurriculumPendingReview(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'unit', 'lesson',
+          'fileType', 'series', 'year', 'confidence', 'driveFolderId', 'driveFolderPath',
+          'scopeTag', 'reviewReason', 'updatedAt'
         ]);
       allow delete: if isValidId(reviewId) && isAdmin();
     }

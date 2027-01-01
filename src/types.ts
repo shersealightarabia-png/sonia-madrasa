@@ -20,13 +20,38 @@ export type OfficeTab =
   | 'reports'
   | 'settings';
 
+export type EducationStage =
+  | 'المرحلة الابتدائية'
+  | 'المرحلة الإعدادية'
+  | 'المرحلة الثانوية';
+
+export type EducationGrade =
+  | 'الصف الأول الابتدائي'
+  | 'الصف الثاني الابتدائي'
+  | 'الصف الثالث الابتدائي'
+  | 'الصف الرابع الابتدائي'
+  | 'الصف الخامس الابتدائي'
+  | 'الصف السادس الابتدائي'
+  | 'الصف الأول الإعدادي'
+  | 'الصف الثاني الإعدادي'
+  | 'الصف الثالث الإعدادي'
+  | 'الصف الأول الثانوي'
+  | 'الصف الثاني الثانوي'
+  | 'الصف الثالث الثانوي';
+
+export type LibraryScopeTag =
+  | 'عام'
+  | 'مشترك عام وأزهر'
+  | 'أزهري صرف'
+  | 'غير متوافق';
+
 export interface StudentProfile {
   uid?: string;
   name: string;
   age: number;
   schoolName: string;
   governorate: string;
-  grade: 'الصف الثاني الإعدادي';
+  grade: EducationGrade;
   educationType: 'حكومي عربي';
   academicYear: '2026 / 2027';
   favoriteSubject: SubjectId;
@@ -63,21 +88,39 @@ export interface SubjectProgress {
 
 export type CurriculumFileType =
   | 'كتاب الوزارة'
+  | 'كتاب خارجي'
+  | 'مذكرات'
+  | 'ملخصات'
+  | 'بنك أسئلة'
+  | 'امتحانات بالإجابات'
+  | 'مراجعات نهائية'
   | 'مذكرة شرح'
   | 'مراجعة نهائية'
-  | 'بنك أسئلة'
   | 'نموذج امتحان';
 
 export interface CurriculumFileRecord {
   id: string;
   title: string;
+  stage?: EducationStage;
+  grade?: EducationGrade;
   subjectId: SubjectId;
+  subjectName?: string;
   term: 'term1' | 'term2';
   unit: string;
   lesson: string;
   pageRange: string;
   fileType: CurriculumFileType;
   series: string;
+  year?: string;
+  confidence?: number;
+  fileHash?: string;
+  fileSizeBytes?: number;
+  driveFileId?: string;
+  driveFolderId?: string;
+  driveFolderPath?: string;
+  scopeTag?: LibraryScopeTag;
+  needsReview?: boolean;
+  reviewReason?: string;
   contentText: string;
   fileName: string;
   fileSize: string;
@@ -86,6 +129,87 @@ export interface CurriculumFileRecord {
   ownerId: string;
   createdAt: string;
   savedInFirebase: boolean;
+}
+
+export interface PendingReviewLibraryItem {
+  id: string;
+  title: string;
+  stage: EducationStage;
+  grade: EducationGrade;
+  subjectId: SubjectId;
+  subjectName: string;
+  term: 'term1' | 'term2';
+  unit: string;
+  lesson: string;
+  fileType: CurriculumFileType;
+  series: string;
+  year: string;
+  confidence: number;
+  fileHash: string;
+  fileSizeBytes: number;
+  fileSize: string;
+  fileName: string;
+  driveFileId: string;
+  driveFolderId: string;
+  driveFolderPath: string;
+  downloadUrl: string;
+  scopeTag: LibraryScopeTag;
+  reviewReason: string;
+  contentText: string;
+  ownerId: string;
+  createdAt: string;
+}
+
+export interface DriveQuotaInfo {
+  email: string;
+  displayName?: string;
+  limitBytes: number;
+  usageBytes: number;
+  freeBytes: number;
+  isSchoolAccount: boolean;
+}
+
+export interface UploadBatchFailureItem {
+  fileName: string;
+  reason: string;
+}
+
+export interface UploadBatchReport {
+  totalSelected: number;
+  uploadedCount: number;
+  autoClassifiedCount: number;
+  needsReviewCount: number;
+  duplicateCount: number;
+  failedCount: number;
+  failures: UploadBatchFailureItem[];
+  finishedAt: string;
+}
+
+export interface LibraryBackupPayload {
+  version: 'sonia_library_v1';
+  exportedAt: string;
+  schoolAccount: string;
+  filesCount: number;
+  pendingCount: number;
+  files: CurriculumFileRecord[];
+  pendingReviews: PendingReviewLibraryItem[];
+}
+
+export interface AddCurriculumFileResult {
+  savedInFirebase: boolean;
+  storageUploaded: boolean;
+  storageNote?: string;
+  needsReview?: boolean;
+  reviewReason?: string;
+  driveFileId?: string;
+  driveFolderPath?: string;
+  fileHash?: string;
+  confidence?: number;
+  detectedStage?: EducationStage;
+  detectedGrade?: EducationGrade;
+  detectedSubjectId?: SubjectId;
+  detectedTerm?: 'term1' | 'term2';
+  detectedFileType?: CurriculumFileType;
 }
 
 export type AnswerOutcome = 'wrong' | 'partial' | 'correct';

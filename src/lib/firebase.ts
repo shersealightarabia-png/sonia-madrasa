@@ -43,7 +43,10 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const firebaseApp = app;
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const configuredDatabaseId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-f84f25b6-9c41-410c-a05d-fec4b9d9b2a6';
+export const db = getFirestore(app, configuredDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 
@@ -93,6 +96,65 @@ export async function checkAppCheckTokenStatus(): Promise<string> {
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'] as const;
+
+const schoolDriveProvider = new GoogleAuthProvider();
+for (const scope of DRIVE_SCOPES) {
+  schoolDriveProvider.addScope(scope);
+}
+schoolDriveProvider.setCustomParameters({
+  prompt: 'select_account consent',
+  login_hint: 'soniaalmodaresa@gmail.com',
+});
+
+// In-memory cache ONLY (never localStorage or sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveEmail: string | null = null;
+
+onAuthStateChanged(auth, (user) => {
+  if (!user || user.email?.toLowerCase() !== 'soniaalmodaresa@gmail.com') {
+    cachedDriveAccessToken = null;
+    cachedDriveEmail = null;
+  }
+});
+
+export function getDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function getCachedDriveEmail(): string | null {
+  return cachedDriveEmail;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+  cachedDriveEmail = null;
+}
+
+export async function connectSchoolGoogleDrive(): Promise<{
+  user: User;
+  accessToken: string;
+}> {
+  const result = await signInWithPopup(auth, schoolDriveProvider);
+  const email = (result.user.email || '').trim().toLowerCase();
+  if (email !== 'soniaalmodaresa@gmail.com') {
+    cachedDriveAccessToken = null;
+    cachedDriveEmail = null;
+    throw new Error(
+      `تم اختيار حساب غير مصرح به (${result.user.email || 'غير معروف'}). يجب ربط حساب المدرسة الرسمي soniaalmodaresa@gmail.com فقط، وليس الحساب الشخصي.`
+    );
+  }
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error(
+      'لم يرسل Google رمز صلاحية Drive (Access Token). تأكد من الموافقة على إذن Google Drive لحساب soniaalmodaresa@gmail.com وأعد المحاولة.'
+    );
+  }
+  cachedDriveAccessToken = credential.accessToken;
+  cachedDriveEmail = email;
+  return { user: result.user, accessToken: credential.accessToken };
+}
 
 export const facebookProvider = new FacebookAuthProvider();
 
@@ -185,5 +247,6 @@ export {
   signInWithPopup,
   signOut,
   onAuthStateChanged,
+  GoogleAuthProvider,
 };
 export type { User };

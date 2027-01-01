@@ -160,8 +160,6 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'curriculum-engine-state.json');
 const STAGED_PDF_DIR = path.join(DATA_DIR, 'staged-pdfs');
 const CONCURRENCY_LIMIT = 3;
-const SEARCH_INTERVAL_MS = 60_000;
-const COOLDOWN_429_MS = 10 * 60 * 1000;
 const MAX_PAGES_PER_SOURCE = 24;
 
 const SUBJECT_NAMES: Record<SubjectId, string> = {
@@ -980,17 +978,19 @@ export class CurriculumBackgroundEngine {
 
     const hasPendingSources = Object.values(this.state.sources).some((s) => s.status === 'pending');
     const hasPendingJobs = Object.values(this.state.jobs).some((j) => j.status === 'queued');
-    const hasPendingWork = hasPendingSources || hasPendingJobs || this.getMissingOpenSlots().length > 0;
+    const hasPendingWork = hasPendingSources || hasPendingJobs;
 
     if (this.state.engineEnabled && hasPendingWork) {
       console.log('[CurriculumEngine] Auto-resuming incomplete background work on server boot...');
-      this.state.status = this.state.cooldownUntil > Date.now() ? 'cooldown' : 'running';
-      this.state.currentTask =
-        this.state.cooldownUntil > Date.now()
-          ? 'استكمال فترة تهدئة البحث (429) تلقائياً بعد تشغيل السيرفر...'
-          : 'استئناف إكمال المنهج تلقائياً بعد تشغيل السيرفر...';
+      this.state.status = 'running';
+      this.state.currentTask = 'استئناف فحص المصادر المفتوحة المعلقة بعد تشغيل السيرفر...';
       if (recovered) this.saveState();
       this.triggerWorker();
+    } else if (this.state.engineEnabled && !hasPendingWork) {
+      this.state.engineEnabled = false;
+      this.state.status = 'stopped';
+      this.state.currentTask = 'توقف المحرك بأمان لعدم وجود مصادر جديدة أو روابط صالحة في القائمة.';
+      this.saveState();
     } else if (recovered) {
       this.saveState();
     }
@@ -1048,46 +1048,27 @@ export class CurriculumBackgroundEngine {
           continue;
         }
 
-        // Phase 4: Fallback General Search ONLY for remaining unmatched missing slots (max 1 req/min, 10 min cooldown on 429)
-        const unsearchedMissingSlot = this.getMissingOpenSlots().find(
-          (slot) => !this.state.searchedSlotIds[slot.id]
-        );
-        if (unsearchedMissingSlot) {
-          if (this.state.cooldownUntil > Date.now()) {
-            this.state.status = 'cooldown';
-            const waitMs = this.state.cooldownUntil - Date.now();
-            const mins = Math.ceil(waitMs / 60_000);
-            this.state.currentTask = `مستني تهدئة البحث بعد HTTP 429 (${mins} دقيقة متبقية) — سيكمل لوحده`;
-            this.saveState();
-            this.scheduleWakeup(Math.min(waitMs + 500, 15_000));
-            return;
-          }
+        // Stop cleanly once sources are scanned and queued jobs finish (NO HTTP 429 blind search loop!)
+        const allSources = Object.values(this.state.sources);
+        const failedSources = allSources.filter((s) => s.status === 'error');
+        const verifiedLinksCount = Object.values(this.state.links).filter(
+          (l) => l.status === 'matched_high' || l.status === 'probed_ok' || l.status === 'uploaded'
+        ).length;
 
-          const sinceLastSearch = Date.now() - (this.state.lastSearchAt || 0);
-          if (sinceLastSearch < SEARCH_INTERVAL_MS) {
-            const waitMs = SEARCH_INTERVAL_MS - sinceLastSearch;
-            this.state.status = 'cooldown';
-            this.state.currentTask = `تهدئة البحث الاحتياطي (${Math.ceil(waitMs / 1000)} ثانية)...`;
-            this.saveState();
-            this.scheduleWakeup(waitMs + 300);
-            return;
-          }
-
-          this.state.status = 'running';
-          this.state.currentTask = `بحث عام احتياطي (1/دقيقة): ${unsearchedMissingSlot.label}`;
-          this.saveState();
-          await this.runFallbackSearchForSlot(unsearchedMissingSlot);
-          this.saveState();
-          continue;
-        }
-
-        // No more work remaining
         this.state.engineEnabled = false;
-        this.state.status = 'idle';
-        this.state.currentTask =
-          this.getMissingOpenSlots().length === 0
-            ? 'اكتملت جميع ملفات المنهج المفتوحة بنجاح ✅'
-            : 'انتهى المسح والمطابقة — المتبقي في انتظار المراجعة أو الرابط المباشر';
+        this.state.cooldownUntil = 0;
+        this.state.status = 'stopped';
+        if (this.getMissingOpenSlots().length === 0) {
+          this.state.currentTask = 'اكتملت جميع ملفات المنهج المفتوحة بنجاح ✅';
+        } else if (verifiedLinksCount === 0 && Object.keys(this.state.stagedPdfs).length === 0) {
+          this.state.currentTask =
+            failedSources.length === allSources.length
+              ? `توقف المحرك: تعذر الوصول لكل المصادر (${failedSources.length}/${allSources.length}) — السبب: ${failedSources[0]?.lastError || 'فشل الاتصال بالمصادر'} — استخدم الرفع اليدوي أو الرابط المباشر.`
+              : 'توقف المحرك: لم تَظهر ملفات PDF موثقة قابلة للتحميل التلقائي من المصادر الحالية — استخدم الرفع اليدوي المتعدد أو الرابط المباشر (بدون بحث 429).';
+        } else {
+          this.state.currentTask =
+            'انتهى فحص المصادر المفتوحة المتاحة — المتبقي يُستكمل بالرفع اليدوي أو الرابط المباشر.';
+        }
         this.saveState();
         break;
       }
@@ -1169,6 +1150,7 @@ export class CurriculumBackgroundEngine {
     }
 
     let pagesThisSource = 0;
+    let successfulPages = 0;
     let firstError = '';
 
     while (queue.length > 0 && pagesThisSource < MAX_PAGES_PER_SOURCE) {
@@ -1178,7 +1160,6 @@ export class CurriculumBackgroundEngine {
 
       this.state.crawledPageUrls[item.url] = new Date().toISOString();
       pagesThisSource += 1;
-      source.pagesScanned += 1;
 
       const res = await this.safeFetch(
         item.url,
@@ -1188,7 +1169,7 @@ export class CurriculumBackgroundEngine {
           : 'text/html,application/xhtml+xml,*/*;q=0.7'
       );
       if (!res.resp) {
-        if (!firstError) firstError = res.errorReason || 'تعذر الوصول للمصدر';
+        if (!firstError) firstError = res.errorReason || `تعذر الوصول إلى ${item.url}`;
         continue;
       }
 
@@ -1203,6 +1184,8 @@ export class CurriculumBackgroundEngine {
 
       const ct = (resp.headers.get('content-type') || '').toLowerCase();
       if (ct.includes('application/pdf')) {
+        successfulPages += 1;
+        source.pagesScanned += 1;
         try {
           await resp.body?.cancel();
         } catch {}
@@ -1211,6 +1194,7 @@ export class CurriculumBackgroundEngine {
       }
 
       if (!ct.includes('html') && !ct.includes('xml') && !ct.includes('text')) {
+        if (!firstError) firstError = `نوع محتوى غير مدعوم (${ct || 'unknown'}) في ${item.url}`;
         try {
           await resp.body?.cancel();
         } catch {}
@@ -1220,9 +1204,13 @@ export class CurriculumBackgroundEngine {
       let body = '';
       try {
         body = (await resp.text()).slice(0, 260000);
-      } catch {
+      } catch (readErr: any) {
+        if (!firstError) firstError = `تعذر قراءة محتوى الصفحة (${readErr?.message || 'READ_ERROR'})`;
         continue;
       }
+
+      successfulPages += 1;
+      source.pagesScanned += 1;
 
       if (item.isSitemap || ct.includes('xml')) {
         const locRegex = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
@@ -1282,8 +1270,18 @@ export class CurriculumBackgroundEngine {
     }
 
     source.lastCrawledAt = new Date().toISOString();
-    source.status = pagesThisSource === 0 && firstError ? 'error' : 'completed';
-    if (firstError) source.lastError = firstError.slice(0, 400);
+    if (successfulPages === 0) {
+      source.status = 'error';
+      source.lastError = (
+        firstError || 'فشل الاتصال بالمصدر — لم ينجح جلب أي صفحة من البوابة'
+      ).slice(0, 400);
+    } else if (source.pdfLinksFound === 0 && firstError) {
+      source.status = 'error';
+      source.lastError = firstError.slice(0, 400);
+    } else {
+      source.status = 'completed';
+      source.lastError = firstError ? firstError.slice(0, 400) : undefined;
+    }
     source.updatedAt = source.lastCrawledAt;
   }
 
@@ -1453,129 +1451,5 @@ export class CurriculumBackgroundEngine {
       link.status = 'uploaded';
       link.updatedAt = doneAt;
     }
-  }
-
-  private async runFallbackSearchForSlot(slot: EngineSlotDef) {
-    const now = new Date().toISOString();
-    this.state.searchedSlotIds[slot.id] = now;
-    this.state.lastSearchAt = Date.now();
-
-    const subName = SUBJECT_NAMES[slot.subjectId];
-    const termAr = slot.term === 'term1' ? 'الترم الأول' : 'الترم الثاني';
-    const q = `${slot.fileType} ${subName} الصف الثاني الإعدادي ${termAr} pdf مصر`;
-
-    const candidates: Array<{ url: string; title: string; provider: string }> = [];
-    let hit429 = false;
-
-    const braveKey = (process.env.BRAVE_SEARCH_API_KEY || '').trim();
-    const tavilyKey = (process.env.TAVILY_API_KEY || '').trim();
-
-    if (braveKey) {
-      try {
-        const resp = await fetch(
-          `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=5`,
-          {
-            headers: {
-              Accept: 'application/json',
-              'X-Subscription-Token': braveKey,
-            },
-          }
-        );
-        if (resp.status === 429) {
-          hit429 = true;
-        } else if (resp.ok) {
-          const data: any = await resp.json();
-          for (const item of data?.web?.results || []) {
-            if (item?.url && this.isSafeUrl(item.url)) {
-              candidates.push({ url: item.url, title: String(item.title || item.url), provider: 'Brave' });
-            }
-          }
-        }
-      } catch {}
-    } else if (tavilyKey) {
-      try {
-        const resp = await fetch('https://api.tavily.com/search', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            api_key: tavilyKey,
-            query: q,
-            max_results: 5,
-            search_depth: 'basic',
-          }),
-        });
-        if (resp.status === 429) {
-          hit429 = true;
-        } else if (resp.ok) {
-          const data: any = await resp.json();
-          for (const item of data?.results || []) {
-            if (item?.url && this.isSafeUrl(item.url)) {
-              candidates.push({ url: item.url, title: String(item.title || item.url), provider: 'Tavily' });
-            }
-          }
-        }
-      } catch {}
-    } else {
-      const ai = this.getAi();
-      if (ai) {
-        try {
-          const interaction = await ai.interactions.create({
-            model: 'gemini-helium',
-            input: `ابحث عن رابط PDF مباشر مجاني ومفتوح لـ "${q}" بدون كتب خارجية تجارية.`,
-            tools: [{ type: 'google_search' }],
-            store: false,
-          });
-          for (const step of interaction.steps ?? []) {
-            if (step.type === 'model_output') {
-              for (const block of step.content ?? []) {
-                if (block.type === 'text') {
-                  for (const ann of block.annotations ?? []) {
-                    if (ann.type === 'url_citation' && ann.url && this.isSafeUrl(ann.url)) {
-                      candidates.push({
-                        url: ann.url,
-                        title: String(ann.title || ann.url),
-                        provider: 'GeminiSearch',
-                      });
-                    }
-                  }
-                }
-              }
-            }
-          }
-        } catch (err: any) {
-          const msg = String(err?.message || '');
-          if (err?.status === 429 || msg.includes('429')) {
-            hit429 = true;
-          }
-        }
-      }
-    }
-
-    if (hit429) {
-      delete this.state.searchedSlotIds[slot.id]; // allow retry after cooldown
-      this.state.cooldownUntil = Date.now() + COOLDOWN_429_MS;
-      this.state.status = 'cooldown';
-      this.state.currentTask = 'HTTP 429 — فترة تهدئة 10 دقائق للبحث الاحتياطي وسيكمل المحرك تلقائياً';
-      return;
-    }
-
-    if (candidates.length === 0) return;
-
-    const searchSource: EngineSourceRecord = {
-      sourceId: 'fallback_search',
-      name: candidates[0].provider,
-      baseUrl: 'https://moe.gov.eg/',
-      seedUrls: [],
-      status: 'completed',
-      pagesScanned: 1,
-      pdfLinksFound: 0,
-      updatedAt: now,
-    };
-
-    for (const cand of candidates.slice(0, 3)) {
-      const normalized = normalizeDirectPdfUrl(cand.url, cand.url) || cand.url;
-      this.recordDiscoveredPdfLink(normalized, cand.title, searchSource);
-    }
-    await this.runLocalArabicMatching();
   }
 }
