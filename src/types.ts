@@ -179,11 +179,84 @@ export type FileUploadStage =
   | 'hashing'
   | 'classifying'
   | 'uploading'
+  | 'paused'
+  | 'awaiting_reselect'
   | 'saving_card'
   | 'done'
   | 'needs_review'
   | 'duplicate'
+  | 'cancelled'
   | 'failed';
+
+export type ResumableUploadStatus =
+  | 'queued'
+  | 'hashing'
+  | 'classifying'
+  | 'uploading'
+  | 'paused'
+  | 'awaiting_reselect'
+  | 'saving_card'
+  | 'done'
+  | 'needs_review'
+  | 'duplicate'
+  | 'cancelled'
+  | 'failed';
+
+export interface UploadSessionClassification {
+  title: string;
+  stage: EducationStage;
+  grade: EducationGrade;
+  subjectId: SubjectId;
+  subjectName: string;
+  term: 'term1' | 'term2';
+  unit: string;
+  lesson: string;
+  pageRange: string;
+  fileType: CurriculumFileType;
+  series: string;
+  year: string;
+  scopeTag: LibraryScopeTag;
+  confidence: number;
+  needsReview: boolean;
+  reviewReason: string;
+  contentText?: string;
+}
+
+export interface UploadSessionRecord {
+  sessionId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  fileSizeLabel: string;
+  lastModified: number;
+  fileHash: string;
+  autoClassify: boolean;
+  overrideGrade?: EducationGrade;
+  overrideStage?: EducationStage;
+  manualDefaults?: {
+    title?: string;
+    subjectId?: SubjectId;
+    term?: 'term1' | 'term2';
+    fileType?: CurriculumFileType;
+    series?: string;
+    year?: string;
+    unit?: string;
+    lesson?: string;
+    pageRange?: string;
+    contentText?: string;
+  };
+  classification?: UploadSessionClassification;
+  driveSessionUri?: string;
+  driveFolderId?: string;
+  driveFolderPath?: string;
+  uploadedBytes: number;
+  percent: number;
+  status: ResumableUploadStatus;
+  stepLabel: string;
+  classificationNotice?: string;
+  errorReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface BatchFileProgressItem {
   key: string;
@@ -198,7 +271,7 @@ export interface BatchFileProgressItem {
 
 export interface IngestStageProgress {
   stage: 'hashing' | 'classifying' | 'uploading' | 'saving_card';
-  percent: number;
+  percent: number | null;
   stageLabel: string;
 }
 

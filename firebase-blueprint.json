@@ -265,6 +265,42 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["reviewId", "slotId", "subjectId", "term", "fileType", "slotLabel", "candidateUrl", "confidence", "decision", "ownerId", "updatedAt"]
+    },
+    "CurriculumUploadSession": {
+      "title": "CurriculumUploadSession",
+      "description": "Temporary resumable Google Drive upload progress card persisted step-by-step across navigation, offline drops, or page reloads.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "fileSizeBytes": { "type": "integer" },
+        "fileSizeLabel": { "type": "string", "maxLength": 40 },
+        "fileHash": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "stage": { "type": "string", "enum": ["المرحلة الابتدائية", "المرحلة الإعدادية", "المرحلة الثانوية"] },
+        "grade": { "type": "string", "maxLength": 60 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "subjectName": { "type": "string", "maxLength": 80 },
+        "term": { "type": "string", "enum": ["term1", "term2"] },
+        "fileType": { "type": "string", "enum": ["كتاب الوزارة", "كتاب خارجي", "مذكرات", "ملخصات", "بنك أسئلة", "امتحانات بالإجابات", "مراجعات نهائية", "مذكرة شرح", "مراجعة نهائية", "نموذج امتحان"] },
+        "series": { "type": "string", "maxLength": 80 },
+        "year": { "type": "string", "maxLength": 40 },
+        "scopeTag": { "type": "string", "enum": ["عام", "مشترك عام وأزهر", "أزهري صرف", "غير متوافق"] },
+        "confidence": { "type": "integer" },
+        "needsReview": { "type": "boolean" },
+        "driveSessionUri": { "type": "string", "maxLength": 2000 },
+        "driveFolderId": { "type": "string", "maxLength": 180 },
+        "driveFolderPath": { "type": "string", "maxLength": 400 },
+        "uploadedBytes": { "type": "integer" },
+        "percent": { "type": "integer" },
+        "status": { "type": "string", "enum": ["queued", "hashing", "classifying", "uploading", "paused", "awaiting_reselect", "saving_card", "done", "needs_review", "duplicate", "cancelled", "failed"] },
+        "stepLabel": { "type": "string", "maxLength": 220 },
+        "classificationNotice": { "type": "string", "maxLength": 400 },
+        "errorReason": { "type": "string", "maxLength": 500 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "fileName", "fileSizeBytes", "uploadedBytes", "percent", "status", "stepLabel", "ownerId", "updatedAt"]
     }
   },
   "firestore": {
@@ -315,6 +351,10 @@
     "/curriculum_pending_review/{reviewId}": {
       "schema": { "$ref": "#/entities/CurriculumPendingReview" },
       "description": "Owner-only queue for ambiguous, low-confidence, or Azhar-only uploads awaiting review and move in Google Drive."
+    },
+    "/curriculum_upload_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/CurriculumUploadSession" },
+      "description": "Owner-only temporary upload session checkpoints storing Drive resumable sessionUri and byte offset."
     }
   }
 }

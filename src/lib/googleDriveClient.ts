@@ -9,6 +9,8 @@ import {
   FileHandleLostError,
   isFileHandleLostError,
   safeReadBlobSlice,
+  UploadCancelledError,
+  isUploadCancelledError,
 } from './pdfFirstPages';
 
 export const SCHOOL_DRIVE_EMAIL = 'soniaalmodaresa@gmail.com';
@@ -19,7 +21,8 @@ export const LIBRARY_BACKUP_FOLDER_NAME = 'نسخ احتياطي';
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB required by Google Drive)
-const MAX_CHUNK_RETRIES = 4;
+const MAX_ONLINE_CHUNK_RETRIES = 6;
+const MAX_OFFLINE_WAIT_ATTEMPTS = 60; // Up to ~15 minutes waiting across offline intervals
 
 export class DriveAuthExpiredError extends Error {
   readonly code = 'DRIVE_TOKEN_EXPIRED';
@@ -27,6 +30,32 @@ export class DriveAuthExpiredError extends Error {
     super(message);
     this.name = 'DriveAuthExpiredError';
   }
+}
+
+export class UploadPausedError extends Error {
+  readonly code = 'UPLOAD_PAUSED';
+  readonly uploadedBytes: number;
+  readonly totalBytes: number;
+  readonly sessionUri?: string;
+
+  constructor(
+    uploadedBytes = 0,
+    totalBytes = 0,
+    sessionUri?: string,
+    message = 'تم إيقاف الرفع مؤقتاً مع حفظ آخر جزء تم رفعه.'
+  ) {
+    super(message);
+    this.name = 'UploadPausedError';
+    this.uploadedBytes = uploadedBytes;
+    this.totalBytes = totalBytes;
+    this.sessionUri = sessionUri;
+  }
+}
+
+export function isUploadPausedError(err: unknown): boolean {
+  if (err instanceof UploadPausedError) return true;
+  const anyErr = err as { code?: string; name?: string } | null;
+  return Boolean(anyErr && (anyErr.code === 'UPLOAD_PAUSED' || anyErr.name === 'UploadPausedError'));
 }
 
 export function isSchoolDriveReady(
@@ -79,7 +108,7 @@ async function handleDriveHttpError(resp: Response, fallbackContext: string): Pr
     clearDriveAccessToken();
     clearDriveFolderCache();
     throw new DriveAuthExpiredError(
-      'انتهت صلاحية رمز Google Drive (HTTP 401). اضغط «إعادة ربط Google Drive لحساب المدرسة» ثم أعد المحاولة.'
+      'انتهت صلاحية رمز Google Drive (HTTP 401). اضغط «ربط Drive» ثم اضغط «استئناف» للمتابعة من حيث وقفت.'
     );
   }
   if (resp.status === 403 && /quota|storage|limit/i.test(detail)) {
@@ -238,10 +267,117 @@ function parseCommittedByteEnd(rangeHeader: string | null): number | null {
   return Number.isFinite(end) ? end + 1 : null;
 }
 
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+export interface DriveUploadedFilePayload {
+  id: string;
+  size?: string;
+  webViewLink?: string;
+  webContentLink?: string;
+}
+
+export type DriveSessionProbeResult =
+  | { status: 'incomplete'; nextByteOffset: number }
+  | { status: 'complete'; uploaded: DriveUploadedFilePayload }
+  | { status: 'expired' };
+
+/**
+ * Queries Google Drive directly for the exact committed byte offset of an existing resumable upload URI.
+ */
+export async function probeDriveResumableSession(
+  sessionUri: string,
+  totalBytes: number,
+  signal?: AbortSignal
+): Promise<DriveSessionProbeResult> {
+  const probeResp = await fetch(sessionUri, {
+    method: 'PUT',
+    headers: {
+      'Content-Range': `bytes */${totalBytes}`,
+    },
+    signal,
   });
+
+  if (probeResp.status === 200 || probeResp.status === 201) {
+    const uploaded = (await probeResp.json()) as DriveUploadedFilePayload;
+    return { status: 'complete', uploaded };
+  }
+
+  if (probeResp.status === 308) {
+    const committedNext = parseCommittedByteEnd(probeResp.headers.get('Range'));
+    return { status: 'incomplete', nextByteOffset: committedNext !== null ? committedNext : 0 };
+  }
+
+  if (probeResp.status === 404 || probeResp.status === 410) {
+    return { status: 'expired' };
+  }
+
+  if (probeResp.status === 401) {
+    clearDriveAccessToken();
+    clearDriveFolderCache();
+    throw new DriveAuthExpiredError();
+  }
+
+  throw new Error(`فشل فحص جلسة Google Drive: HTTP ${probeResp.status}`);
+}
+
+async function waitWithAbortOrOnline(
+  ms: number,
+  opts?: { signal?: AbortSignal; isPaused?: () => boolean; waitForOnline?: boolean }
+): Promise<void> {
+  if (opts?.isPaused?.()) throw new UploadPausedError();
+  if (opts?.signal?.aborted) throw new UploadCancelledError();
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let pollId: ReturnType<typeof setInterval> | null = null;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (pollId) clearInterval(pollId);
+      opts?.signal?.removeEventListener('abort', onAbort);
+      if (typeof window !== 'undefined' && opts?.waitForOnline) {
+        window.removeEventListener('online', onOnline);
+      }
+      fn();
+    };
+
+    const onAbort = () => {
+      finish(() => {
+        reject(opts?.isPaused?.() ? new UploadPausedError() : new UploadCancelledError());
+      });
+    };
+
+    const onOnline = () => finish(resolve);
+
+    const timer = setTimeout(() => finish(resolve), ms);
+    if (opts?.isPaused) {
+      pollId = setInterval(() => {
+        if (opts.isPaused?.()) {
+          finish(() => reject(new UploadPausedError()));
+        }
+      }, 250);
+    }
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+    if (typeof window !== 'undefined' && opts?.waitForOnline) {
+      window.addEventListener('online', onOnline, { once: true });
+    }
+  });
+}
+
+function isLikelyNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (err instanceof TypeError) return true;
+  const msg = String((err as any)?.message || '');
+  return /failed to fetch|network|offline|internet|load failed|connection/i.test(msg);
+}
+
+export interface ResumableUploadControlOptions {
+  existingSessionUri?: string;
+  initialOffset?: number;
+  signal?: AbortSignal;
+  isPaused?: () => boolean;
+  onSessionCreated?: (sessionUri: string) => void;
+  onChunkCommitted?: (uploadedBytes: number, totalBytes: number, percent: number) => void;
+  onWaitingNetwork?: (uploadedBytes: number, totalBytes: number) => void;
 }
 
 export async function uploadFileToDriveFolder(
@@ -250,7 +386,8 @@ export async function uploadFileToDriveFolder(
   fileName: string,
   folderId: string,
   description?: string,
-  onProgress?: (percent: number, uploadedBytes: number, totalBytes: number) => void
+  onProgress?: (percent: number, uploadedBytes: number, totalBytes: number) => void,
+  resumeOpts?: ResumableUploadControlOptions
 ): Promise<{
   driveFileId: string;
   driveFolderId: string;
@@ -263,56 +400,121 @@ export async function uploadFileToDriveFolder(
     throw new Error(`الملف «${fileName}» فارغ (0 بايت) — اختاري ملفاً صالحاً للرفع.`);
   }
 
-  const mimeType = fileBlob.type || (/\.pdf$/i.test(fileName) ? 'application/pdf' : 'application/octet-stream');
-  const metadata = {
-    name: fileName,
-    parents: [folderId],
-    ...(description ? { description: description.slice(0, 500) } : {}),
+  const checkControlSignals = (currentOffset: number, currentSessionUri?: string) => {
+    if (resumeOpts?.isPaused?.()) {
+      throw new UploadPausedError(currentOffset, totalBytes, currentSessionUri);
+    }
+    if (resumeOpts?.signal?.aborted) {
+      throw new UploadCancelledError();
+    }
   };
 
-  // Step 1: Initiate Google Drive Resumable Upload session
-  const initResp = await fetch(
-    `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id,name,size,webViewLink,webContentLink,parents`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': mimeType,
-        'X-Upload-Content-Length': String(totalBytes),
-      },
-      body: JSON.stringify(metadata),
+  checkControlSignals(resumeOpts?.initialOffset || 0, resumeOpts?.existingSessionUri);
+
+  const mimeType = fileBlob.type || (/\.pdf$/i.test(fileName) ? 'application/pdf' : 'application/octet-stream');
+  const createFreshSession = async (): Promise<string> => {
+    const metadata = {
+      name: fileName,
+      parents: [folderId],
+      ...(description ? { description: description.slice(0, 500) } : {}),
+    };
+    const initResp = await fetch(
+      `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id,name,size,webViewLink,webContentLink,parents`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': mimeType,
+          'X-Upload-Content-Length': String(totalBytes),
+        },
+        body: JSON.stringify(metadata),
+        signal: resumeOpts?.signal,
+      }
+    );
+    if (!initResp.ok) {
+      await handleDriveHttpError(initResp, `فشل بدء جلسة رفع "${fileName}" إلى Google Drive`);
     }
-  );
-  if (!initResp.ok) {
-    await handleDriveHttpError(initResp, `فشل بدء جلسة رفع "${fileName}" إلى Google Drive`);
+    const uri = initResp.headers.get('Location') || initResp.headers.get('location');
+    if (!uri) {
+      throw new Error(`لم يُرجع Google Drive رابط جلسة الرفع القابل للاستئناف للملف "${fileName}".`);
+    }
+    resumeOpts?.onSessionCreated?.(uri);
+    return uri;
+  };
+
+  let sessionUri = resumeOpts?.existingSessionUri || '';
+  let offset = Math.max(0, Math.min(totalBytes, resumeOpts?.initialOffset || 0));
+  let uploaded: DriveUploadedFilePayload | null = null;
+
+  if (sessionUri) {
+    // Always ask Google Drive first for the authoritative last committed byte
+    try {
+      const probe = await probeDriveResumableSession(sessionUri, totalBytes, resumeOpts?.signal);
+      if (probe.status === 'complete') {
+        uploaded = probe.uploaded;
+        offset = totalBytes;
+      } else if (probe.status === 'incomplete') {
+        offset = Math.max(0, Math.min(totalBytes, probe.nextByteOffset));
+      } else {
+        // Session URI expired (404/410) — start a new resumable session cleanly
+        sessionUri = await createFreshSession();
+        offset = 0;
+      }
+    } catch (err) {
+      if (err instanceof DriveAuthExpiredError || isUploadCancelledError(err) || isUploadPausedError(err)) {
+        throw err;
+      }
+      // If temporarily offline when probing, keep sessionUri & offset and let chunk loop wait for online
+      if (!isLikelyNetworkError(err)) {
+        sessionUri = await createFreshSession();
+        offset = 0;
+      }
+    }
+  } else {
+    sessionUri = await createFreshSession();
+    offset = 0;
   }
 
-  const sessionUri = initResp.headers.get('Location') || initResp.headers.get('location');
-  if (!sessionUri) {
-    throw new Error(`لم يُرجع Google Drive رابط جلسة الرفع القابل للاستئناف للملف "${fileName}".`);
-  }
+  const initPct = offset >= totalBytes ? 100 : Math.min(99, Math.round((offset / totalBytes) * 100));
+  onProgress?.(initPct, offset, totalBytes);
+  resumeOpts?.onChunkCommitted?.(offset, totalBytes, initPct);
 
-  // Step 2: Stream chunks in 8 MiB slices with per-chunk retry (never loads whole file into RAM)
-  let offset = 0;
-  let uploaded: {
-    id: string;
-    size?: string;
-    webViewLink?: string;
-    webContentLink?: string;
-  } | null = null;
+  // Step 2: Stream chunks in 8 MiB slices with offline wait & Drive probe resume
+  while (!uploaded && offset < totalBytes) {
+    checkControlSignals(offset, sessionUri);
 
-  onProgress?.(0, 0, totalBytes);
-
-  while (offset < totalBytes) {
     const end = Math.min(offset + RESUMABLE_CHUNK_BYTES, totalBytes);
     const chunkBuf = await safeReadBlobSlice(fileBlob, offset, end, fileName);
 
-    let chunkAttempt = 0;
+    let onlineAttempt = 0;
+    let offlineWaitAttempt = 0;
     let chunkCommitted = false;
 
     while (!chunkCommitted) {
-      chunkAttempt += 1;
+      checkControlSignals(offset, sessionUri);
+
+      // If browser is offline right now, pause/wait cleanly for 'online' event without failing
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        offlineWaitAttempt += 1;
+        if (offlineWaitAttempt > MAX_OFFLINE_WAIT_ATTEMPTS) {
+          throw new UploadPausedError(
+            offset,
+            totalBytes,
+            sessionUri,
+            `انقطع الإنترنت طويلاً — توقف مؤقتاً عند ${Math.round((offset / totalBytes) * 100)}% وسيُكمل عند الاستئناف.`
+          );
+        }
+        resumeOpts?.onWaitingNetwork?.(offset, totalBytes);
+        await waitWithAbortOrOnline(15000, {
+          signal: resumeOpts?.signal,
+          isPaused: resumeOpts?.isPaused,
+          waitForOnline: true,
+        });
+        continue;
+      }
+
+      onlineAttempt += 1;
       try {
         const chunkResp = await fetch(sessionUri, {
           method: 'PUT',
@@ -321,18 +523,15 @@ export async function uploadFileToDriveFolder(
             'Content-Range': `bytes ${offset}-${end - 1}/${totalBytes}`,
           },
           body: chunkBuf,
+          signal: resumeOpts?.signal,
         });
 
         if (chunkResp.status === 200 || chunkResp.status === 201) {
-          uploaded = (await chunkResp.json()) as {
-            id: string;
-            size?: string;
-            webViewLink?: string;
-            webContentLink?: string;
-          };
+          uploaded = (await chunkResp.json()) as DriveUploadedFilePayload;
           offset = totalBytes;
           chunkCommitted = true;
           onProgress?.(100, totalBytes, totalBytes);
+          resumeOpts?.onChunkCommitted?.(totalBytes, totalBytes, 100);
           break;
         }
 
@@ -342,6 +541,7 @@ export async function uploadFileToDriveFolder(
           chunkCommitted = true;
           const pct = Math.min(99, Math.round((offset / totalBytes) * 100));
           onProgress?.(pct, offset, totalBytes);
+          resumeOpts?.onChunkCommitted?.(offset, totalBytes, pct);
           break;
         }
 
@@ -351,65 +551,108 @@ export async function uploadFileToDriveFolder(
           throw new DriveAuthExpiredError();
         }
 
-        // Permanent quota/permission errors should fail immediately without spinning retries
+        if (chunkResp.status === 404 || chunkResp.status === 410) {
+          // Resumable upload URI expired mid-transfer -> open fresh session and restart byte 0 cleanly
+          sessionUri = await createFreshSession();
+          offset = 0;
+          chunkCommitted = true; // Exit inner loop so outer loop slices byte 0..end
+          break;
+        }
+
+        // Permanent quota/permission errors should fail immediately
         if (chunkResp.status === 403 || chunkResp.status === 507 || chunkResp.status === 400) {
           await handleDriveHttpError(chunkResp, `فشل رفع جزء الملف "${fileName}"`);
         }
 
         const retryable = chunkResp.status === 429 || chunkResp.status >= 500;
-        if (!retryable || chunkAttempt >= MAX_CHUNK_RETRIES) {
+        if (!retryable || onlineAttempt >= MAX_ONLINE_CHUNK_RETRIES) {
           await handleDriveHttpError(
             chunkResp,
             `فشل رفع جزء الملف "${fileName}" (${formatBytesArabic(offset)} / ${formatBytesArabic(totalBytes)})`
           );
         }
       } catch (err) {
+        if (resumeOpts?.isPaused?.()) {
+          throw new UploadPausedError(offset, totalBytes, sessionUri);
+        }
+        if (isUploadCancelledError(err) || resumeOpts?.signal?.aborted) {
+          throw new UploadCancelledError();
+        }
         if (err instanceof FileHandleLostError || isFileHandleLostError(err)) {
           throw new FileHandleLostError(fileName);
         }
-        if (err instanceof DriveAuthExpiredError) {
-          throw err;
-        }
-        if (chunkAttempt >= MAX_CHUNK_RETRIES) {
+        if (err instanceof DriveAuthExpiredError || err instanceof UploadPausedError) {
           throw err;
         }
 
-        // Probe committed offset before retrying ONLY this failed chunk
-        try {
-          const probeResp = await fetch(sessionUri, {
-            method: 'PUT',
-            headers: {
-              'Content-Range': `bytes */${totalBytes}`,
-            },
+        if (isLikelyNetworkError(err)) {
+          offlineWaitAttempt += 1;
+          onlineAttempt = Math.max(0, onlineAttempt - 1);
+          if (offlineWaitAttempt > MAX_OFFLINE_WAIT_ATTEMPTS) {
+            throw new UploadPausedError(
+              offset,
+              totalBytes,
+              sessionUri,
+              `تعذر استعادة الشبكة — محفوظ عند ${Math.round((offset / totalBytes) * 100)}% وجاهز للاستئناف.`
+            );
+          }
+          resumeOpts?.onWaitingNetwork?.(offset, totalBytes);
+          const backoffWait = Math.min(15000, 1500 * Math.pow(2, Math.min(offlineWaitAttempt - 1, 3)));
+          await waitWithAbortOrOnline(backoffWait, {
+            signal: resumeOpts?.signal,
+            isPaused: resumeOpts?.isPaused,
+            waitForOnline: true,
           });
-          if (probeResp.status === 200 || probeResp.status === 201) {
-            uploaded = (await probeResp.json()) as {
-              id: string;
-              size?: string;
-              webViewLink?: string;
-              webContentLink?: string;
-            };
+        } else if (onlineAttempt >= MAX_ONLINE_CHUNK_RETRIES) {
+          throw err;
+        } else {
+          await waitWithAbortOrOnline(800 * Math.pow(2, Math.min(onlineAttempt - 1, 4)), {
+            signal: resumeOpts?.signal,
+            isPaused: resumeOpts?.isPaused,
+          });
+        }
+
+        // Before retrying, ALWAYS ask Google Drive for the last committed byte so already-sent bytes are never re-sent
+        try {
+          const probe = await probeDriveResumableSession(sessionUri, totalBytes, resumeOpts?.signal);
+          if (probe.status === 'complete') {
+            uploaded = probe.uploaded;
             offset = totalBytes;
             chunkCommitted = true;
             onProgress?.(100, totalBytes, totalBytes);
+            resumeOpts?.onChunkCommitted?.(totalBytes, totalBytes, 100);
             break;
           }
-          if (probeResp.status === 308) {
-            const committedNext = parseCommittedByteEnd(probeResp.headers.get('Range'));
-            if (committedNext !== null && committedNext >= end) {
-              offset = committedNext;
+          if (probe.status === 'incomplete') {
+            if (probe.nextByteOffset >= end) {
+              offset = probe.nextByteOffset;
               chunkCommitted = true;
               const pct = Math.min(99, Math.round((offset / totalBytes) * 100));
               onProgress?.(pct, offset, totalBytes);
+              resumeOpts?.onChunkCommitted?.(offset, totalBytes, pct);
               break;
             }
+            if (probe.nextByteOffset > offset) {
+              offset = probe.nextByteOffset;
+              const pct = Math.min(99, Math.round((offset / totalBytes) * 100));
+              onProgress?.(pct, offset, totalBytes);
+              resumeOpts?.onChunkCommitted?.(offset, totalBytes, pct);
+              chunkCommitted = true; // Re-slice from new offset
+              break;
+            }
+          } else if (probe.status === 'expired') {
+            sessionUri = await createFreshSession();
+            offset = 0;
+            chunkCommitted = true;
+            break;
           }
-        } catch {
-          // Probe failed too; fall through to backoff & retry chunk
+        } catch (probeErr) {
+          if (resumeOpts?.isPaused?.()) throw new UploadPausedError(offset, totalBytes, sessionUri);
+          if (isUploadCancelledError(probeErr)) throw new UploadCancelledError();
+          if (probeErr instanceof DriveAuthExpiredError) throw probeErr;
+          // Probe failed due to network; loop will continue backoff & wait for online
         }
       }
-
-      await waitMs(800 * Math.pow(2, chunkAttempt - 1));
     }
   }
 

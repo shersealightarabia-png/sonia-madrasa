@@ -42,10 +42,7 @@ import {
   LibraryBackupPayload,
   EducationGrade,
   EducationStage,
-  UploadBatchReport,
-  UploadBatchFailureItem,
   AddCurriculumFileResult,
-  BatchFileProgressItem,
   IngestStageProgress,
   LessonPageContext,
   QuizAttempt,
@@ -56,6 +53,7 @@ import {
   SkillMastery,
   AnswerRecord,
   AnswerOutcome,
+  UploadSessionRecord,
 } from '../types';
 import {
   ALL_EGYPTIAN_GRADES,
@@ -73,6 +71,7 @@ import {
 } from '../data/curriculumData';
 import { BatchCurriculumDownloader } from './BatchCurriculumDownloader';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
+import { StickyUploadStatusBar, UploadSessionListCard } from './UploadQueuePanel';
 import {
   buildParentMailtoUrl,
   buildReportPlainText,
@@ -81,7 +80,7 @@ import {
 import { resolveBackendBaseUrl } from '../lib/koreVoiceClient';
 import { getDriveAccessToken } from '../lib/firebase';
 import { formatBytesArabic, isSchoolDriveReady } from '../lib/googleDriveClient';
-import { isFileHandleLostError, safeReadBlobSlice, verifyFileReadable } from '../lib/pdfFirstPages';
+import { safeReadBlobSlice } from '../lib/pdfFirstPages';
 import {
   buildAdaptiveQuestions,
   computePointsForOutcome,
@@ -139,6 +138,24 @@ interface TeacherOfficeProps {
     }
   ) => Promise<AddCurriculumFileResult | void>;
   onDeleteCurriculumFile: (file: CurriculumFileRecord) => Promise<void>;
+  uploadSessions?: UploadSessionRecord[];
+  onEnqueueUploadFiles?: (
+    files: File[],
+    opts?: {
+      autoClassify?: boolean;
+      overrideGrade?: EducationGrade;
+      overrideStage?: EducationStage;
+      manualDefaults?: UploadSessionRecord['manualDefaults'];
+    }
+  ) => void;
+  onPauseUploadSession?: (sessionId: string) => void;
+  onResumeUploadSession?: (sessionId: string) => void;
+  onCancelUploadSession?: (sessionId: string) => void;
+  onReselectUploadSessionFile?: (
+    sessionId: string,
+    file: File
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onClearFinishedUploadSessions?: () => void;
   onSaveQuizAttempt: (attempt: Omit<QuizAttempt, 'id' | 'createdAt'>) => Promise<void>;
   onRecordAnswer?: (answer: Omit<AnswerRecord, 'id' | 'createdAt' | 'syncedToFirestore'>) => Promise<SkillMastery>;
   onAddHomework: (item: Omit<HomeworkItem, 'id' | 'createdAt'>) => Promise<void>;
@@ -190,6 +207,13 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   onUpdateSecondStudent,
   onAddCurriculumFile,
   onDeleteCurriculumFile,
+  uploadSessions = [],
+  onEnqueueUploadFiles = () => {},
+  onPauseUploadSession = () => {},
+  onResumeUploadSession = () => {},
+  onCancelUploadSession = () => {},
+  onReselectUploadSessionFile = async () => ({ ok: false }),
+  onClearFinishedUploadSessions = () => {},
   onSaveQuizAttempt,
   onRecordAnswer,
   onAddHomework,
@@ -232,9 +256,6 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const [libFiles, setLibFiles] = useState<File[]>([]);
   const [libAutoClassify, setLibAutoClassify] = useState(true);
   const [libSaving, setLibSaving] = useState(false);
-  const [libUploadProgress, setLibUploadProgress] = useState('');
-  const [libProgressList, setLibProgressList] = useState<BatchFileProgressItem[]>([]);
-  const [libBatchReport, setLibBatchReport] = useState<UploadBatchReport | null>(null);
   const [libMessage, setLibMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [gradeFilter, setGradeFilter] = useState<string>('الكل');
 
@@ -332,8 +353,6 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
     if (picked.length === 0) return;
 
     setLibFiles(picked);
-    setLibBatchReport(null);
-    setLibProgressList([]);
     setLibMessage(null);
 
     if (picked.length === 1) {
@@ -356,7 +375,6 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
     e.preventDefault();
     if (libSaving) return;
     setLibMessage(null);
-    setLibBatchReport(null);
 
     if (libFiles.length === 0 && !libText.trim()) {
       setLibMessage({
@@ -385,201 +403,81 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
       return;
     }
 
-    setLibSaving(true);
-    setLibUploadProgress('');
+    // Device file(s) go directly to persistent resumable queue (survives tab switches, screen lock & reloads)
+    if (libFiles.length > 0) {
+      const filesSnapshot = [...libFiles];
+      const shouldAuto = filesSnapshot.length > 1 ? true : libAutoClassify;
+      onEnqueueUploadFiles(filesSnapshot, {
+        autoClassify: shouldAuto,
+        overrideStage: shouldAuto ? undefined : getStageForGrade(libGrade),
+        overrideGrade: shouldAuto ? undefined : libGrade,
+        manualDefaults: {
+          title: filesSnapshot.length === 1 && libTitle.trim() ? libTitle.trim() : undefined,
+          subjectId: libSubject,
+          term: libTerm,
+          unit: libUnit.trim() || 'الوحدة الأولى',
+          lesson: libLesson.trim() || undefined,
+          pageRange: libPages.trim() || 'PDF',
+          fileType: libType,
+          series: libSeries,
+          year: libYear.trim() || '2026/2027',
+          contentText: filesSnapshot.length === 1 ? libText.trim() : undefined,
+        },
+      });
+      setLibFiles([]);
+      setLibTitle('');
+      setLibUnit('');
+      setLibLesson('');
+      setLibPages('');
+      setLibText('');
+      setLibMessage({
+        type: 'ok',
+        text: `تمت إضافة ${filesSnapshot.length} ملف لطابور الرفع المستمر — تستطيعين التنقل بين التبويبات دون انقطاع ✓`,
+      });
+      return;
+    }
 
+    setLibSaving(true);
     try {
       // Text-only note index (no binary upload)
-      if (libFiles.length === 0) {
-        const cleanTitle = libTitle.trim() || `${libType} — ${getSubjectById(libSubject).name}`;
-        const res = await onAddCurriculumFile(
-          {
-            title: cleanTitle,
-            stage: getStageForGrade(libGrade),
-            grade: libGrade,
-            subjectId: libSubject,
-            subjectName: getSubjectById(libSubject).name,
-            term: libTerm,
-            unit: libUnit.trim() || 'الوحدة الأولى',
-            lesson: libLesson.trim() || 'الدرس الأول',
-            pageRange: libPages.trim() || '-',
-            fileType: libType,
-            series: libSeries,
-            year: libYear.trim() || '2026/2027',
-            contentText: libText.trim(),
-            fileName: `${cleanTitle}.txt`,
-            fileSize: formatBytesArabic(libText.length),
-          },
-          null,
-          undefined,
-          {
-            autoClassify: libAutoClassify,
-            overrideStage: libAutoClassify ? undefined : getStageForGrade(libGrade),
-            overrideGrade: libAutoClassify ? undefined : libGrade,
-          }
-        );
-        setLibTitle('');
-        setLibUnit('');
-        setLibLesson('');
-        setLibPages('');
-        setLibText('');
-        setLibMessage({
-          type: 'ok',
-          text: res?.storageNote || 'تم حفظ البطاقة والفهرس في Firestore بنجاح ✓',
-        });
-        return;
-      }
-
-      // Snapshot the live File objects so state changes never alter indices during sequential upload
-      const filesSnapshot = [...libFiles];
-      const initialRows: BatchFileProgressItem[] = filesSnapshot.map((f, idx) => ({
-        key: `${f.name}_${f.size}_${f.lastModified}_${idx}`,
-        fileName: f.name,
-        fileSizeBytes: f.size,
-        fileSizeLabel: formatBytesArabic(f.size),
-        stage: 'queued',
-        stageLabel: 'في الانتظار',
-        percent: 0,
-      }));
-      const updateLibRow = (idx: number, patch: Partial<BatchFileProgressItem>) => {
-        setLibProgressList((prev) =>
-          prev.map((row, rIdx) => (rIdx === idx ? { ...row, ...patch } : row))
-        );
-      };
-      setLibProgressList(initialRows);
-
-      // Single or Multi-file upload 1-by-1 through Drive + SHA-256 + Classifier
-      let uploadedCount = 0;
-      let autoClassifiedCount = 0;
-      let needsReviewCount = 0;
-      let duplicateCount = 0;
-      let failedCount = 0;
-      const failures: UploadBatchFailureItem[] = [];
-      const stillFailed: File[] = [];
-
-      for (let i = 0; i < filesSnapshot.length; i++) {
-        const file = filesSnapshot[i];
-        setLibUploadProgress(`ملف (${i + 1}/${filesSnapshot.length}): ${file.name}`);
-
-        try {
-          await verifyFileReadable(file);
-
-          const useTitle =
-            filesSnapshot.length === 1 && libTitle.trim()
-              ? libTitle.trim()
-              : file.name.replace(/\.[^.]+$/, '');
-          let extractedTxt = filesSnapshot.length === 1 ? libText.trim() : '';
-          if (!extractedTxt && (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name))) {
-            const ab = await safeReadBlobSlice(file, 0, Math.min(180000, file.size), file.name);
-            extractedTxt = new TextDecoder('utf-8', { fatal: false }).decode(ab);
-          }
-
-          const shouldAuto = filesSnapshot.length > 1 ? true : libAutoClassify;
-
-          const res = await onAddCurriculumFile(
-            {
-              title: useTitle,
-              stage: shouldAuto ? undefined : getStageForGrade(libGrade),
-              grade: shouldAuto ? undefined : libGrade,
-              subjectId: libSubject,
-              subjectName: getSubjectById(libSubject).name,
-              term: libTerm,
-              unit: libUnit.trim() || 'الوحدة الأولى',
-              lesson: libLesson.trim() || useTitle,
-              pageRange: libPages.trim() || 'PDF',
-              fileType: libType,
-              series: libSeries,
-              year: libYear.trim() || '2026/2027',
-              contentText: extractedTxt,
-              fileName: file.name,
-              fileSize: formatBytesArabic(file.size),
-            },
-            file,
-            undefined,
-            {
-              autoClassify: shouldAuto,
-              overrideStage: shouldAuto ? undefined : getStageForGrade(libGrade),
-              overrideGrade: shouldAuto ? undefined : libGrade,
-              onProgress: (info) => {
-                setLibUploadProgress(`(${i + 1}/${filesSnapshot.length}) ${file.name} — ${info.stageLabel}`);
-                updateLibRow(i, {
-                  stage: info.stage,
-                  percent: info.percent,
-                  stageLabel: info.stageLabel,
-                });
-              },
-            }
-          );
-
-          uploadedCount += 1;
-          if (res?.needsReview) {
-            needsReviewCount += 1;
-            updateLibRow(i, {
-              stage: 'needs_review',
-              percent: 100,
-              stageLabel: 'محتاج تأكيد 🟡',
-              reason: res.reviewReason || 'محفوظ في مجلد محتاج تأكيد',
-            });
-          } else {
-            autoClassifiedCount += 1;
-            updateLibRow(i, {
-              stage: 'done',
-              percent: 100,
-              stageLabel: `خلص ✅ (${res?.detectedGrade || ''} · Drive + البطاقة)`,
-            });
-          }
-        } catch (err: any) {
-          const msg = isFileHandleLostError(err)
-            ? `اختار الملف ده تاني (${file.name}) — المتصفح فقد صلاحية قراءة الملف من الهاتف قبل اكتمال العملية.`
-            : String(err?.message || 'حدث خطأ أثناء الرفع');
-          if (msg.startsWith('DUPLICATE_FILE::')) {
-            const dupMsg = msg.replace('DUPLICATE_FILE::', '');
-            duplicateCount += 1;
-            failures.push({ fileName: file.name, reason: dupMsg });
-            updateLibRow(i, {
-              stage: 'duplicate',
-              percent: 100,
-              stageLabel: 'مكرر ⏭️',
-              reason: dupMsg,
-            });
-          } else {
-            failedCount += 1;
-            stillFailed.push(file);
-            failures.push({ fileName: file.name, reason: msg });
-            updateLibRow(i, {
-              stage: 'failed',
-              percent: 0,
-              stageLabel: 'فشل ❌',
-              reason: msg,
-            });
-            if (err?.code === 'DRIVE_TOKEN_EXPIRED' || msg.includes('انتهت صلاحية')) {
-              void onRefreshDriveQuota();
-            }
-          }
+      const cleanTitle = libTitle.trim() || `${libType} — ${getSubjectById(libSubject).name}`;
+      const res = await onAddCurriculumFile(
+        {
+          title: cleanTitle,
+          stage: getStageForGrade(libGrade),
+          grade: libGrade,
+          subjectId: libSubject,
+          subjectName: getSubjectById(libSubject).name,
+          term: libTerm,
+          unit: libUnit.trim() || 'الوحدة الأولى',
+          lesson: libLesson.trim() || 'الدرس الأول',
+          pageRange: libPages.trim() || '-',
+          fileType: libType,
+          series: libSeries,
+          year: libYear.trim() || '2026/2027',
+          contentText: libText.trim(),
+          fileName: `${cleanTitle}.txt`,
+          fileSize: formatBytesArabic(libText.length),
+        },
+        null,
+        undefined,
+        {
+          autoClassify: libAutoClassify,
+          overrideStage: libAutoClassify ? undefined : getStageForGrade(libGrade),
+          overrideGrade: libAutoClassify ? undefined : libGrade,
         }
-      }
-
-      setLibFiles(stillFailed);
-      if (stillFailed.length === 0) {
-        setLibTitle('');
-        setLibUnit('');
-        setLibLesson('');
-        setLibPages('');
-        setLibText('');
-      }
-      setLibBatchReport({
-        totalSelected: filesSnapshot.length,
-        uploadedCount,
-        autoClassifiedCount,
-        needsReviewCount,
-        duplicateCount,
-        failedCount,
-        failures,
-        finishedAt: new Date().toISOString(),
+      );
+      setLibTitle('');
+      setLibUnit('');
+      setLibLesson('');
+      setLibPages('');
+      setLibText('');
+      setLibMessage({
+        type: 'ok',
+        text: res?.storageNote || 'تم حفظ البطاقة والفهرس في Firestore بنجاح ✓',
       });
     } finally {
       setLibSaving(false);
-      setLibUploadProgress('');
     }
   };
 
@@ -949,6 +847,18 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
         })}
       </nav>
 
+      {/* Sticky Upload Progress Bar (visible across all tabs while owner has active/paused/reselect uploads) */}
+      {isOwner && uploadSessions.length > 0 && (
+        <StickyUploadStatusBar
+          sessions={uploadSessions}
+          onPause={onPauseUploadSession}
+          onResume={onResumeUploadSession}
+          onCancel={onCancelUploadSession}
+          onReselectFile={onReselectUploadSessionFile}
+          onClearFinished={onClearFinishedUploadSessions}
+        />
+      )}
+
       {/* Tab Body */}
       <main className="flex-1 overflow-y-auto p-3.5 space-y-4 bg-[#fcfcfa] pb-24">
         {/* TAB 1: المواد والتحدي */}
@@ -1188,6 +1098,13 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
               onConnectSchoolDrive={onConnectSchoolDrive}
               onRefreshDriveQuota={onRefreshDriveQuota}
               onAddCurriculumFile={onAddCurriculumFile}
+              uploadSessions={uploadSessions}
+              onEnqueueUploadFiles={onEnqueueUploadFiles}
+              onPauseUploadSession={onPauseUploadSession}
+              onResumeUploadSession={onResumeUploadSession}
+              onCancelUploadSession={onCancelUploadSession}
+              onReselectUploadSessionFile={onReselectUploadSessionFile}
+              onClearFinishedUploadSessions={onClearFinishedUploadSessions}
               onManualUploadSlot={(slot: CurriculumPlanSlot) => {
                 setLibGrade('الصف الثاني الإعدادي');
                 setLibSubject(slot.subjectId);
@@ -1337,6 +1254,13 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
               onConnectSchoolDrive={onConnectSchoolDrive}
               onRefreshDriveQuota={onRefreshDriveQuota}
               onAddCurriculumFile={onAddCurriculumFile}
+              uploadSessions={uploadSessions}
+              onEnqueueUploadFiles={onEnqueueUploadFiles}
+              onPauseUploadSession={onPauseUploadSession}
+              onResumeUploadSession={onResumeUploadSession}
+              onCancelUploadSession={onCancelUploadSession}
+              onReselectUploadSessionFile={onReselectUploadSessionFile}
+              onClearFinishedUploadSessions={onClearFinishedUploadSessions}
               onManualUploadSlot={(slot: CurriculumPlanSlot) => {
                 setLibGrade('الصف الثاني الإعدادي');
                 setLibSubject(slot.subjectId);
@@ -1561,96 +1485,25 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 className="w-full rounded-2xl bg-[#057a55] hover:bg-[#046c4e] text-white py-3 text-sm font-black shadow cursor-pointer disabled:opacity-60"
               >
                 {libSaving
-                  ? libUploadProgress || 'جاري الرفع والفرز...'
+                  ? 'جاري حفظ الفهرس...'
                   : libFiles.length > 0 && !libDriveReady
                   ? driveConnecting
                     ? 'جاري ربط Google Drive...'
                     : 'اربط Google Drive للمدرسة أولاً'
                   : libFiles.length > 1
-                  ? `رفع وفرز 1×1 (${libFiles.length} ملفات) في Google Drive`
+                  ? `رفع وفرز (${libFiles.length} ملفات) في Google Drive`
                   : 'حفظ في Google Drive والمكتبة'}
               </button>
 
-              {libProgressList.length > 0 && (
-                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-black text-[#0d254c]">
-                    <span>حالة الرفع ملف بملف ({libProgressList.length})</span>
-                    {!libSaving && (
-                      <button
-                        type="button"
-                        onClick={() => setLibProgressList([])}
-                        className="text-[10px] font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
-                      >
-                        إخفاء السجل
-                      </button>
-                    )}
-                  </div>
-                  <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-0.5">
-                    {libProgressList.map((row) => {
-                      const isActive =
-                        row.stage === 'hashing' ||
-                        row.stage === 'classifying' ||
-                        row.stage === 'uploading' ||
-                        row.stage === 'saving_card';
-                      const cls =
-                        row.stage === 'done'
-                          ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                          : row.stage === 'needs_review'
-                          ? 'bg-amber-100 text-amber-950 border-amber-300'
-                          : row.stage === 'duplicate'
-                          ? 'bg-slate-200 text-slate-800 border-slate-300'
-                          : row.stage === 'failed'
-                          ? 'bg-rose-100 text-rose-900 border-rose-300'
-                          : isActive
-                          ? 'bg-sky-100 text-sky-950 border-sky-300'
-                          : 'bg-white text-slate-600 border-slate-200';
-                      return (
-                        <div key={row.key} className={`rounded-xl border px-2.5 py-2 text-[10.5px] space-y-1 ${cls}`}>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-black truncate">{row.fileName}</span>
-                            <span className="shrink-0 text-[9.5px] font-bold">{row.fileSizeLabel}</span>
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold">{row.stageLabel}</span>
-                            {isActive && <span className="font-black">{row.percent}%</span>}
-                          </div>
-                          {isActive && (
-                            <div className="h-1.5 w-full rounded-full bg-white/80 overflow-hidden">
-                              <div
-                                className="h-full bg-[#057a55] transition-all"
-                                style={{ width: `${Math.max(4, Math.min(100, row.percent))}%` }}
-                              />
-                            </div>
-                          )}
-                          {row.reason && <p className="text-[9.5px] font-semibold break-words">{row.reason}</p>}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {libBatchReport && (
-                <div className="rounded-2xl border border-[#d4af37]/60 bg-[#fdfaf0] p-3 space-y-2 text-[11px]">
-                  <p className="font-black text-[#0d254c]">
-                    نتيجة الرفع ({libBatchReport.totalSelected} ملف):
-                  </p>
-                  <div className="grid grid-cols-5 gap-1 text-center text-[10px]">
-                    <div className="rounded-lg bg-emerald-100 py-1 font-bold">اترفع: {libBatchReport.uploadedCount}</div>
-                    <div className="rounded-lg bg-sky-100 py-1 font-bold">اتصنف: {libBatchReport.autoClassifiedCount}</div>
-                    <div className="rounded-lg bg-amber-100 py-1 font-bold">تأكيد: {libBatchReport.needsReviewCount}</div>
-                    <div className="rounded-lg bg-slate-200 py-1 font-bold">مكرر: {libBatchReport.duplicateCount}</div>
-                    <div className="rounded-lg bg-rose-100 py-1 font-bold">فشل: {libBatchReport.failedCount}</div>
-                  </div>
-                  {libBatchReport.failures.length > 0 && (
-                    <div className="space-y-0.5 text-[10px] font-bold text-rose-900">
-                      {libBatchReport.failures.map((f, idx) => (
-                        <p key={idx}>• {f.fileName}: {f.reason}</p>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
+              <UploadSessionListCard
+                sessions={uploadSessions}
+                onPause={onPauseUploadSession}
+                onResume={onResumeUploadSession}
+                onCancel={onCancelUploadSession}
+                onReselectFile={onReselectUploadSessionFile}
+                onClearFinished={onClearFinishedUploadSessions}
+                title="حالة الرفع وحفظ البطاقات لحظة بلحظة"
+              />
             </form>
 
             {/* Owner Review Queue: محتاج تأكيد */}

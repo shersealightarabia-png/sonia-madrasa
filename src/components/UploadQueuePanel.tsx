@@ -1,0 +1,510 @@
+import React, { useRef, useState } from 'react';
+import {
+  Pause,
+  Play,
+  XCircle,
+  RefreshCw,
+  FolderOpen,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  ChevronDown,
+  ChevronUp,
+  Trash2,
+} from 'lucide-react';
+import { ResumableUploadStatus, UploadSessionRecord } from '../types';
+import { formatBytesArabic } from '../lib/googleDriveClient';
+
+interface UploadControlsProps {
+  sessions: UploadSessionRecord[];
+  onPause: (sessionId: string) => void;
+  onResume: (sessionId: string) => void;
+  onCancel: (sessionId: string) => void;
+  onReselectFile: (sessionId: string, file: File) => Promise<{ ok: boolean; error?: string }>;
+  onClearFinished: () => void;
+}
+
+function getStepBadgeInfo(status: ResumableUploadStatus): {
+  badge: string;
+  cls: string;
+} {
+  switch (status) {
+    case 'queued':
+      return { badge: 'في الانتظار', cls: 'bg-slate-100 text-slate-700 border-slate-300' };
+    case 'hashing':
+      return { badge: 'بيحسب البصمة', cls: 'bg-sky-100 text-sky-900 border-sky-300' };
+    case 'classifying':
+      return { badge: 'بيصنف (حد أقصى 10ث)', cls: 'bg-indigo-100 text-indigo-900 border-indigo-300' };
+    case 'uploading':
+      return { badge: 'بيترفع لـ Drive', cls: 'bg-emerald-100 text-emerald-950 border-emerald-300' };
+    case 'paused':
+      return { badge: 'متوقف مؤقتاً', cls: 'bg-amber-100 text-amber-950 border-amber-300' };
+    case 'awaiting_reselect':
+      return { badge: 'محتاج إعادة اختيار الملف', cls: 'bg-amber-100 text-amber-950 border-amber-400' };
+    case 'saving_card':
+      return { badge: 'بيحفظ البطاقة', cls: 'bg-sky-100 text-sky-950 border-sky-300' };
+    case 'done':
+      return { badge: 'خلص ✅', cls: 'bg-emerald-100 text-emerald-900 border-emerald-300' };
+    case 'needs_review':
+      return { badge: 'محتاج تأكيد 🟡', cls: 'bg-amber-100 text-amber-950 border-amber-300' };
+    case 'duplicate':
+      return { badge: 'مكرر ⏭️', cls: 'bg-slate-200 text-slate-800 border-slate-300' };
+    case 'cancelled':
+      return { badge: 'تم الإلغاء ⛔', cls: 'bg-slate-200 text-slate-700 border-slate-300' };
+    case 'failed':
+      return { badge: 'فشل ❌', cls: 'bg-rose-100 text-rose-900 border-rose-300' };
+  }
+}
+
+export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: string }> = ({
+  sessions,
+  onPause,
+  onResume,
+  onCancel,
+  onReselectFile,
+  onClearFinished,
+  title = 'متابعة الرفع وحفظ الجلسات لحظة بلحظة',
+}) => {
+  const reselectInputRef = useRef<HTMLInputElement | null>(null);
+  const [reselectSessionId, setReselectSessionId] = useState<string | null>(null);
+  const [reselectError, setReselectError] = useState<string | null>(null);
+
+  if (sessions.length === 0) return null;
+
+  const doneCount = sessions.filter((s) => s.status === 'done').length;
+  const reviewCount = sessions.filter((s) => s.status === 'needs_review').length;
+  const dupCount = sessions.filter((s) => s.status === 'duplicate').length;
+  const failedCount = sessions.filter((s) => s.status === 'failed' || s.status === 'cancelled').length;
+  const activeOrPendingCount = sessions.filter(
+    (s) =>
+      s.status === 'queued' ||
+      s.status === 'hashing' ||
+      s.status === 'classifying' ||
+      s.status === 'uploading' ||
+      s.status === 'saving_card' ||
+      s.status === 'paused' ||
+      s.status === 'awaiting_reselect'
+  ).length;
+
+  const handlePickedReselect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = e.target.files?.[0];
+    e.target.value = '';
+    const targetId = reselectSessionId;
+    setReselectSessionId(null);
+    if (!picked || !targetId) return;
+    setReselectError(null);
+    const res = await onReselectFile(targetId, picked);
+    if (!res.ok && res.error) {
+      setReselectError(res.error);
+    }
+  };
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2.5 shadow-xs">
+      <input
+        ref={reselectInputRef}
+        type="file"
+        accept=".pdf,.txt,.md,application/pdf,text/plain"
+        className="hidden"
+        onChange={handlePickedReselect}
+      />
+
+      <div className="flex items-center justify-between gap-2 text-xs font-black text-[#0c2246]">
+        <span>
+          {title} ({sessions.length})
+        </span>
+        {doneCount + reviewCount + dupCount + failedCount > 0 && (
+          <button
+            type="button"
+            onClick={onClearFinished}
+            className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-600 hover:text-rose-700 cursor-pointer"
+          >
+            <Trash2 className="w-3 h-3" />
+            <span>مسح المنتهي</span>
+          </button>
+        )}
+      </div>
+
+      {/* Live Counters */}
+      <div className="grid grid-cols-5 gap-1 text-center text-[9.5px]">
+        <div className="rounded-lg bg-sky-50 border border-sky-200 py-1">
+          <p className="font-bold text-sky-800">قيد العمل</p>
+          <p className="text-xs font-black text-sky-950">{activeOrPendingCount}</p>
+        </div>
+        <div className="rounded-lg bg-emerald-50 border border-emerald-200 py-1">
+          <p className="font-bold text-emerald-800">اترفع</p>
+          <p className="text-xs font-black text-emerald-950">{doneCount}</p>
+        </div>
+        <div className="rounded-lg bg-amber-50 border border-amber-200 py-1">
+          <p className="font-bold text-amber-800">تأكيد</p>
+          <p className="text-xs font-black text-amber-950">{reviewCount}</p>
+        </div>
+        <div className="rounded-lg bg-slate-100 border border-slate-200 py-1">
+          <p className="font-bold text-slate-700">مكرر</p>
+          <p className="text-xs font-black text-slate-900">{dupCount}</p>
+        </div>
+        <div className="rounded-lg bg-rose-50 border border-rose-200 py-1">
+          <p className="font-bold text-rose-800">فشل/ملغي</p>
+          <p className="text-xs font-black text-rose-950">{failedCount}</p>
+        </div>
+      </div>
+
+      {reselectError && (
+        <div className="rounded-xl border border-rose-300 bg-rose-50 px-2.5 py-2 text-[10.5px] font-bold text-rose-900 flex items-start gap-1.5">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span className="break-words">{reselectError}</span>
+        </div>
+      )}
+
+      <div className="space-y-2 max-h-[320px] overflow-y-auto pr-0.5">
+        {sessions.map((row) => {
+          const info = getStepBadgeInfo(row.status);
+          const isRunning =
+            row.status === 'hashing' ||
+            row.status === 'classifying' ||
+            row.status === 'uploading' ||
+            row.status === 'saving_card';
+          const showByteProgress =
+            row.status === 'uploading' ||
+            row.status === 'paused' ||
+            row.status === 'awaiting_reselect';
+
+          return (
+            <div
+              key={row.sessionId}
+              className={`rounded-xl border px-2.5 py-2 text-[10.5px] space-y-1.5 ${info.cls}`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="font-black text-[#0c2246] truncate">{row.fileName}</p>
+                  <p className="text-[9.5px] font-bold text-slate-600">
+                    {row.fileSizeLabel}
+                    {row.classification
+                      ? ` · ${row.classification.subjectName} · ${row.classification.grade} · ${
+                          row.classification.term === 'term1' ? 'ترم 1' : 'ترم 2'
+                        } · ${row.classification.fileType}`
+                      : ''}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-md bg-white/80 border border-current/20 px-1.5 py-0.5 text-[9px] font-black">
+                  {info.badge}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold flex items-center gap-1 min-w-0">
+                  {isRunning && <Loader2 className="w-3 h-3 animate-spin shrink-0" />}
+                  <span className="truncate">{row.stepLabel}</span>
+                </span>
+                {showByteProgress && (
+                  <span className="shrink-0 font-black">
+                    {row.percent}% ({formatBytesArabic(row.uploadedBytes)} / {row.fileSizeLabel})
+                  </span>
+                )}
+              </div>
+
+              {/* Strictly only show % progress bar for byte transfer or paused/reselect upload bytes */}
+              {showByteProgress && (
+                <div className="h-1.5 w-full rounded-full bg-white/90 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      row.status === 'paused' || row.status === 'awaiting_reselect'
+                        ? 'bg-amber-500'
+                        : 'bg-[#057a55]'
+                    }`}
+                    style={{ width: `${Math.max(3, Math.min(100, row.percent))}%` }}
+                  />
+                </div>
+              )}
+
+              {row.classificationNotice && (
+                <p className="text-[9.5px] font-bold text-amber-900 bg-amber-50/90 border border-amber-200 rounded-lg px-2 py-1 leading-snug">
+                  {row.classificationNotice}
+                </p>
+              )}
+
+              {row.errorReason && (
+                <p className="text-[9.5px] font-bold text-rose-900 break-words leading-snug">
+                  {row.errorReason}
+                </p>
+              )}
+
+              {/* Per-File Actions */}
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {(row.status === 'queued' ||
+                  row.status === 'hashing' ||
+                  row.status === 'classifying' ||
+                  row.status === 'uploading') && (
+                  <button
+                    type="button"
+                    onClick={() => onPause(row.sessionId)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-50 border border-amber-400 text-amber-950 px-2 py-1 text-[10px] font-black cursor-pointer"
+                  >
+                    <Pause className="w-3 h-3" />
+                    <span>إيقاف مؤقت</span>
+                  </button>
+                )}
+
+                {row.status === 'paused' && (
+                  <button
+                    type="button"
+                    onClick={() => onResume(row.sessionId)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#057a55] text-white px-2.5 py-1 text-[10px] font-black cursor-pointer"
+                  >
+                    <Play className="w-3 h-3 fill-white" />
+                    <span>استئناف من {row.percent}%</span>
+                  </button>
+                )}
+
+                {row.status === 'failed' && (
+                  <button
+                    type="button"
+                    onClick={() => onResume(row.sessionId)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#057a55] text-white px-2.5 py-1 text-[10px] font-black cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>استئناف / إعادة المحاولة</span>
+                  </button>
+                )}
+
+                {row.status === 'awaiting_reselect' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReselectError(null);
+                      setReselectSessionId(row.sessionId);
+                      reselectInputRef.current?.click();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#0c2246] text-[#f3d77c] px-2.5 py-1 text-[10px] font-black cursor-pointer"
+                  >
+                    <FolderOpen className="w-3 h-3" />
+                    <span>اختار نفس الملف تاني (إكمال من {row.percent}%)</span>
+                  </button>
+                )}
+
+                {(row.status === 'queued' ||
+                  row.status === 'hashing' ||
+                  row.status === 'classifying' ||
+                  row.status === 'uploading' ||
+                  row.status === 'paused' ||
+                  row.status === 'awaiting_reselect' ||
+                  row.status === 'failed') && (
+                  <button
+                    type="button"
+                    onClick={() => onCancel(row.sessionId)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 px-2 py-1 text-[10px] font-black cursor-pointer"
+                  >
+                    <XCircle className="w-3 h-3" />
+                    <span>إلغاء</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+export const StickyUploadStatusBar: React.FC<UploadControlsProps> = ({
+  sessions,
+  onPause,
+  onResume,
+  onCancel,
+  onReselectFile,
+  onClearFinished,
+}) => {
+  const [expanded, setExpanded] = useState(false);
+  const reselectInputRef = useRef<HTMLInputElement | null>(null);
+  const [reselectSessionId, setReselectSessionId] = useState<string | null>(null);
+  const [reselectErr, setReselectErr] = useState<string | null>(null);
+
+  if (sessions.length === 0) return null;
+
+  const activeSession =
+    sessions.find(
+      (s) =>
+        s.status === 'uploading' ||
+        s.status === 'hashing' ||
+        s.status === 'classifying' ||
+        s.status === 'saving_card'
+    ) ||
+    sessions.find((s) => s.status === 'awaiting_reselect') ||
+    sessions.find((s) => s.status === 'paused' || s.status === 'queued') ||
+    sessions[0];
+
+  const activeCount = sessions.filter(
+    (s) =>
+      s.status === 'queued' ||
+      s.status === 'hashing' ||
+      s.status === 'classifying' ||
+      s.status === 'uploading' ||
+      s.status === 'saving_card'
+  ).length;
+  const waitingCount = sessions.filter(
+    (s) => s.status === 'paused' || s.status === 'awaiting_reselect'
+  ).length;
+  const doneCount = sessions.filter(
+    (s) => s.status === 'done' || s.status === 'needs_review'
+  ).length;
+
+  const handlePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = e.target.files?.[0];
+    e.target.value = '';
+    const targetId = reselectSessionId;
+    setReselectSessionId(null);
+    if (!picked || !targetId) return;
+    setReselectErr(null);
+    const res = await onReselectFile(targetId, picked);
+    if (!res.ok && res.error) setReselectErr(res.error);
+  };
+
+  const showBytePct =
+    activeSession.status === 'uploading' ||
+    activeSession.status === 'paused' ||
+    activeSession.status === 'awaiting_reselect';
+
+  return (
+    <div className="shrink-0 bg-[#0c2246] text-white border-b-2 border-[#d4af37] px-3 py-2 space-y-1.5">
+      <input
+        ref={reselectInputRef}
+        type="file"
+        accept=".pdf,.txt,.md,application/pdf,text/plain"
+        className="hidden"
+        onChange={handlePicked}
+      />
+
+      <div className="flex items-center justify-between gap-2 text-[11px]">
+        <div className="min-w-0 flex items-center gap-1.5">
+          {activeCount > 0 ? (
+            <Loader2 className="w-3.5 h-3.5 text-[#f3d77c] animate-spin shrink-0" />
+          ) : waitingCount > 0 ? (
+            <AlertCircle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+          )}
+          <span className="font-black text-[#f3d77c] truncate">
+            {activeSession.fileName}
+          </span>
+          <span className="shrink-0 text-[10px] font-bold text-white/85">
+            ({sessions.length} · شغال {activeCount} · خلص {doneCount})
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="shrink-0 inline-flex items-center gap-0.5 rounded-lg bg-white/10 hover:bg-white/20 px-2 py-0.5 text-[10px] font-black text-[#f3d77c] cursor-pointer"
+        >
+          <span>{expanded ? 'إخفاء' : 'التفاصيل'}</span>
+          {expanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+        </button>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 text-[10px]">
+        <span className="font-bold text-emerald-200 truncate">{activeSession.stepLabel}</span>
+        {showBytePct && (
+          <span className="shrink-0 font-black text-[#f3d77c]">{activeSession.percent}%</span>
+        )}
+      </div>
+
+      {showBytePct && (
+        <div className="h-1.5 w-full rounded-full bg-white/20 overflow-hidden">
+          <div
+            className={`h-full transition-all ${
+              activeSession.status === 'paused' || activeSession.status === 'awaiting_reselect'
+                ? 'bg-amber-400'
+                : 'bg-emerald-400'
+            }`}
+            style={{ width: `${Math.max(3, Math.min(100, activeSession.percent))}%` }}
+          />
+        </div>
+      )}
+
+      {reselectErr && (
+        <p className="text-[10px] font-bold text-rose-200">{reselectErr}</p>
+      )}
+
+      {!expanded && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(activeSession.status === 'uploading' ||
+            activeSession.status === 'hashing' ||
+            activeSession.status === 'classifying' ||
+            activeSession.status === 'queued') && (
+            <button
+              type="button"
+              onClick={() => onPause(activeSession.sessionId)}
+              className="inline-flex items-center gap-1 rounded-md bg-amber-400 text-[#0c2246] px-2 py-0.5 text-[9.5px] font-black cursor-pointer"
+            >
+              <Pause className="w-2.5 h-2.5" />
+              <span>إيقاف مؤقت</span>
+            </button>
+          )}
+          {(activeSession.status === 'paused' || activeSession.status === 'failed') && (
+            <button
+              type="button"
+              onClick={() => onResume(activeSession.sessionId)}
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-400 text-[#0c2246] px-2 py-0.5 text-[9.5px] font-black cursor-pointer"
+            >
+              <Play className="w-2.5 h-2.5 fill-[#0c2246]" />
+              <span>استئناف</span>
+            </button>
+          )}
+          {activeSession.status === 'awaiting_reselect' && (
+            <button
+              type="button"
+              onClick={() => {
+                setReselectErr(null);
+                setReselectSessionId(activeSession.sessionId);
+                reselectInputRef.current?.click();
+              }}
+              className="inline-flex items-center gap-1 rounded-md bg-[#f3d77c] text-[#0c2246] px-2 py-0.5 text-[9.5px] font-black cursor-pointer"
+            >
+              <FolderOpen className="w-2.5 h-2.5" />
+              <span>اختار الملف تاني لإكمال {activeSession.percent}%</span>
+            </button>
+          )}
+          {(activeSession.status === 'uploading' ||
+            activeSession.status === 'hashing' ||
+            activeSession.status === 'classifying' ||
+            activeSession.status === 'queued' ||
+            activeSession.status === 'paused' ||
+            activeSession.status === 'awaiting_reselect') && (
+            <button
+              type="button"
+              onClick={() => onCancel(activeSession.sessionId)}
+              className="inline-flex items-center gap-1 rounded-md bg-rose-500/90 text-white px-2 py-0.5 text-[9.5px] font-black cursor-pointer"
+            >
+              <XCircle className="w-2.5 h-2.5" />
+              <span>إلغاء</span>
+            </button>
+          )}
+          {activeCount === 0 && waitingCount === 0 && (
+            <button
+              type="button"
+              onClick={onClearFinished}
+              className="inline-flex items-center gap-1 rounded-md bg-white/15 text-white px-2 py-0.5 text-[9.5px] font-bold cursor-pointer"
+            >
+              <span>إخفاء الشريط</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {expanded && (
+        <div className="pt-1 text-[#0c2246]">
+          <UploadSessionListCard
+            sessions={sessions}
+            onPause={onPause}
+            onResume={onResume}
+            onCancel={onCancel}
+            onReselectFile={onReselectFile}
+            onClearFinished={onClearFinished}
+            title="كل ملفات الرفع النشطة والمحفوظة"
+          />
+        </div>
+      )}
+    </div>
+  );
+};

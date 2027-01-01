@@ -22,6 +22,8 @@ import {
   SkillMastery,
   ScreenRoute,
   OfficeTab,
+  UploadSessionRecord,
+  UploadSessionClassification,
 } from './types';
 import {
   createInitialProgress,
@@ -34,6 +36,11 @@ import { unlockAudioPlayback } from './lib/audioUnlock';
 import { wakeUpSoniaBackend } from './lib/koreVoiceClient';
 import { MicAcquireResult, requestMicStreamOnGesture } from './lib/micPermission';
 import { loadOfflineFiles, syncOfflineFiles } from './lib/offlineSearchDB';
+import {
+  saveUploadSessionLocal,
+  loadAllUploadSessionsLocal,
+  deleteUploadSessionLocal,
+} from './lib/uploadManagerDB';
 import {
   saveAnswerLocally,
   saveSkillLocally,
@@ -94,6 +101,9 @@ import {
   deleteDriveFile,
   saveBackupFileToDrive,
   formatBytesArabic,
+  DriveAuthExpiredError,
+  isUploadPausedError,
+  UploadPausedError,
 } from './lib/googleDriveClient';
 import {
   computeFileSha256,
@@ -101,6 +111,8 @@ import {
   FileHandleLostError,
   isFileHandleLostError,
   verifyFileReadable,
+  isUploadCancelledError,
+  UploadCancelledError,
 } from './lib/pdfFirstPages';
 import { classifyCurriculumFile } from './lib/curriculumClassifier';
 
@@ -170,6 +182,7 @@ export default function App() {
     readLocal<CurriculumFileRecord[]>(STORAGE_KEYS.files, [])
   );
   const [pendingReviews, setPendingReviews] = useState<PendingReviewLibraryItem[]>([]);
+  const [uploadSessions, setUploadSessions] = useState<UploadSessionRecord[]>([]);
   const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [driveConnecting, setDriveConnecting] = useState(false);
@@ -198,6 +211,21 @@ export default function App() {
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const micAcquirePromiseRef = React.useRef<Promise<MicAcquireResult> | null>(null);
   const knownFileHashesRef = React.useRef<Map<string, string>>(new Map());
+  const uploadSessionsRef = React.useRef<UploadSessionRecord[]>([]);
+  const liveUploadFilesRef = React.useRef<Map<string, File>>(new Map());
+  const activeUploadCtrlRef = React.useRef<
+    Map<string, { abortController: AbortController; pauseRequested: boolean }>
+  >(new Map());
+  const queueRunnerActiveRef = React.useRef(false);
+  const driveQuotaRef = React.useRef<DriveQuotaInfo | null>(null);
+
+  useEffect(() => {
+    uploadSessionsRef.current = uploadSessions;
+  }, [uploadSessions]);
+
+  useEffect(() => {
+    driveQuotaRef.current = driveQuota;
+  }, [driveQuota]);
 
   // Trigger getUserMedia + audio unlock + Render pre-wake inside click gesture entering Classroom
   const prepareMicForClassroom = useCallback(() => {
@@ -230,6 +258,29 @@ export default function App() {
       if (rows.length > 0) setSkills(rows);
     });
     loadPendingSyncQueue().then((q) => setPendingSyncCount(q.length));
+    loadAllUploadSessionsLocal().then((localRows) => {
+      if (localRows.length === 0) return;
+      const normalized = localRows.map((rec) => {
+        const isUnfinished =
+          rec.status === 'queued' ||
+          rec.status === 'hashing' ||
+          rec.status === 'classifying' ||
+          rec.status === 'uploading' ||
+          rec.status === 'paused' ||
+          rec.status === 'saving_card';
+        if (isUnfinished && !liveUploadFilesRef.current.has(rec.sessionId)) {
+          return {
+            ...rec,
+            status: 'awaiting_reselect' as const,
+            stepLabel: `محتاج إعادة اختيار الملف لإكمال ${rec.percent}%`,
+            errorReason: `تم إغلاق الصفحة أو تحديثها — اختار نفس الملف ده تاني (${rec.fileName}) عشان أكمل من ${rec.percent}%.`,
+          };
+        }
+        return rec;
+      });
+      uploadSessionsRef.current = normalized;
+      setUploadSessions(normalized);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -658,6 +709,110 @@ export default function App() {
               });
               setPendingReviews(revList);
             }
+
+            // Load Owner's unfinished upload sessions from Firestore and merge with local IndexedDB checkpoints
+            try {
+              const sessSnap = await getDocs(
+                query(
+                  collection(db, 'curriculum_upload_sessions'),
+                  where('ownerId', '==', uid),
+                  limit(80)
+                )
+              );
+              if (!cancelled && !sessSnap.empty) {
+                const remoteMap = new Map<string, UploadSessionRecord>();
+                sessSnap.forEach((d) => {
+                  const s = d.data();
+                  const st = String(s.status || 'awaiting_reselect') as UploadSessionRecord['status'];
+                  const hasLive = liveUploadFilesRef.current.has(d.id);
+                  const pct = Math.min(100, Math.max(0, Number(s.percent) || 0));
+                  const normalizedStatus: UploadSessionRecord['status'] =
+                    !hasLive &&
+                    (st === 'queued' ||
+                      st === 'hashing' ||
+                      st === 'classifying' ||
+                      st === 'uploading' ||
+                      st === 'paused' ||
+                      st === 'saving_card')
+                      ? 'awaiting_reselect'
+                      : st;
+                  const rec: UploadSessionRecord = {
+                    sessionId: d.id,
+                    fileName: String(s.fileName || d.id),
+                    fileSizeBytes: Number(s.fileSizeBytes) || 0,
+                    fileSizeLabel: String(s.fileSizeLabel || formatBytesArabic(Number(s.fileSizeBytes) || 0)),
+                    lastModified: 0,
+                    fileHash: String(s.fileHash || ''),
+                    autoClassify: true,
+                    ...(s.subjectId && s.grade
+                      ? {
+                          classification: {
+                            title: String(s.title || s.fileName || ''),
+                            stage: (s.stage as EducationStage) || getStageForGrade(s.grade as EducationGrade),
+                            grade: s.grade as EducationGrade,
+                            subjectId: s.subjectId as SubjectId,
+                            subjectName: String(s.subjectName || getSubjectById(s.subjectId as SubjectId).name),
+                            term: s.term === 'term2' ? 'term2' : 'term1',
+                            unit: 'الوحدة الأولى',
+                            lesson: String(s.title || s.fileName || ''),
+                            pageRange: 'ملف PDF',
+                            fileType: normalizeCanonicalFileType((s.fileType as CurriculumFileType) || 'مذكرات'),
+                            series: String(s.series || 'مذكرات المدرسين'),
+                            year: String(s.year || '2026/2027'),
+                            scopeTag: (s.scopeTag as UploadSessionClassification['scopeTag']) || 'عام',
+                            confidence: typeof s.confidence === 'number' ? s.confidence : 80,
+                            needsReview: Boolean(s.needsReview),
+                            reviewReason: '',
+                          },
+                        }
+                      : {}),
+                    driveSessionUri: s.driveSessionUri ? String(s.driveSessionUri) : undefined,
+                    driveFolderId: s.driveFolderId ? String(s.driveFolderId) : undefined,
+                    driveFolderPath: s.driveFolderPath ? String(s.driveFolderPath) : undefined,
+                    uploadedBytes: Number(s.uploadedBytes) || 0,
+                    percent: pct,
+                    status: normalizedStatus,
+                    stepLabel:
+                      normalizedStatus === 'awaiting_reselect'
+                        ? `محتاج إعادة اختيار الملف لإكمال ${pct}%`
+                        : String(s.stepLabel || ''),
+                    classificationNotice: s.classificationNotice ? String(s.classificationNotice) : undefined,
+                    errorReason:
+                      normalizedStatus === 'awaiting_reselect'
+                        ? `تم إغلاق الصفحة أو تحديثها — اختار نفس الملف ده تاني (${String(s.fileName || '')}) عشان أكمل من ${pct}%.`
+                        : s.errorReason
+                        ? String(s.errorReason)
+                        : undefined,
+                    createdAt: new Date().toISOString(),
+                    updatedAt: s.updatedAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
+                  };
+                  remoteMap.set(rec.sessionId, rec);
+                });
+
+                const mergedById = new Map<string, UploadSessionRecord>();
+                for (const localRec of uploadSessionsRef.current) {
+                  mergedById.set(localRec.sessionId, localRec);
+                }
+                for (const [id, remoteRec] of remoteMap.entries()) {
+                  const existingLocal = mergedById.get(id);
+                  if (
+                    !existingLocal ||
+                    (!liveUploadFilesRef.current.has(id) &&
+                      remoteRec.uploadedBytes >= existingLocal.uploadedBytes)
+                  ) {
+                    mergedById.set(id, remoteRec);
+                    void saveUploadSessionLocal(remoteRec);
+                  }
+                }
+                const mergedList = Array.from(mergedById.values()).sort(
+                  (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+                );
+                uploadSessionsRef.current = mergedList;
+                setUploadSessions(mergedList);
+              }
+            } catch (sessErr) {
+              console.warn('Could not load upload sessions:', sessErr);
+            }
           } catch (revErr) {
             console.warn('Could not load pending reviews:', revErr);
           }
@@ -968,8 +1123,8 @@ export default function App() {
 
         ingestOptions?.onProgress?.({
           stage: 'classifying',
-          percent: 100,
-          stageLabel: 'بيقرأ أول صفحات ويصنف...',
+          percent: null,
+          stageLabel: 'بيقرأ أول صفحات ويصنف (بحد أقصى 10 ثواني)...',
         });
         const firstPages = await extractFirstPagesText(rawFile, rawFile.name);
         if (firstPages.text && firstPages.text.trim().length > 0) {
@@ -1093,7 +1248,7 @@ export default function App() {
 
     ingestOptions?.onProgress?.({
       stage: 'saving_card',
-      percent: 100,
+      percent: null,
       stageLabel: 'بيحفظ البطاقة في Firestore...',
     });
 
@@ -1296,6 +1451,912 @@ export default function App() {
         : 'تم حفظ البطاقة والفهرس في Firestore بنجاح ✓',
     };
   };
+
+  // --- Persistent Resumable Background Upload Manager (survives tab switches, screen locks & drops) ---
+  const syncUploadSessionToFirestore = useCallback(
+    async (rec: UploadSessionRecord, removeRemote = false) => {
+      if (!isOwner || !firebaseUser) return;
+      const docRef = doc(db, 'curriculum_upload_sessions', rec.sessionId);
+      if (removeRemote) {
+        await deleteDoc(docRef).catch(() => {});
+        return;
+      }
+      try {
+        const cls = rec.classification;
+        await setDoc(docRef, {
+          sessionId: rec.sessionId,
+          fileName: rec.fileName.slice(0, 200),
+          fileSizeBytes: Math.max(0, Math.round(rec.fileSizeBytes)),
+          fileSizeLabel: rec.fileSizeLabel.slice(0, 40),
+          ...(rec.fileHash ? { fileHash: rec.fileHash.slice(0, 128) } : {}),
+          ...(cls?.title ? { title: cls.title.slice(0, 200) } : {}),
+          ...(cls?.stage ? { stage: cls.stage } : {}),
+          ...(cls?.grade ? { grade: cls.grade.slice(0, 60) } : {}),
+          ...(cls?.subjectId ? { subjectId: cls.subjectId } : {}),
+          ...(cls?.subjectName ? { subjectName: cls.subjectName.slice(0, 80) } : {}),
+          ...(cls?.term ? { term: cls.term } : {}),
+          ...(cls?.fileType ? { fileType: cls.fileType } : {}),
+          ...(cls?.series ? { series: cls.series.slice(0, 80) } : {}),
+          ...(cls?.year ? { year: cls.year.slice(0, 40) } : {}),
+          ...(cls?.scopeTag ? { scopeTag: cls.scopeTag } : {}),
+          ...(typeof cls?.confidence === 'number'
+            ? { confidence: Math.min(100, Math.max(0, Math.round(cls.confidence))) }
+            : {}),
+          ...(typeof cls?.needsReview === 'boolean' ? { needsReview: cls.needsReview } : {}),
+          ...(rec.driveSessionUri ? { driveSessionUri: rec.driveSessionUri.slice(0, 2000) } : {}),
+          ...(rec.driveFolderId ? { driveFolderId: rec.driveFolderId.slice(0, 180) } : {}),
+          ...(rec.driveFolderPath ? { driveFolderPath: rec.driveFolderPath.slice(0, 400) } : {}),
+          uploadedBytes: Math.max(0, Math.round(rec.uploadedBytes)),
+          percent: Math.min(100, Math.max(0, Math.round(rec.percent))),
+          status: rec.status,
+          stepLabel: (rec.stepLabel || rec.status).slice(0, 220),
+          ...(rec.classificationNotice
+            ? { classificationNotice: rec.classificationNotice.slice(0, 400) }
+            : {}),
+          ...(rec.errorReason ? { errorReason: rec.errorReason.slice(0, 500) } : {}),
+          ownerId: firebaseUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        console.warn('Firestore upload session checkpoint deferred:', err);
+      }
+    },
+    [firebaseUser, isOwner]
+  );
+
+  const patchUploadSession = useCallback(
+    (
+      sessionId: string,
+      patch: Partial<UploadSessionRecord>,
+      opts?: { syncRemote?: boolean; removeRemote?: boolean; removeLocal?: boolean }
+    ): UploadSessionRecord | null => {
+      let updatedRec: UploadSessionRecord | null = null;
+      const nowIso = new Date().toISOString();
+      const nextList = uploadSessionsRef.current.map((item) => {
+        if (item.sessionId !== sessionId) return item;
+        updatedRec = { ...item, ...patch, updatedAt: nowIso };
+        return updatedRec;
+      });
+      if (!updatedRec) return null;
+      uploadSessionsRef.current = nextList;
+      setUploadSessions(nextList);
+
+      if (opts?.removeLocal) {
+        void deleteUploadSessionLocal(sessionId);
+      } else {
+        void saveUploadSessionLocal(updatedRec);
+      }
+      if (opts?.syncRemote || opts?.removeRemote) {
+        void syncUploadSessionToFirestore(updatedRec, Boolean(opts?.removeRemote));
+      }
+      return updatedRec;
+    },
+    [syncUploadSessionToFirestore]
+  );
+
+  const processSingleUploadSession = useCallback(
+    async (sessionId: string): Promise<void> => {
+      const current = uploadSessionsRef.current.find((s) => s.sessionId === sessionId);
+      if (!current || current.status !== 'queued') return;
+      if (!isOwner || !firebaseUser) {
+        patchUploadSession(
+          sessionId,
+          {
+            status: 'failed',
+            stepLabel: 'فشل ❌',
+            errorReason: `هذه الميزة متاحة لحساب المالك فقط (${SCHOOL_DRIVE_EMAIL}).`,
+          },
+          { syncRemote: true }
+        );
+        return;
+      }
+
+      const rawFile = liveUploadFilesRef.current.get(sessionId);
+      if (!rawFile) {
+        patchUploadSession(
+          sessionId,
+          {
+            status: 'awaiting_reselect',
+            stepLabel: `محتاج إعادة اختيار الملف لإكمال ${current.percent}%`,
+            errorReason: `اختار نفس الملف ده تاني (${current.fileName}) عشان أكمل من ${current.percent}%.`,
+          },
+          { syncRemote: true }
+        );
+        return;
+      }
+
+      const ctrl = new AbortController();
+      const ctrlEntry = { abortController: ctrl, pauseRequested: false };
+      activeUploadCtrlRef.current.set(sessionId, ctrlEntry);
+
+      const getLatest = () =>
+        uploadSessionsRef.current.find((s) => s.sessionId === sessionId) || current;
+
+      try {
+        const activeDriveToken = getDriveAccessToken();
+        if (!activeDriveToken) {
+          throw new DriveAuthExpiredError(
+            `انتهت صلاحية ربط Google Drive (${SCHOOL_DRIVE_EMAIL}) — اضغطي «ربط Drive» ثم «استئناف» للمتابعة من ${current.percent}%.`
+          );
+        }
+
+        let verifiedQuota = driveQuotaRef.current;
+        if (
+          !verifiedQuota ||
+          !verifiedQuota.isSchoolAccount ||
+          verifiedQuota.email !== SCHOOL_DRIVE_EMAIL ||
+          verifiedQuota.limitBytes <= 0
+        ) {
+          verifiedQuota = await getDriveAccountAndQuota(activeDriveToken);
+          setDriveQuota(verifiedQuota);
+        }
+
+        // Only verify total quota when starting a brand-new upload (not already partially uploaded on Drive)
+        const remainingBytes = Math.max(0, rawFile.size - (getLatest().uploadedBytes || 0));
+        if (verifiedQuota.freeBytes < remainingBytes) {
+          throw new Error(
+            `المساحة المتاحة في Google Drive (${formatBytesArabic(verifiedQuota.freeBytes)}) غير كافية للجزء المتبقي (${formatBytesArabic(remainingBytes)}).`
+          );
+        }
+
+        await verifyFileReadable(rawFile);
+
+        // STEP 1: SHA-256 fingerprint on 4 MiB slices (skip if already saved in session checkpoint)
+        let fileHash = getLatest().fileHash || '';
+        if (!fileHash) {
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'hashing',
+              stepLabel: `بيحسب البصمة 0% (${formatBytesArabic(rawFile.size)})`,
+              errorReason: undefined,
+            },
+            { syncRemote: true }
+          );
+          let lastHashPct = -1;
+          fileHash = await computeFileSha256(rawFile, {
+            fileName: rawFile.name,
+            signal: ctrl.signal,
+            onProgress: (pct) => {
+              if (pct === lastHashPct) return;
+              lastHashPct = pct;
+              patchUploadSession(sessionId, {
+                status: 'hashing',
+                stepLabel: `بيحسب البصمة ${pct}%`,
+              });
+            },
+          });
+          patchUploadSession(
+            sessionId,
+            {
+              fileHash,
+              stepLabel: 'تم حساب البصمة — جاري فحص التكرار...',
+            },
+            { syncRemote: true }
+          );
+        }
+
+        if (ctrlEntry.pauseRequested) throw new UploadPausedError(getLatest().uploadedBytes, rawFile.size, getLatest().driveSessionUri);
+        if (ctrl.signal.aborted) throw new UploadCancelledError();
+
+        // Check duplicate hash only if we don't already have an active resumed Drive URI for this session
+        if (!getLatest().driveSessionUri) {
+          const dupTitle = knownFileHashesRef.current.get(fileHash);
+          if (dupTitle) {
+            patchUploadSession(
+              sessionId,
+              {
+                status: 'duplicate',
+                percent: 100,
+                stepLabel: 'مكرر ⏭️',
+                errorReason: `ملف مكرر بنفس البصمة (${dupTitle}) — تم رفض التكرار فوراً.`,
+              },
+              { removeRemote: true }
+            );
+            liveUploadFilesRef.current.delete(sessionId);
+            return;
+          }
+        }
+
+        // STEP 2: 10-second guarded first-pages read & automatic classification
+        let cls = getLatest().classification;
+        let classificationNotice = getLatest().classificationNotice;
+
+        if (!cls) {
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'classifying',
+              stepLabel: 'بيقرأ أول صفحات ويصنف (بحد أقصى 10 ثواني)...',
+              errorReason: undefined,
+            },
+            { syncRemote: true }
+          );
+
+          let extractedText = getLatest().manualDefaults?.contentText || '';
+          const firstPages = await extractFirstPagesText(rawFile, rawFile.name, {
+            timeoutMs: 10_000,
+            signal: ctrl.signal,
+          });
+          if (firstPages.fallbackNotice) {
+            classificationNotice = firstPages.fallbackNotice;
+          }
+          if (firstPages.text && firstPages.text.trim().length > 0) {
+            extractedText = extractedText.trim()
+              ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
+              : firstPages.text;
+          }
+
+          if (ctrlEntry.pauseRequested) throw new UploadPausedError(getLatest().uploadedBytes, rawFile.size, getLatest().driveSessionUri);
+          if (ctrl.signal.aborted) throw new UploadCancelledError();
+
+          const sSnap = getLatest();
+          const autoMode = sSnap.autoClassify;
+          const md = sSnap.manualDefaults || {};
+          const classified = autoMode
+            ? classifyCurriculumFile({
+                fileName: rawFile.name,
+                extractedText,
+                overrideStage: sSnap.overrideStage,
+                overrideGrade: sSnap.overrideGrade,
+              })
+            : classifyCurriculumFile({
+                fileName: rawFile.name,
+                extractedText,
+                overrideStage:
+                  sSnap.overrideStage ||
+                  (sSnap.overrideGrade ? getStageForGrade(sSnap.overrideGrade) : 'المرحلة الإعدادية'),
+                overrideGrade: sSnap.overrideGrade || 'الصف الثاني الإعدادي',
+                overrideSubjectId: md.subjectId || 'arabic',
+                overrideTerm: md.term || 'term1',
+                overrideFileType: normalizeCanonicalFileType(md.fileType || 'مذكرات'),
+                overrideSeries: md.series,
+              });
+
+          const resolvedStage = sSnap.overrideStage || classified.stage;
+          const resolvedGrade = sSnap.overrideGrade || classified.grade;
+          const resolvedSubjectId = autoMode ? classified.subjectId : md.subjectId || classified.subjectId;
+          const resolvedSubjectName = autoMode
+            ? classified.subjectName
+            : getSubjectById(resolvedSubjectId).name;
+          const resolvedTerm = autoMode ? classified.term : md.term || classified.term;
+          const resolvedFileType = autoMode
+            ? classified.fileType
+            : normalizeCanonicalFileType(md.fileType || classified.fileType);
+          const resolvedSeries = autoMode ? classified.series : md.series || classified.series;
+          const resolvedYear = md.year || classified.year || '2026/2027';
+          const cleanTitle = (md.title || rawFile.name.replace(/\.[^.]+$/, '')).trim().slice(0, 200);
+          const finalText =
+            extractedText.trim() ||
+            `[${cleanTitle}]\nالمادة: ${resolvedSubjectName} (${resolvedGrade} — ${resolvedTerm === 'term1' ? 'الترم الأول' : 'الترم الثاني'})\nالنوع: ${resolvedFileType}\nالسنة: ${resolvedYear}`;
+
+          cls = {
+            title: cleanTitle,
+            stage: resolvedStage,
+            grade: resolvedGrade,
+            subjectId: resolvedSubjectId,
+            subjectName: resolvedSubjectName,
+            term: resolvedTerm,
+            unit: (md.unit || 'الوحدة الأولى').slice(0, 120),
+            lesson: (md.lesson || cleanTitle).slice(0, 160),
+            pageRange: (md.pageRange || 'ملف PDF').slice(0, 60),
+            fileType: resolvedFileType,
+            series: resolvedSeries,
+            year: resolvedYear,
+            scopeTag: classified.scopeTag,
+            confidence: classified.confidence,
+            needsReview: classified.needsReview,
+            reviewReason: classified.reviewReason,
+            contentText: finalText.slice(0, 180000),
+          };
+
+          patchUploadSession(
+            sessionId,
+            {
+              classification: cls,
+              classificationNotice,
+              stepLabel: `تم التصنيف: ${cls.subjectName} · ${cls.grade} (${cls.term === 'term1' ? 'ترم 1' : 'ترم 2'})`,
+            },
+            { syncRemote: true }
+          );
+        }
+
+        if (ctrlEntry.pauseRequested) throw new UploadPausedError(getLatest().uploadedBytes, rawFile.size, getLatest().driveSessionUri);
+        if (ctrl.signal.aborted) throw new UploadCancelledError();
+
+        // STEP 3: Prepare destination folder on Google Drive & run resumable chunked upload
+        let folderId = getLatest().driveFolderId || '';
+        let folderPath = getLatest().driveFolderPath || '';
+        if (!folderId) {
+          patchUploadSession(sessionId, {
+            status: 'uploading',
+            stepLabel: 'بيجهز مجلد Google Drive...',
+          });
+          const folder = await ensureOrganizedLibraryFolder(activeDriveToken, {
+            stage: cls.stage,
+            grade: cls.grade,
+            subjectName: cls.subjectName,
+            term: cls.term,
+            fileType: cls.fileType,
+            needsReview: cls.needsReview,
+          });
+          folderId = folder.folderId;
+          folderPath = folder.folderPath;
+          patchUploadSession(
+            sessionId,
+            {
+              driveFolderId: folderId,
+              driveFolderPath: folderPath,
+              status: 'uploading',
+              stepLabel: getLatest().driveSessionUri
+                ? `بيستأنف الرفع من ${getLatest().percent}%...`
+                : 'بيجهز جلسة رفع Google Drive...',
+            },
+            { syncRemote: true }
+          );
+        } else {
+          patchUploadSession(sessionId, {
+            status: 'uploading',
+            stepLabel: `بيستأنف الرفع من ${getLatest().percent}%...`,
+          });
+        }
+
+        const uploaded = await uploadFileToDriveFolder(
+          activeDriveToken,
+          rawFile,
+          rawFile.name,
+          folderId,
+          `${cls.title} | ${cls.grade} | ${cls.subjectName} | ${cls.year}`,
+          (pct, sentBytes, totalBytes) => {
+            patchUploadSession(sessionId, {
+              status: 'uploading',
+              percent: pct,
+              uploadedBytes: sentBytes,
+              stepLabel: `بيترفع ${pct}% (${formatBytesArabic(sentBytes)} / ${formatBytesArabic(totalBytes)})`,
+            });
+          },
+          {
+            existingSessionUri: getLatest().driveSessionUri,
+            initialOffset: getLatest().uploadedBytes,
+            signal: ctrl.signal,
+            isPaused: () => ctrlEntry.pauseRequested,
+            onSessionCreated: (uri) => {
+              patchUploadSession(
+                sessionId,
+                { driveSessionUri: uri, uploadedBytes: 0, percent: 0 },
+                { syncRemote: true }
+              );
+            },
+            onChunkCommitted: (sentBytes, totalBytes, pct) => {
+              patchUploadSession(
+                sessionId,
+                {
+                  status: 'uploading',
+                  uploadedBytes: sentBytes,
+                  percent: pct,
+                  stepLabel: `بيترفع ${pct}% (${formatBytesArabic(sentBytes)} / ${formatBytesArabic(totalBytes)})`,
+                },
+                { syncRemote: true }
+              );
+            },
+            onWaitingNetwork: (sentBytes, totalBytes) => {
+              const pct = Math.min(99, Math.round((sentBytes / totalBytes) * 100));
+              patchUploadSession(
+                sessionId,
+                {
+                  status: 'uploading',
+                  uploadedBytes: sentBytes,
+                  percent: pct,
+                  stepLabel: `انقطع الإنترنت — محفوظ عند ${pct}% وفي انتظار عودة الشبكة...`,
+                },
+                { syncRemote: true }
+              );
+            },
+          }
+        );
+
+        // STEP 4: Persist final Firestore card (ONLY mark complete AFTER Firestore write commits!)
+        patchUploadSession(
+          sessionId,
+          {
+            status: 'saving_card',
+            uploadedBytes: rawFile.size,
+            percent: 100,
+            stepLabel: 'بيحفظ البطاقة والفهرس في Firestore...',
+          },
+          { syncRemote: true }
+        );
+
+        const cardId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const downloadUrl = uploaded.webViewLink || uploaded.downloadUrl;
+        const sizeLabel = formatBytesArabic(uploaded.sizeBytes || rawFile.size);
+        const contentText = (
+          cls.contentText ||
+          `[${cls.title}]\nالمادة: ${cls.subjectName} (${cls.grade} — ${cls.term === 'term1' ? 'الترم الأول' : 'الترم الثاني'})\nالنوع: ${cls.fileType}\nالسنة: ${cls.year}`
+        ).slice(0, 180000);
+
+        if (cls.needsReview) {
+          const reviewPath = `curriculum_pending_review/${cardId}`;
+          try {
+            await setDoc(doc(db, 'curriculum_pending_review', cardId), {
+              title: cls.title,
+              stage: cls.stage,
+              grade: cls.grade,
+              subjectId: cls.subjectId,
+              subjectName: cls.subjectName.slice(0, 80),
+              term: cls.term,
+              unit: cls.unit,
+              lesson: cls.lesson,
+              fileType: cls.fileType,
+              series: cls.series.slice(0, 80),
+              year: cls.year.slice(0, 40),
+              confidence: Math.min(100, Math.max(0, Math.round(cls.confidence))),
+              fileHash: (fileHash || cardId).slice(0, 128),
+              fileSizeBytes: Math.max(0, Math.round(uploaded.sizeBytes || rawFile.size)),
+              fileSize: sizeLabel.slice(0, 40),
+              fileName: rawFile.name.slice(0, 180),
+              driveFileId: uploaded.driveFileId,
+              driveFolderId: uploaded.driveFolderId,
+              driveFolderPath: folderPath.slice(0, 400),
+              downloadUrl,
+              scopeTag: cls.scopeTag,
+              reviewReason: (cls.reviewReason || 'بانتظار مراجعة المالك').slice(0, 400),
+              contentText,
+              ownerId: firebaseUser.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err: any) {
+            await deleteDriveFile(activeDriveToken, uploaded.driveFileId).catch(() => {});
+            try {
+              handleFirestoreError(err, OperationType.CREATE, reviewPath);
+            } catch (wrappedErr: any) {
+              const reason = err?.message || wrappedErr?.message || 'فشل الحفظ في Firestore';
+              throw new Error(`فشل حفظ بطاقة المراجعة في Firestore (${reason}) — لم يُعتمد الملف كمكتمل.`);
+            }
+          }
+
+          knownFileHashesRef.current.set(fileHash, cls.title);
+          void refreshDriveQuota();
+          const pendingItem: PendingReviewLibraryItem = {
+            id: cardId,
+            title: cls.title,
+            stage: cls.stage,
+            grade: cls.grade,
+            subjectId: cls.subjectId,
+            subjectName: cls.subjectName,
+            term: cls.term,
+            unit: cls.unit,
+            lesson: cls.lesson,
+            fileType: cls.fileType,
+            series: cls.series,
+            year: cls.year,
+            confidence: cls.confidence,
+            fileHash,
+            fileSizeBytes: uploaded.sizeBytes || rawFile.size,
+            fileSize: sizeLabel,
+            fileName: rawFile.name,
+            driveFileId: uploaded.driveFileId,
+            driveFolderId: uploaded.driveFolderId,
+            driveFolderPath: folderPath || 'مكتبة سونيا / محتاج تأكيد',
+            downloadUrl,
+            scopeTag: cls.scopeTag,
+            reviewReason: cls.reviewReason,
+            contentText,
+            ownerId: firebaseUser.uid,
+            createdAt: new Date().toISOString(),
+          };
+          setPendingReviews((prev) => [pendingItem, ...prev]);
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'needs_review',
+              percent: 100,
+              stepLabel: `محتاج تأكيد 🟡 (${cls.reviewReason})`,
+              errorReason: undefined,
+            },
+            { removeRemote: true }
+          );
+        } else {
+          const cardPath = `curriculum_files/${cardId}`;
+          try {
+            await setDoc(doc(db, 'curriculum_files', cardId), {
+              title: cls.title,
+              stage: cls.stage,
+              grade: cls.grade,
+              subjectId: cls.subjectId,
+              subjectName: cls.subjectName.slice(0, 80),
+              term: cls.term,
+              unit: cls.unit,
+              lesson: cls.lesson,
+              pageRange: cls.pageRange,
+              fileType: cls.fileType,
+              series: cls.series.slice(0, 80),
+              year: cls.year.slice(0, 40),
+              confidence: Math.min(100, Math.max(0, Math.round(cls.confidence))),
+              fileHash: fileHash.slice(0, 128),
+              fileSizeBytes: Math.max(0, Math.round(uploaded.sizeBytes || rawFile.size)),
+              driveFileId: uploaded.driveFileId,
+              driveFolderId: uploaded.driveFolderId,
+              driveFolderPath: folderPath.slice(0, 400),
+              scopeTag: cls.scopeTag,
+              needsReview: false,
+              reviewReason: (cls.reviewReason || 'تصنيف آلي عالي الثقة ✓').slice(0, 300),
+              contentText,
+              fileName: rawFile.name.slice(0, 180),
+              fileSize: sizeLabel.slice(0, 40),
+              downloadUrl,
+              storagePath: `gdrive://${uploaded.driveFileId}`,
+              ownerId: firebaseUser.uid,
+              createdAt: serverTimestamp(),
+            });
+          } catch (err: any) {
+            await deleteDriveFile(activeDriveToken, uploaded.driveFileId).catch(() => {});
+            try {
+              handleFirestoreError(err, OperationType.CREATE, cardPath);
+            } catch (wrappedErr: any) {
+              const reason = err?.message || wrappedErr?.message || 'فشل الحفظ في Firestore';
+              throw new Error(`فشل حفظ البطاقة في Firestore (${reason}) — لم يُعتمد الملف كمكتمل.`);
+            }
+          }
+
+          knownFileHashesRef.current.set(fileHash, cls.title);
+          void refreshDriveQuota();
+          const record: CurriculumFileRecord = {
+            id: cardId,
+            title: cls.title,
+            stage: cls.stage,
+            grade: cls.grade,
+            subjectId: cls.subjectId,
+            subjectName: cls.subjectName,
+            term: cls.term,
+            unit: cls.unit,
+            lesson: cls.lesson,
+            pageRange: cls.pageRange,
+            fileType: cls.fileType,
+            series: cls.series,
+            year: cls.year,
+            confidence: cls.confidence,
+            fileHash,
+            fileSizeBytes: uploaded.sizeBytes || rawFile.size,
+            driveFileId: uploaded.driveFileId,
+            driveFolderId: uploaded.driveFolderId,
+            driveFolderPath: folderPath,
+            scopeTag: cls.scopeTag,
+            needsReview: false,
+            reviewReason: cls.reviewReason,
+            contentText,
+            fileName: rawFile.name,
+            fileSize: sizeLabel,
+            downloadUrl,
+            storagePath: `gdrive://${uploaded.driveFileId}`,
+            ownerId: firebaseUser.uid,
+            createdAt: new Date().toISOString(),
+            savedInFirebase: true,
+          };
+          setCurriculumFiles((prev) => [record, ...prev]);
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'done',
+              percent: 100,
+              stepLabel: `خلص ✅ (${cls.subjectName} · ${cls.grade} · Drive + البطاقة)`,
+              errorReason: undefined,
+            },
+            { removeRemote: true }
+          );
+        }
+        liveUploadFilesRef.current.delete(sessionId);
+      } catch (err: any) {
+        const latest = getLatest();
+        if (ctrlEntry.pauseRequested || isUploadPausedError(err)) {
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'paused',
+              stepLabel: `متوقف مؤقتاً عند ${latest.percent}%`,
+              errorReason: err instanceof UploadPausedError ? err.message : undefined,
+            },
+            { syncRemote: true }
+          );
+        } else if (isUploadCancelledError(err) && !ctrlEntry.pauseRequested) {
+          liveUploadFilesRef.current.delete(sessionId);
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'cancelled',
+              stepLabel: 'تم الإلغاء ⛔',
+              errorReason: 'تم إلغاء الرفع بواسطة المعلمة.',
+            },
+            { removeRemote: true }
+          );
+        } else if (isFileHandleLostError(err)) {
+          liveUploadFilesRef.current.delete(sessionId);
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'awaiting_reselect',
+              stepLabel: `محتاج إعادة اختيار الملف لإكمال ${latest.percent}%`,
+              errorReason: `اختار نفس الملف ده تاني (${latest.fileName}) عشان أكمل من ${latest.percent}%.`,
+            },
+            { syncRemote: true }
+          );
+        } else if (err instanceof DriveAuthExpiredError) {
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'paused',
+              stepLabel: `متوقف لانتهاء صلاحية Drive (${latest.percent}%)`,
+              errorReason: err.message,
+            },
+            { syncRemote: true }
+          );
+          void refreshDriveQuota();
+        } else {
+          patchUploadSession(
+            sessionId,
+            {
+              status: 'failed',
+              stepLabel: 'فشل ❌',
+              errorReason: String(err?.message || 'حدث خطأ غير متوقع أثناء الرفع.'),
+            },
+            { syncRemote: true }
+          );
+        }
+      } finally {
+        activeUploadCtrlRef.current.delete(sessionId);
+      }
+    },
+    [firebaseUser, isOwner, patchUploadSession, refreshDriveQuota]
+  );
+
+  const runUploadQueue = useCallback(async () => {
+    if (queueRunnerActiveRef.current) return;
+    queueRunnerActiveRef.current = true;
+    try {
+      while (true) {
+        const nextQueued = uploadSessionsRef.current.find((s) => s.status === 'queued');
+        if (!nextQueued) break;
+        await processSingleUploadSession(nextQueued.sessionId);
+      }
+    } finally {
+      queueRunnerActiveRef.current = false;
+    }
+  }, [processSingleUploadSession]);
+
+  const enqueueUploadFiles = useCallback(
+    (
+      files: File[],
+      opts?: {
+        autoClassify?: boolean;
+        overrideGrade?: EducationGrade;
+        overrideStage?: EducationStage;
+        manualDefaults?: UploadSessionRecord['manualDefaults'];
+      }
+    ) => {
+      if (files.length === 0) return;
+      const nowIso = new Date().toISOString();
+      const newRecords: UploadSessionRecord[] = [];
+      for (const file of files) {
+        const alreadyActive = uploadSessionsRef.current.find(
+          (s) =>
+            s.fileName === file.name &&
+            s.fileSizeBytes === file.size &&
+            s.lastModified === file.lastModified &&
+            (s.status === 'queued' ||
+              s.status === 'hashing' ||
+              s.status === 'classifying' ||
+              s.status === 'uploading' ||
+              s.status === 'saving_card' ||
+              s.status === 'paused' ||
+              s.status === 'awaiting_reselect')
+        );
+        if (alreadyActive) {
+          liveUploadFilesRef.current.set(alreadyActive.sessionId, file);
+          if (alreadyActive.status === 'awaiting_reselect' || alreadyActive.status === 'paused') {
+            patchUploadSession(
+              alreadyActive.sessionId,
+              {
+                status: 'queued',
+                stepLabel: `جاهز للاستكمال من ${alreadyActive.percent}%...`,
+                errorReason: undefined,
+              },
+              { syncRemote: true }
+            );
+          }
+          continue;
+        }
+
+        const sessionId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        liveUploadFilesRef.current.set(sessionId, file);
+        const rec: UploadSessionRecord = {
+          sessionId,
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          fileSizeLabel: formatBytesArabic(file.size),
+          lastModified: file.lastModified,
+          fileHash: '',
+          autoClassify: opts?.autoClassify ?? true,
+          overrideGrade: opts?.overrideGrade,
+          overrideStage: opts?.overrideStage,
+          manualDefaults: opts?.manualDefaults,
+          uploadedBytes: 0,
+          percent: 0,
+          status: 'queued',
+          stepLabel: 'في الانتظار...',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        newRecords.push(rec);
+        void saveUploadSessionLocal(rec);
+        void syncUploadSessionToFirestore(rec);
+      }
+
+      if (newRecords.length > 0) {
+        const combined = [...newRecords, ...uploadSessionsRef.current];
+        uploadSessionsRef.current = combined;
+        setUploadSessions(combined);
+      }
+      void runUploadQueue();
+    },
+    [patchUploadSession, runUploadQueue, syncUploadSessionToFirestore]
+  );
+
+  const handlePauseUploadSession = useCallback(
+    (sessionId: string) => {
+      const target = uploadSessionsRef.current.find((s) => s.sessionId === sessionId);
+      if (!target) return;
+      const activeCtrl = activeUploadCtrlRef.current.get(sessionId);
+      if (activeCtrl) {
+        activeCtrl.pauseRequested = true;
+        activeCtrl.abortController.abort();
+      } else if (target.status === 'queued') {
+        patchUploadSession(
+          sessionId,
+          {
+            status: 'paused',
+            stepLabel: `متوقف مؤقتاً عند ${target.percent}%`,
+          },
+          { syncRemote: true }
+        );
+      }
+    },
+    [patchUploadSession]
+  );
+
+  const handleResumeUploadSession = useCallback(
+    (sessionId: string) => {
+      const target = uploadSessionsRef.current.find((s) => s.sessionId === sessionId);
+      if (!target) return;
+      if (!liveUploadFilesRef.current.has(sessionId)) {
+        patchUploadSession(
+          sessionId,
+          {
+            status: 'awaiting_reselect',
+            stepLabel: `محتاج إعادة اختيار الملف لإكمال ${target.percent}%`,
+            errorReason: `اختار نفس الملف ده تاني (${target.fileName}) عشان أكمل من ${target.percent}%.`,
+          },
+          { syncRemote: true }
+        );
+        return;
+      }
+      patchUploadSession(
+        sessionId,
+        {
+          status: 'queued',
+          stepLabel: `جاري الاستئناف من ${target.percent}%...`,
+          errorReason: undefined,
+        },
+        { syncRemote: true }
+      );
+      void runUploadQueue();
+    },
+    [patchUploadSession, runUploadQueue]
+  );
+
+  const handleCancelUploadSession = useCallback(
+    (sessionId: string) => {
+      const activeCtrl = activeUploadCtrlRef.current.get(sessionId);
+      if (activeCtrl) {
+        activeCtrl.pauseRequested = false;
+        activeCtrl.abortController.abort();
+      }
+      liveUploadFilesRef.current.delete(sessionId);
+      patchUploadSession(
+        sessionId,
+        {
+          status: 'cancelled',
+          stepLabel: 'تم الإلغاء ⛔',
+          errorReason: 'تم إلغاء الملف قبل الاكتمال.',
+        },
+        { removeRemote: true }
+      );
+    },
+    [patchUploadSession]
+  );
+
+  const handleReselectUploadSessionFile = useCallback(
+    async (sessionId: string, pickedFile: File): Promise<{ ok: boolean; error?: string }> => {
+      const target = uploadSessionsRef.current.find((s) => s.sessionId === sessionId);
+      if (!target) return { ok: false, error: 'الجلسة غير موجودة.' };
+
+      if (pickedFile.size !== target.fileSizeBytes) {
+        return {
+          ok: false,
+          error: `الحجم غير مطابق! الملف المطلوب: «${target.fileName}» (${target.fileSizeLabel}) بينما المختار حجمه ${formatBytesArabic(pickedFile.size)}.`,
+        };
+      }
+
+      if (target.fileHash) {
+        patchUploadSession(sessionId, {
+          stepLabel: 'بيطابق بصمة الملف المختار (SHA-256)...',
+          errorReason: undefined,
+        });
+        const pickedHash = await computeFileSha256(pickedFile, { fileName: pickedFile.name });
+        if (pickedHash !== target.fileHash) {
+          patchUploadSession(sessionId, {
+            status: 'awaiting_reselect',
+            stepLabel: `محتاج إعادة اختيار الملف لإكمال ${target.percent}%`,
+            errorReason: `الملف المختار محتواه مختلف عن «${target.fileName}» (بصمة SHA-256 غير متطابقة) — اختاري نفس الملف الأصلي.`,
+          });
+          return {
+            ok: false,
+            error: `بصمة الملف المختار لا تطابق الملف الأصلي «${target.fileName}» — اختاري نفس الملف بالضبط للمتابعة من ${target.percent}%.`,
+          };
+        }
+      }
+
+      liveUploadFilesRef.current.set(sessionId, pickedFile);
+      patchUploadSession(
+        sessionId,
+        {
+          status: 'queued',
+          stepLabel: `تم التأكد من الملف ✓ — جاري الاستئناف من ${target.percent}%...`,
+          errorReason: undefined,
+        },
+        { syncRemote: true }
+      );
+      void runUploadQueue();
+      return { ok: true };
+    },
+    [patchUploadSession, runUploadQueue]
+  );
+
+  const handleClearFinishedUploadSessions = useCallback(() => {
+    const kept: UploadSessionRecord[] = [];
+    for (const rec of uploadSessionsRef.current) {
+      const isFinished =
+        rec.status === 'done' ||
+        rec.status === 'needs_review' ||
+        rec.status === 'duplicate' ||
+        rec.status === 'cancelled';
+      if (isFinished) {
+        void deleteUploadSessionLocal(rec.sessionId);
+        void syncUploadSessionToFirestore(rec, true);
+      } else {
+        kept.push(rec);
+      }
+    }
+    uploadSessionsRef.current = kept;
+    setUploadSessions(kept);
+  }, [syncUploadSessionToFirestore]);
+
+  useEffect(() => {
+    const onResumeSignals = () => {
+      if (uploadSessionsRef.current.some((s) => s.status === 'queued')) {
+        void runUploadQueue();
+      }
+    };
+    window.addEventListener('online', onResumeSignals);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') onResumeSignals();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('online', onResumeSignals);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [runUploadQueue]);
 
   const handleApprovePendingReview = async (
     item: PendingReviewLibraryItem,
@@ -2140,6 +3201,13 @@ export default function App() {
             onUpdateSecondStudent={handleUpdateSecondStudent}
             onAddCurriculumFile={handleAddCurriculumFile}
             onDeleteCurriculumFile={handleDeleteCurriculumFile}
+            uploadSessions={uploadSessions}
+            onEnqueueUploadFiles={enqueueUploadFiles}
+            onPauseUploadSession={handlePauseUploadSession}
+            onResumeUploadSession={handleResumeUploadSession}
+            onCancelUploadSession={handleCancelUploadSession}
+            onReselectUploadSessionFile={handleReselectUploadSessionFile}
+            onClearFinishedUploadSessions={handleClearFinishedUploadSessions}
             onSaveQuizAttempt={handleSaveQuizAttempt}
             onRecordAnswer={handleRecordAnswer}
             onAddHomework={handleAddHomework}

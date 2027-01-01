@@ -41,54 +41,64 @@ export function normalizeArabicClassifierText(raw: string): string {
     .trim();
 }
 
+function containsTokenKeyword(haystack: string, rawKeyword: string): boolean {
+  const nk = normalizeArabicClassifierText(rawKeyword);
+  if (!nk) return false;
+  // Short alphanumeric Egyptian abbreviations (like "2ع", "1ب", "t1") must match full space-delimited tokens
+  if (nk.length <= 4 && /\d/.test(nk)) {
+    return ` ${haystack} `.includes(` ${nk} `);
+  }
+  return haystack.includes(nk);
+}
+
 const GRADE_RULES: Array<{ grade: EducationGrade; keywords: string[] }> = [
   {
     grade: 'الصف الأول الابتدائي',
-    keywords: ['اولي ابتدائي', 'الاول الابتدائي', 'الصف الاول الابتدائى', '1 ابتدائي', 'prim 1', 'primary 1', 'grade 1'],
+    keywords: ['اولي ابتدائي', 'الاول الابتدائي', 'الصف الاول الابتدائى', '1 ابتدائي', '1ب', '1 ب', 'اولى ب', 'prim 1', 'primary 1', 'grade 1'],
   },
   {
     grade: 'الصف الثاني الابتدائي',
-    keywords: ['تانية ابتدائي', 'ثانية ابتدائي', 'الثاني الابتدائي', '2 ابتدائي', 'prim 2', 'primary 2', 'grade 2'],
+    keywords: ['تانية ابتدائي', 'ثانية ابتدائي', 'الثاني الابتدائي', '2 ابتدائي', '2ب', '2 ب', 'تانية ب', 'prim 2', 'primary 2', 'grade 2'],
   },
   {
     grade: 'الصف الثالث الابتدائي',
-    keywords: ['تالتة ابتدائي', 'ثالثة ابتدائي', 'الثالث الابتدائي', '3 ابتدائي', 'prim 3', 'primary 3', 'grade 3'],
+    keywords: ['تالتة ابتدائي', 'ثالثة ابتدائي', 'الثالث الابتدائي', '3 ابتدائي', '3ب', '3 ب', 'تالتة ب', 'prim 3', 'primary 3', 'grade 3'],
   },
   {
     grade: 'الصف الرابع الابتدائي',
-    keywords: ['رابعة ابتدائي', 'الرابع الابتدائي', '4 ابتدائي', 'prim 4', 'primary 4', 'grade 4'],
+    keywords: ['رابعة ابتدائي', 'الرابع الابتدائي', '4 ابتدائي', '4ب', '4 ب', 'رابعة ب', 'prim 4', 'primary 4', 'grade 4'],
   },
   {
     grade: 'الصف الخامس الابتدائي',
-    keywords: ['خامسة ابتدائي', 'الخامس الابتدائي', '5 ابتدائي', 'prim 5', 'primary 5', 'grade 5'],
+    keywords: ['خامسة ابتدائي', 'الخامس الابتدائي', '5 ابتدائي', '5ب', '5 ب', 'خامسة ب', 'prim 5', 'primary 5', 'grade 5'],
   },
   {
     grade: 'الصف السادس الابتدائي',
-    keywords: ['سادسة ابتدائي', 'السادس الابتدائي', '6 ابتدائي', 'prim 6', 'primary 6', 'grade 6'],
+    keywords: ['سادسة ابتدائي', 'السادس الابتدائي', '6 ابتدائي', '6ب', '6 ب', 'سادسة ب', 'prim 6', 'primary 6', 'grade 6'],
   },
   {
     grade: 'الصف الأول الإعدادي',
-    keywords: ['اولي اعدادي', 'الاول الاعدادي', '1 اعدادي', 'prep 1', 'prep1', '1st prep', 'grade 7'],
+    keywords: ['اولي اعدادي', 'الاول الاعدادي', '1 اعدادي', '1ع', '1 ع', 'اولي ع', 'prep 1', 'prep1', '1st prep', 'grade 7'],
   },
   {
     grade: 'الصف الثاني الإعدادي',
-    keywords: ['تانية اعدادي', 'ثانية اعدادي', 'الثاني الاعدادي', '2 اعدادي', 'prep 2', 'prep2', '2nd prep', 'grade 8'],
+    keywords: ['تانية اعدادي', 'ثانية اعدادي', 'الثاني الاعدادي', '2 اعدادي', '2ع', '2 ع', 'تانية ع', 'ثانية ع', 'prep 2', 'prep2', '2nd prep', 'grade 8'],
   },
   {
     grade: 'الصف الثالث الإعدادي',
-    keywords: ['تالتة اعدادي', 'ثالثة اعدادي', 'الثالث الاعدادي', 'الشهاده الاعداديه', '3 اعدادي', 'prep 3', 'prep3', '3rd prep', 'grade 9'],
+    keywords: ['تالتة اعدادي', 'ثالثة اعدادي', 'الثالث الاعدادي', 'الشهاده الاعداديه', '3 اعدادي', '3ع', '3 ع', 'تالتة ع', 'ثالثة ع', 'prep 3', 'prep3', '3rd prep', 'grade 9'],
   },
   {
     grade: 'الصف الأول الثانوي',
-    keywords: ['اولي ثانوي', 'الاول الثانوي', '1 ثانوي', 'sec 1', '1st sec', 'grade 10'],
+    keywords: ['اولي ثانوي', 'الاول الثانوي', '1 ثانوي', '1ث', '1 ث', 'اولي ث', 'sec 1', '1st sec', 'grade 10'],
   },
   {
     grade: 'الصف الثاني الثانوي',
-    keywords: ['تانية ثانوي', 'ثانية ثانوي', 'الثاني الثانوي', '2 ثانوي', 'sec 2', '2nd sec', 'grade 11'],
+    keywords: ['تانية ثانوي', 'ثانية ثانوي', 'الثاني الثانوي', '2 ثانوي', '2ث', '2 ث', 'تانية ث', 'ثانية ث', 'sec 2', '2nd sec', 'grade 11'],
   },
   {
     grade: 'الصف الثالث الثانوي',
-    keywords: ['تالتة ثانوي', 'ثالثة ثانوي', 'الثالث الثانوي', 'الثانويه العامه', '3 ثانوي', 'sec 3', '3rd sec', 'grade 12'],
+    keywords: ['تالتة ثانوي', 'ثالثة ثانوي', 'الثالث الثانوي', 'الثانويه العامه', '3 ثانوي', '3ث', '3 ث', 'تالتة ث', 'ثالثة ث', 'sec 3', '3rd sec', 'grade 12'],
   },
 ];
 
@@ -135,7 +145,7 @@ const FILE_TYPE_RULES: Array<{ fileType: CurriculumFileType; keywords: string[] 
   },
   {
     fileType: 'كتاب خارجي',
-    keywords: ['الاضواء', 'الامتحان', 'المعاصر', 'سلاح التلميذ', 'قطر الندى', 'الشاطر', 'الاستاذ', 'المتفوق', 'الانقاذ', 'بكار', 'كتاب خارجي'],
+    keywords: ['الاضواء', 'الامتحان', 'المعاصر', 'سلاح التلميذ', 'قطر الندى', 'الشاطر', 'الاستاذ', 'المتفوق', 'الانقاذ', 'بكار', 'كتاب خارجي', 'ملحق'],
   },
   {
     fileType: 'مذكرات',
@@ -157,12 +167,17 @@ const SERIES_RULES: Array<{ series: string; keywords: string[] }> = [
   { series: 'بكار', keywords: ['بكار'] },
 ];
 
-const TERM1_KEYWORDS = ['ترم اول', 'الترم الاول', 'فصل دراسي اول', 'الفصل الاول', 'نصف العام', 'term 1', 'term1', 't1'].map(
-  normalizeArabicClassifierText
-);
-const TERM2_KEYWORDS = ['ترم تاني', 'ترم ثاني', 'الترم التاني', 'الترم الثاني', 'فصل دراسي ثاني', 'الفصل الثاني', 'اخر العام', 'term 2', 'term2', 't2'].map(
-  normalizeArabicClassifierText
-);
+const TERM1_KEYWORDS = [
+  'ترم اول', 'الترم الاول', 'تيرم اول', 'ترم 1', 'تيرم 1', 'ت1',
+  'فصل دراسي اول', 'الفصل الاول', 'نصف العام', 'ملحق 1', 'جزء 1', 'ج1',
+  'term 1', 'term1', 't1',
+].map(normalizeArabicClassifierText);
+
+const TERM2_KEYWORDS = [
+  'ترم تاني', 'ترم ثاني', 'الترم التاني', 'الترم الثاني', 'تيرم تاني', 'تيرم ثاني', 'ترم 2', 'تيرم 2', 'ت2',
+  'فصل دراسي ثاني', 'الفصل الثاني', 'اخر العام', 'ملحق 2', 'جزء 2', 'ج2',
+  'term 2', 'term2', 't2',
+].map(normalizeArabicClassifierText);
 
 const AZHAR_ONLY_KEYWORDS = [
   'القطاع الازهري',
@@ -230,7 +245,7 @@ export function classifyCurriculumFile(input: {
   let detectedGrade: EducationGrade | null = input.overrideGrade || null;
   if (!detectedGrade) {
     for (const rule of GRADE_RULES) {
-      if (rule.keywords.some((k) => combinedNorm.includes(normalizeArabicClassifierText(k)))) {
+      if (rule.keywords.some((k) => containsTokenKeyword(combinedNorm, k))) {
         detectedGrade = rule.grade;
         break;
       }
@@ -269,8 +284,8 @@ export function classifyCurriculumFile(input: {
   const subjectName = detectedSubjectName || getSubjectById(subjectId).name;
 
   // 4. Term detection
-  const hasT1 = TERM1_KEYWORDS.some((k) => combinedNorm.includes(k));
-  const hasT2 = TERM2_KEYWORDS.some((k) => combinedNorm.includes(k));
+  const hasT1 = TERM1_KEYWORDS.some((k) => containsTokenKeyword(combinedNorm, k));
+  const hasT2 = TERM2_KEYWORDS.some((k) => containsTokenKeyword(combinedNorm, k));
   let detectedTerm: 'term1' | 'term2' | null = input.overrideTerm || null;
   if (!detectedTerm) {
     if (hasT1 && !hasT2) detectedTerm = 'term1';

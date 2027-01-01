@@ -22,7 +22,6 @@ import {
 } from 'lucide-react';
 import {
   AddCurriculumFileResult,
-  BatchFileProgressItem,
   CurriculumFileRecord,
   CurriculumFileType,
   DriveQuotaInfo,
@@ -30,8 +29,7 @@ import {
   EducationStage,
   IngestStageProgress,
   SubjectId,
-  UploadBatchFailureItem,
-  UploadBatchReport,
+  UploadSessionRecord,
 } from '../types';
 import {
   ALL_EGYPTIAN_GRADES,
@@ -63,7 +61,7 @@ import {
 } from '../lib/firebase';
 import { resolveBackendBaseUrl, wakeUpSoniaBackend } from '../lib/koreVoiceClient';
 import { formatBytesArabic, isSchoolDriveReady } from '../lib/googleDriveClient';
-import { isFileHandleLostError, safeReadBlobSlice, verifyFileReadable } from '../lib/pdfFirstPages';
+import { UploadSessionListCard } from './UploadQueuePanel';
 
 export type { AddCurriculumFileResult } from '../types';
 
@@ -227,6 +225,24 @@ interface BatchCurriculumDownloaderProps {
     }
   ) => Promise<AddCurriculumFileResult | void>;
   onManualUploadSlot: (slot: CurriculumPlanSlot) => void;
+  uploadSessions?: UploadSessionRecord[];
+  onEnqueueUploadFiles?: (
+    files: File[],
+    opts?: {
+      autoClassify?: boolean;
+      overrideGrade?: EducationGrade;
+      overrideStage?: EducationStage;
+      manualDefaults?: UploadSessionRecord['manualDefaults'];
+    }
+  ) => void;
+  onPauseUploadSession?: (sessionId: string) => void;
+  onResumeUploadSession?: (sessionId: string) => void;
+  onCancelUploadSession?: (sessionId: string) => void;
+  onReselectUploadSessionFile?: (
+    sessionId: string,
+    file: File
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onClearFinishedUploadSessions?: () => void;
 }
 
 function loadSavedState(): PersistedBatchState {
@@ -302,6 +318,13 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
   onRefreshDriveQuota,
   onAddCurriculumFile,
   onManualUploadSlot,
+  uploadSessions = [],
+  onEnqueueUploadFiles = () => {},
+  onPauseUploadSession = () => {},
+  onResumeUploadSession = () => {},
+  onCancelUploadSession = () => {},
+  onReselectUploadSessionFile = async () => ({ ok: false }),
+  onClearFinishedUploadSessions = () => {},
 }) => {
   const [batchState, setBatchState] = useState<PersistedBatchState>(() => loadSavedState());
   const [showMissingSection, setShowMissingSection] = useState(true);
@@ -312,10 +335,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
   const [queuedBulkFiles, setQueuedBulkFiles] = useState<File[]>([]);
   const [bulkAutoClassify, setBulkAutoClassify] = useState(true);
   const [bulkGrade, setBulkGrade] = useState<EducationGrade>('الصف الثاني الإعدادي');
-  const [importing, setImporting] = useState(false);
-  const [currentLabel, setCurrentLabel] = useState('');
-  const [bulkProgressList, setBulkProgressList] = useState<BatchFileProgressItem[]>([]);
-  const [bulkReport, setBulkReport] = useState<UploadBatchReport | null>(null);
+  const [bulkPrecheckError, setBulkPrecheckError] = useState<string | null>(null);
 
   // Direct PDF URL Import state (Owner-only via Railway/Render server -> Google Drive)
   const [directUrl, setDirectUrl] = useState('');
@@ -1243,8 +1263,7 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     const picked = Array.from(e.target.files || []);
     e.target.value = '';
     if (picked.length === 0) return;
-    setBulkReport(null);
-    setBulkProgressList([]);
+    setBulkPrecheckError(null);
     setQueuedBulkFiles((prev) => {
       const keys = new Set(prev.map((f) => `${f.name}_${f.size}_${f.lastModified}`));
       const next = [...prev];
@@ -1259,193 +1278,35 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     });
   };
 
-  const handleRunBulkUpload = async () => {
-    if (queuedBulkFiles.length === 0 || importing) return;
+  const handleRunBulkUpload = () => {
+    if (queuedBulkFiles.length === 0) return;
+    setBulkPrecheckError(null);
 
     const currentToken = getDriveAccessToken();
     if (!isSchoolDriveReady(driveQuota, driveConnecting, currentToken) || !driveQuota) {
-      setBulkReport({
-        totalSelected: queuedBulkFiles.length,
-        uploadedCount: 0,
-        autoClassifiedCount: 0,
-        needsReviewCount: 0,
-        duplicateCount: 0,
-        failedCount: queuedBulkFiles.length,
-        failures: [
-          {
-            fileName: 'Google Drive',
-            reason: driveConnecting
-              ? 'جاري استكمال ربط Google Drive — انتظر ظهور حالة الاتصال والمساحة المتاحة أولاً.'
-              : `اربط Google Drive لحساب المدرسة (${OWNER_EMAIL}) وتأكد من ظهور المساحة المتاحة أولاً قبل الرفع.`,
-          },
-        ],
-        finishedAt: new Date().toISOString(),
-      });
+      setBulkPrecheckError(
+        driveConnecting
+          ? 'جاري استكمال ربط Google Drive — انتظر ظهور حالة الاتصال والمساحة المتاحة أولاً.'
+          : `اربط Google Drive لحساب المدرسة (${OWNER_EMAIL}) وتأكد من ظهور المساحة المتاحة أولاً قبل الرفع.`
+      );
       return;
     }
 
     if (totalQueuedBytes > driveQuota.freeBytes) {
-      setBulkReport({
-        totalSelected: queuedBulkFiles.length,
-        uploadedCount: 0,
-        autoClassifiedCount: 0,
-        needsReviewCount: 0,
-        duplicateCount: 0,
-        failedCount: queuedBulkFiles.length,
-        failures: [
-          {
-            fileName: 'مساحة Google Drive',
-            reason: `المساحة المتاحة (${formatBytesArabic(driveQuota.freeBytes)}) أقل من إجمالي الملفات المختارة (${formatBytesArabic(totalQueuedBytes)}).`,
-          },
-        ],
-        finishedAt: new Date().toISOString(),
-      });
+      setBulkPrecheckError(
+        `المساحة المتاحة (${formatBytesArabic(driveQuota.freeBytes)}) أقل من إجمالي الملفات المختارة (${formatBytesArabic(totalQueuedBytes)}).`
+      );
       return;
     }
 
     const filesSnapshot = [...queuedBulkFiles];
-    const initialProgress: BatchFileProgressItem[] = filesSnapshot.map((f, idx) => ({
-      key: `${f.name}_${f.size}_${f.lastModified}_${idx}`,
-      fileName: f.name,
-      fileSizeBytes: f.size,
-      fileSizeLabel: formatBytesArabic(f.size),
-      stage: 'queued',
-      stageLabel: 'في الانتظار',
-      percent: 0,
-    }));
-
-    const updateProgressItem = (idx: number, patch: Partial<BatchFileProgressItem>) => {
-      setBulkProgressList((prev) =>
-        prev.map((row, rowIdx) => (rowIdx === idx ? { ...row, ...patch } : row))
-      );
-    };
-
-    setBulkProgressList(initialProgress);
-    setImporting(true);
-    setBulkReport(null);
-
-    let uploadedCount = 0;
-    let autoClassifiedCount = 0;
-    let needsReviewCount = 0;
-    let duplicateCount = 0;
-    let failedCount = 0;
-    const failures: UploadBatchFailureItem[] = [];
-    const remainingFailed: File[] = [];
-
-    for (let i = 0; i < filesSnapshot.length; i++) {
-      const file = filesSnapshot[i];
-      setCurrentLabel(`ملف (${i + 1}/${filesSnapshot.length}): ${file.name}`);
-
-      try {
-        // Check File handle is still alive right before processing this item
-        await verifyFileReadable(file);
-
-        const isText = file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name);
-        let contentText = '';
-        if (isText) {
-          const ab = await safeReadBlobSlice(file, 0, Math.min(180000, file.size), file.name);
-          contentText = new TextDecoder('utf-8', { fatal: false }).decode(ab);
-        }
-
-        const sizeLabel = formatBytesArabic(file.size);
-        const cleanTitle = file.name.replace(/\.[^.]+$/, '');
-        const selectedStage = getStageForGrade(bulkGrade);
-
-        const res = await onAddCurriculumFile(
-          {
-            title: cleanTitle,
-            stage: bulkAutoClassify ? undefined : selectedStage,
-            grade: bulkAutoClassify ? undefined : bulkGrade,
-            subjectId: 'arabic',
-            term: 'term1',
-            unit: 'الوحدة الأولى',
-            lesson: cleanTitle,
-            pageRange: isText ? 'نص كامل' : 'ملف PDF',
-            fileType: 'مذكرات',
-            series: 'مذكرات المدرسين',
-            contentText,
-            fileName: file.name,
-            fileSize: sizeLabel,
-          },
-          file,
-          undefined,
-          {
-            autoClassify: bulkAutoClassify,
-            overrideStage: bulkAutoClassify ? undefined : selectedStage,
-            overrideGrade: bulkAutoClassify ? undefined : bulkGrade,
-            onProgress: (info) => {
-              setCurrentLabel(`(${i + 1}/${filesSnapshot.length}) ${file.name} — ${info.stageLabel}`);
-              updateProgressItem(i, {
-                stage: info.stage,
-                percent: info.percent,
-                stageLabel: info.stageLabel,
-              });
-            },
-          }
-        );
-
-        uploadedCount += 1;
-        if (res?.needsReview) {
-          needsReviewCount += 1;
-          updateProgressItem(i, {
-            stage: 'needs_review',
-            percent: 100,
-            stageLabel: 'محتاج تأكيد 🟡',
-            reason: res.reviewReason || 'محفوظ في مجلد محتاج تأكيد',
-          });
-        } else {
-          autoClassifiedCount += 1;
-          updateProgressItem(i, {
-            stage: 'done',
-            percent: 100,
-            stageLabel: `خلص ✅ (${res?.detectedGrade || ''} · ${res?.driveFolderPath ? 'Drive + البطاقة' : 'تم'})`,
-          });
-        }
-      } catch (err: any) {
-        const rawMsg = isFileHandleLostError(err)
-          ? `اختار الملف ده تاني (${file.name}) — المتصفح فقد صلاحية قراءة الملف من الهاتف قبل اكتمال العملية.`
-          : String(err?.message || 'فشل الرفع');
-
-        if (rawMsg.startsWith('DUPLICATE_FILE::')) {
-          const dupMsg = rawMsg.replace('DUPLICATE_FILE::', '');
-          duplicateCount += 1;
-          failures.push({ fileName: file.name, reason: dupMsg });
-          updateProgressItem(i, {
-            stage: 'duplicate',
-            percent: 100,
-            stageLabel: 'مكرر ⏭️',
-            reason: dupMsg,
-          });
-        } else {
-          failedCount += 1;
-          remainingFailed.push(file);
-          failures.push({ fileName: file.name, reason: rawMsg });
-          updateProgressItem(i, {
-            stage: 'failed',
-            percent: 0,
-            stageLabel: 'فشل ❌',
-            reason: rawMsg,
-          });
-          if (err?.code === 'DRIVE_TOKEN_EXPIRED' || rawMsg.includes('انتهت صلاحية')) {
-            void onRefreshDriveQuota();
-          }
-        }
-      }
-    }
-
-    setImporting(false);
-    setCurrentLabel('');
-    setQueuedBulkFiles(remainingFailed);
-    setBulkReport({
-      totalSelected: filesSnapshot.length,
-      uploadedCount,
-      autoClassifiedCount,
-      needsReviewCount,
-      duplicateCount,
-      failedCount,
-      failures,
-      finishedAt: new Date().toISOString(),
+    const selectedStage = getStageForGrade(bulkGrade);
+    onEnqueueUploadFiles(filesSnapshot, {
+      autoClassify: bulkAutoClassify,
+      overrideStage: bulkAutoClassify ? undefined : selectedStage,
+      overrideGrade: bulkAutoClassify ? undefined : bulkGrade,
     });
+    setQueuedBulkFiles([]);
   };
 
   const engineStatusBadge = (() => {
@@ -1566,9 +1427,8 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
 
         <button
           type="button"
-          disabled={importing}
           onClick={() => multiInputRef.current?.click()}
-          className="w-full rounded-2xl border-2 border-dashed border-[#057a55] bg-emerald-50/70 hover:bg-emerald-100/70 text-[#057a55] py-3 px-4 text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+          className="w-full rounded-2xl border-2 border-dashed border-[#057a55] bg-emerald-50/70 hover:bg-emerald-100/70 text-[#057a55] py-3 px-4 text-xs font-black flex items-center justify-center gap-2 cursor-pointer"
         >
           <FolderPlus className="w-4 h-4" />
           <span>
@@ -1577,6 +1437,13 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
               : 'اختيار ملف أو عدة ملفات من الجهاز (PDF / TXT / MD)'}
           </span>
         </button>
+
+        {bulkPrecheckError && (
+          <div className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] font-bold text-rose-900 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
+            <span className="break-words">{bulkPrecheckError}</span>
+          </div>
+        )}
 
         {/* Pre-Upload Size Preview & Classification Options */}
         {queuedBulkFiles.length > 0 && (
@@ -1587,9 +1454,8 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
               </span>
               <button
                 type="button"
-                disabled={importing}
                 onClick={() => setQueuedBulkFiles([])}
-                className="text-[10.5px] font-black text-rose-700 cursor-pointer disabled:opacity-50"
+                className="text-[10.5px] font-black text-rose-700 cursor-pointer"
               >
                 مسح القائمة
               </button>
@@ -1628,12 +1494,11 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
                     </span>
                     <button
                       type="button"
-                      disabled={importing}
                       onClick={() =>
                         setQueuedBulkFiles((prev) => prev.filter((_, fileIdx) => fileIdx !== idx))
                       }
                       aria-label="إزالة الملف"
-                      className="text-slate-400 hover:text-rose-600 cursor-pointer disabled:opacity-40"
+                      className="text-slate-400 hover:text-rose-600 cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -1683,16 +1548,11 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
 
             <button
               type="button"
-              disabled={importing || !driveReady || !hasEnoughDriveSpace}
-              onClick={() => void handleRunBulkUpload()}
+              disabled={!driveReady || !hasEnoughDriveSpace}
+              onClick={handleRunBulkUpload}
               className="w-full rounded-2xl bg-[#057a55] hover:bg-[#046c4e] text-white py-2.5 px-4 text-xs font-black flex items-center justify-center gap-2 shadow cursor-pointer disabled:opacity-60"
             >
-              {importing ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span className="truncate">{currentLabel || 'جاري الرفع والتصنيف...'}</span>
-                </>
-              ) : !driveReady ? (
+              {!driveReady ? (
                 <>
                   <HardDrive className="w-4 h-4" />
                   <span>{driveConnecting ? 'جاري ربط Google Drive...' : 'اربط Google Drive للمدرسة أولاً'}</span>
@@ -1700,127 +1560,27 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
               ) : (
                 <>
                   <Upload className="w-4 h-4" />
-                  <span>بدء الرفع والتصنيف 1×1 إلى Google Drive ({queuedBulkFiles.length})</span>
+                  <span>بدء الرفع والتصنيف ({queuedBulkFiles.length})</span>
                 </>
               )}
             </button>
 
             <p className="text-[10px] font-semibold text-slate-500 leading-snug text-center">
-              يُرفع كل ملف على حدة (شرائح 8 MB) دون تحميله كاملاً في الذاكرة — أبقِ هذه الصفحة مفتوحة أثناء الرفع على الهاتف.
+              يُرفع كل ملف شرائح (8 MB) مع استئناف تلقائي — تستمر العملية في الخلفية حتى عند التنقل بين التبويبات داخل التطبيق أو انقطاع الإنترنت المؤقت.
             </p>
           </div>
         )}
 
-        {/* Live Per-File Sequential Progress Queue */}
-        {bulkProgressList.length > 0 && (
-          <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-            <div className="flex items-center justify-between text-xs font-black text-[#0c2246]">
-              <span>حالة الملفات لحظة بلحظة ({bulkProgressList.length})</span>
-              {!importing && (
-                <button
-                  type="button"
-                  onClick={() => setBulkProgressList([])}
-                  className="text-[10px] font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
-                >
-                  إخفاء السجل
-                </button>
-              )}
-            </div>
-            <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-0.5">
-              {bulkProgressList.map((row) => {
-                const isActive =
-                  row.stage === 'hashing' ||
-                  row.stage === 'classifying' ||
-                  row.stage === 'uploading' ||
-                  row.stage === 'saving_card';
-                const badgeCls =
-                  row.stage === 'done'
-                    ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                    : row.stage === 'needs_review'
-                    ? 'bg-amber-100 text-amber-950 border-amber-300'
-                    : row.stage === 'duplicate'
-                    ? 'bg-slate-200 text-slate-800 border-slate-300'
-                    : row.stage === 'failed'
-                    ? 'bg-rose-100 text-rose-900 border-rose-300'
-                    : isActive
-                    ? 'bg-sky-100 text-sky-950 border-sky-300'
-                    : 'bg-slate-50 text-slate-600 border-slate-200';
-                return (
-                  <div
-                    key={row.key}
-                    className={`rounded-xl border px-2.5 py-2 text-[10.5px] space-y-1 ${badgeCls}`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-black truncate">{row.fileName}</span>
-                      <span className="shrink-0 text-[9.5px] font-bold opacity-85">{row.fileSizeLabel}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold">{row.stageLabel}</span>
-                      {isActive && <span className="font-black">{row.percent}%</span>}
-                    </div>
-                    {isActive && (
-                      <div className="h-1.5 w-full rounded-full bg-white/80 overflow-hidden">
-                        <div
-                          className="h-full bg-[#057a55] transition-all"
-                          style={{ width: `${Math.max(4, Math.min(100, row.percent))}%` }}
-                        />
-                      </div>
-                    )}
-                    {row.reason && (
-                      <p className="text-[9.5px] font-semibold break-words leading-snug">{row.reason}</p>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Post-Upload Report */}
-        {bulkReport && (
-          <div className="rounded-2xl border border-[#d4af37]/60 bg-[#fdfaf0] p-3 space-y-2">
-            <div className="flex items-center justify-between text-xs font-black text-[#0c2246]">
-              <span>تقرير عملية الرفع ({bulkReport.totalSelected} ملف)</span>
-              <span className="text-[10px] font-bold text-slate-500">
-                {formatArabicDateTime(bulkReport.finishedAt)}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-5 gap-1 text-center text-[10px]">
-              <div className="rounded-xl bg-emerald-100 border border-emerald-300 py-1.5 px-1">
-                <p className="font-bold text-emerald-800">اترفع</p>
-                <p className="text-sm font-black text-emerald-950">{bulkReport.uploadedCount}</p>
-              </div>
-              <div className="rounded-xl bg-sky-100 border border-sky-300 py-1.5 px-1">
-                <p className="font-bold text-sky-800">اتصنف</p>
-                <p className="text-sm font-black text-sky-950">{bulkReport.autoClassifiedCount}</p>
-              </div>
-              <div className="rounded-xl bg-amber-100 border border-amber-300 py-1.5 px-1">
-                <p className="font-bold text-amber-800">محتاج تأكيد</p>
-                <p className="text-sm font-black text-amber-950">{bulkReport.needsReviewCount}</p>
-              </div>
-              <div className="rounded-xl bg-slate-200 border border-slate-300 py-1.5 px-1">
-                <p className="font-bold text-slate-700">مكرر</p>
-                <p className="text-sm font-black text-slate-900">{bulkReport.duplicateCount}</p>
-              </div>
-              <div className="rounded-xl bg-rose-100 border border-rose-300 py-1.5 px-1">
-                <p className="font-bold text-rose-800">فشل</p>
-                <p className="text-sm font-black text-rose-950">{bulkReport.failedCount}</p>
-              </div>
-            </div>
-
-            {bulkReport.failures.length > 0 && (
-              <div className="space-y-1 max-h-[140px] overflow-y-auto pt-1 border-t border-[#d4af37]/30">
-                <p className="text-[10.5px] font-black text-rose-900">التفاصيل والأسباب الحرفية:</p>
-                {bulkReport.failures.map((item, idx) => (
-                  <p key={idx} className="text-[10px] font-bold text-slate-700 break-words">
-                    • <strong>{item.fileName}</strong>: {item.reason}
-                  </p>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+        {/* Persistent Resumable Upload Sessions List */}
+        <UploadSessionListCard
+          sessions={uploadSessions}
+          onPause={onPauseUploadSession}
+          onResume={onResumeUploadSession}
+          onCancel={onCancelUploadSession}
+          onReselectFile={onReselectUploadSessionFile}
+          onClearFinished={onClearFinishedUploadSessions}
+          title="ملفات الرفع المباشر إلى Google Drive"
+        />
       </div>
 
       {/* 2. Honest Background Engine Dashboard (Real sources only — never masks failures) */}

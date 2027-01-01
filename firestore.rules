@@ -407,6 +407,52 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCurriculumUploadSession(data) {
+      return data.keys().hasAll([
+        'sessionId', 'fileName', 'fileSizeBytes', 'uploadedBytes', 'percent',
+        'status', 'stepLabel', 'ownerId', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'sessionId', 'fileName', 'fileSizeBytes', 'fileSizeLabel', 'fileHash',
+          'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'fileType',
+          'series', 'year', 'scopeTag', 'confidence', 'needsReview',
+          'driveSessionUri', 'driveFolderId', 'driveFolderPath',
+          'uploadedBytes', 'percent', 'status', 'stepLabel',
+          'classificationNotice', 'errorReason', 'ownerId', 'updatedAt'
+        ])
+        && isValidId(data.sessionId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 2000000000
+        && (!('fileSizeLabel' in data) || (data.fileSizeLabel is string && data.fileSizeLabel.size() <= 40))
+        && (!('fileHash' in data) || (data.fileHash is string && data.fileHash.size() <= 128))
+        && (!('title' in data) || (data.title is string && data.title.size() <= 200))
+        && (!('stage' in data) || data.stage in ['المرحلة الابتدائية', 'المرحلة الإعدادية', 'المرحلة الثانوية'])
+        && (!('grade' in data) || (data.grade is string && data.grade.size() <= 60))
+        && (!('subjectId' in data) || isValidSubject(data.subjectId))
+        && (!('subjectName' in data) || (data.subjectName is string && data.subjectName.size() <= 80))
+        && (!('term' in data) || data.term in ['term1', 'term2'])
+        && (!('fileType' in data) || isValidLibraryFileType(data.fileType))
+        && (!('series' in data) || (data.series is string && data.series.size() <= 80))
+        && (!('year' in data) || (data.year is string && data.year.size() <= 40))
+        && (!('scopeTag' in data) || data.scopeTag in ['عام', 'مشترك عام وأزهر', 'أزهري صرف', 'غير متوافق'])
+        && (!('confidence' in data) || (data.confidence is int && data.confidence >= 0 && data.confidence <= 100))
+        && (!('needsReview' in data) || data.needsReview is bool)
+        && (!('driveSessionUri' in data) || (data.driveSessionUri is string && data.driveSessionUri.size() <= 2000))
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 180))
+        && (!('driveFolderPath' in data) || (data.driveFolderPath is string && data.driveFolderPath.size() <= 400))
+        && data.uploadedBytes is int && data.uploadedBytes >= 0 && data.uploadedBytes <= 2000000000
+        && data.percent is int && data.percent >= 0 && data.percent <= 100
+        && data.status in [
+          'queued', 'hashing', 'classifying', 'uploading', 'paused', 'awaiting_reselect',
+          'saving_card', 'done', 'needs_review', 'duplicate', 'cancelled', 'failed'
+        ]
+        && data.stepLabel is string && data.stepLabel.size() >= 1 && data.stepLabel.size() <= 220
+        && (!('classificationNotice' in data) || (data.classificationNotice is string && data.classificationNotice.size() <= 400))
+        && (!('errorReason' in data) || (data.errorReason is string && data.errorReason.size() <= 500))
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
     // Student Profile & Private Subcollections
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -660,6 +706,22 @@ service cloud.firestore {
           'scopeTag', 'reviewReason', 'updatedAt'
         ]);
       allow delete: if isValidId(reviewId) && isAdmin();
+    }
+
+    // Resumable Upload Session Checkpoints (Owner-only temporary progress cards)
+    match /curriculum_upload_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isAdmin() && existing().ownerId == request.auth.uid;
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(sessionId) && isAdmin()
+        && isValidCurriculumUploadSession(incoming())
+        && incoming().sessionId == sessionId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId) && isAdmin()
+        && isValidCurriculumUploadSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().sessionId == existing().sessionId
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(sessionId) && isAdmin() && existing().ownerId == request.auth.uid;
     }
   }
 }

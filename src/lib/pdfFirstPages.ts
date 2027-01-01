@@ -186,10 +186,33 @@ export async function verifyFileReadable(file: File): Promise<void> {
   await safeReadBlobSlice(file, 0, Math.min(64, file.size), file.name);
 }
 
+export class UploadCancelledError extends Error {
+  readonly code = 'UPLOAD_CANCELLED';
+
+  constructor(message = 'تم إلغاء رفع الملف.') {
+    super(message);
+    this.name = 'UploadCancelledError';
+  }
+}
+
+export function isUploadCancelledError(err: unknown): boolean {
+  if (err instanceof UploadCancelledError) return true;
+  const anyErr = err as { name?: string; code?: string } | null;
+  return Boolean(anyErr && (anyErr.code === 'UPLOAD_CANCELLED' || anyErr.name === 'AbortError'));
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new UploadCancelledError();
+  }
+}
+
 export async function computeFileSha256(
   input: Blob | ArrayBuffer | Uint8Array,
-  opts?: { fileName?: string; onProgress?: (percent: number) => void }
+  opts?: { fileName?: string; onProgress?: (percent: number) => void; signal?: AbortSignal }
 ): Promise<string> {
+  throwIfAborted(opts?.signal);
+
   if (input instanceof Uint8Array) {
     const stream = new Sha256Stream();
     stream.update(input);
@@ -214,8 +237,10 @@ export async function computeFileSha256(
   const stream = new Sha256Stream();
   let offset = 0;
   while (offset < total) {
+    throwIfAborted(opts?.signal);
     const nextEnd = Math.min(offset + SHA256_SLICE_BYTES, total);
     const sliceBuf = await safeReadBlobSlice(blob, offset, nextEnd, fileName);
+    throwIfAborted(opts?.signal);
     stream.update(new Uint8Array(sliceBuf));
     offset = nextEnd;
     opts?.onProgress?.(Math.min(100, Math.round((offset / total) * 100)));
@@ -299,26 +324,24 @@ function decodeHexUtf16OrAscii(hex: string): string {
 function extractReadableTokensFromPdfStreamText(rawStream: string): string {
   const chunks: string[] = [];
 
-  const hexMatches = rawStream.matchAll(/<([0-9a-fA-F\s]{6,800})>/g);
+  const hexMatches = rawStream.matchAll(/<([0-9a-fA-F\s]{6,600})>/g);
   for (const m of hexMatches) {
     const decoded = decodeHexUtf16OrAscii(m[1]);
     if (decoded.trim().length > 1) {
       chunks.push(decoded.trim());
     }
+    if (chunks.length >= 200) break;
   }
 
-  const litMatches = rawStream.matchAll(/\(([^()\\]{2,300}(?:\\.[^()\\]{0,200})*)\)\s*(?:Tj|'|")?/g);
+  // Linear scan for PDF (...) text literals to guarantee O(n) execution (no regex backtracking)
+  const sanitized = rawStream.replace(/\\([()\\])/g, ' ');
+  const litMatches = sanitized.matchAll(/\(([^()]{2,260})\)/g);
   for (const m of litMatches) {
-    const unescaped = m[1]
-      .replace(/\\n/g, ' ')
-      .replace(/\\r/g, ' ')
-      .replace(/\\t/g, ' ')
-      .replace(/\\\(/g, '(')
-      .replace(/\\\)/g, ')')
-      .replace(/\\\\/g, '\\');
+    const unescaped = m[1].replace(/\\[nrt]/g, ' ');
     if (/[a-zA-Z\u0600-\u06FF\u0660-\u0669\uFE70-\uFEFC0-9]/.test(unescaped)) {
       chunks.push(unescaped.trim());
     }
+    if (chunks.length >= 400) break;
   }
 
   return normalizeArabicPresentationForms(chunks.join(' '))
@@ -326,17 +349,34 @@ function extractReadableTokensFromPdfStreamText(rawStream: string): string {
     .trim();
 }
 
-async function tryInflateStream(bytes: Uint8Array): Promise<string | null> {
-  if (typeof DecompressionStream === 'undefined') return null;
+async function tryInflateStream(bytes: Uint8Array, signal?: AbortSignal): Promise<string | null> {
+  if (typeof DecompressionStream === 'undefined' || signal?.aborted) return null;
   for (const format of ['deflate', 'deflate-raw'] as const) {
+    if (signal?.aborted) return null;
     try {
       const ds = new DecompressionStream(format);
+      // Read concurrently BEFORE writing so large/partial zlib streams never deadlock on backpressure
+      const readPromise = new Response(ds.readable).arrayBuffer();
       const writer = ds.writable.getWriter();
-      await writer.write(bytes.slice());
-      await writer.close();
-      const ab = await new Response(ds.readable).arrayBuffer();
-      const text = new TextDecoder('utf-8', { fatal: false }).decode(ab);
-      if (text) return text;
+      void writer
+        .write(bytes.slice())
+        .then(() => writer.close())
+        .catch(() => {
+          try {
+            void writer.abort();
+          } catch {}
+        });
+
+      const ab = await Promise.race<ArrayBuffer | null>([
+        readPromise,
+        new Promise<null>((resolve) => {
+          setTimeout(() => resolve(null), 250);
+        }),
+      ]);
+      if (ab && ab.byteLength > 0) {
+        const text = new TextDecoder('utf-8', { fatal: false }).decode(ab);
+        if (text) return text;
+      }
     } catch {
       // try next deflate mode
     }
@@ -344,99 +384,193 @@ async function tryInflateStream(bytes: Uint8Array): Promise<string | null> {
   return null;
 }
 
+export const FIRST_PAGES_TIMEOUT_MS = 10_000;
+
 export async function extractFirstPagesText(
   blob: Blob,
-  fileName: string
-): Promise<{ text: string; isScannedLikely: boolean }> {
-  const lowerName = (fileName || '').toLowerCase();
-  const isPlainText =
-    blob.type.startsWith('text/') ||
-    /\.(txt|md|csv|json)$/i.test(lowerName);
+  fileName: string,
+  opts?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<{
+  text: string;
+  isScannedLikely: boolean;
+  timedOut?: boolean;
+  fallbackNotice?: string;
+}> {
+  throwIfAborted(opts?.signal);
+  const deadlineMs = opts?.timeoutMs ?? FIRST_PAGES_TIMEOUT_MS;
+  const localController = new AbortController();
 
-  if (isPlainText) {
-    const ab = await safeReadBlobSlice(blob, 0, Math.min(240000, blob.size), fileName);
-    const raw = new TextDecoder('utf-8', { fatal: false }).decode(ab);
-    return { text: raw.trim().slice(0, 180000), isScannedLikely: false };
-  }
+  const onParentAbort = () => localController.abort();
+  opts?.signal?.addEventListener('abort', onParentAbort, { once: true });
 
-  // Inspect ONLY the first 720 KB slice of the PDF (covers metadata + initial pages without loading 200MB+)
-  const ab = await safeReadBlobSlice(blob, 0, Math.min(720 * 1024, blob.size), fileName);
-  const sliceBytes = new Uint8Array(ab);
-  const latinStr = new TextDecoder('latin1').decode(sliceBytes);
+  const timeoutHandle = setTimeout(() => {
+    localController.abort();
+  }, deadlineMs);
 
-  const collectedParts: string[] = [];
+  const runExtraction = async (): Promise<{
+    text: string;
+    isScannedLikely: boolean;
+    timedOut?: boolean;
+    fallbackNotice?: string;
+  }> => {
+    const lowerName = (fileName || '').toLowerCase();
+    const isPlainText =
+      (blob.type || '').startsWith('text/') ||
+      /\.(txt|md|csv|json)$/i.test(lowerName);
 
-  const infoRegex = /\/(?:Title|Subject|Keywords|Author)\s*(?:\(([^)]{2,300})\)|<([0-9a-fA-F\s]{6,400})>)/g;
-  let infoMatch: RegExpExecArray | null;
-  while ((infoMatch = infoRegex.exec(latinStr)) !== null) {
-    const val = infoMatch[1]
-      ? infoMatch[1].replace(/\\([()\\])/g, '$1')
-      : decodeHexUtf16OrAscii(infoMatch[2] || '');
-    if (val && /[a-zA-Z\u0600-\u06FF]/.test(val)) {
-      collectedParts.push(val.trim());
-    }
-  }
-
-  let searchPos = 0;
-  let streamsInspected = 0;
-  while (streamsInspected < 18 && collectedParts.join(' ').length < 25000) {
-    const streamMarker = latinStr.indexOf('stream', searchPos);
-    if (streamMarker === -1) break;
-    let dataStart = streamMarker + 6;
-    if (latinStr[dataStart] === '\r' && latinStr[dataStart + 1] === '\n') dataStart += 2;
-    else if (latinStr[dataStart] === '\n' || latinStr[dataStart] === '\r') dataStart += 1;
-
-    const endMarker = latinStr.indexOf('endstream', dataStart);
-    if (endMarker === -1) break;
-    searchPos = endMarker + 9;
-
-    let dataEnd = endMarker;
-    while (dataEnd > dataStart && (latinStr[dataEnd - 1] === '\n' || latinStr[dataEnd - 1] === '\r')) {
-      dataEnd -= 1;
+    if (isPlainText) {
+      const ab = await safeReadBlobSlice(blob, 0, Math.min(240000, blob.size), fileName);
+      throwIfAborted(opts?.signal);
+      const raw = new TextDecoder('utf-8', { fatal: false }).decode(ab);
+      return { text: raw.trim().slice(0, 180000), isScannedLikely: false };
     }
 
-    const len = dataEnd - dataStart;
-    if (len < 16 || len > 180_000) continue;
-
-    const headerContext = latinStr.slice(Math.max(0, streamMarker - 220), streamMarker);
-    if (/\/Subtype\s*\/Image\b/.test(headerContext)) continue;
-
-    streamsInspected += 1;
-    const rawChunk = sliceBytes.subarray(dataStart, dataEnd);
-    let streamText = '';
-    if (/\/FlateDecode\b/.test(headerContext)) {
-      const inflated = await tryInflateStream(rawChunk);
-      if (inflated) streamText = inflated;
-    } else {
-      streamText = new TextDecoder('utf-8', { fatal: false }).decode(rawChunk);
+    // Inspect ONLY the first 720 KB slice of the PDF (covers metadata + initial pages without loading 200MB+)
+    const ab = await safeReadBlobSlice(blob, 0, Math.min(720 * 1024, blob.size), fileName);
+    throwIfAborted(opts?.signal);
+    if (localController.signal.aborted) {
+      return {
+        text: '',
+        isScannedLikely: true,
+        timedOut: true,
+        fallbackNotice: 'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم الاعتماد على تصنيف اسم الملف تلقائياً.',
+      };
     }
 
-    if (streamText && (streamText.includes('BT') || streamText.includes('Tj') || streamText.includes('TJ'))) {
-      const extracted = extractReadableTokensFromPdfStreamText(streamText);
-      if (extracted.length > 3) {
-        collectedParts.push(extracted);
+    const sliceBytes = new Uint8Array(ab);
+    const latinStr = new TextDecoder('latin1').decode(sliceBytes);
+
+    const collectedParts: string[] = [];
+
+    const infoRegex = /\/(?:Title|Subject|Keywords|Author)\s*(?:\(([^)]{2,300})\)|<([0-9a-fA-F\s]{6,400})>)/g;
+    let infoMatch: RegExpExecArray | null;
+    while ((infoMatch = infoRegex.exec(latinStr)) !== null) {
+      const val = infoMatch[1]
+        ? infoMatch[1].replace(/\\([()\\])/g, '$1')
+        : decodeHexUtf16OrAscii(infoMatch[2] || '');
+      if (val && /[a-zA-Z\u0600-\u06FF]/.test(val)) {
+        collectedParts.push(val.trim());
       }
     }
-  }
 
-  try {
-    const utf8Slice = new TextDecoder('utf-8', { fatal: false }).decode(sliceBytes);
-    const arabicRuns = utf8Slice.match(/[\u0600-\u06FF\uFE70-\uFEFC][\u0600-\u06FF\uFE70-\uFEFC\s٠-٩0-9،؛؟.\-]{6,180}/g);
-    if (arabicRuns) {
-      for (const run of arabicRuns.slice(0, 25)) {
-        const clean = normalizeArabicPresentationForms(run).replace(/\s+/g, ' ').trim();
-        if (clean.length > 6) collectedParts.push(clean);
+    let searchPos = 0;
+    let streamsInspected = 0;
+    while (
+      streamsInspected < 12 &&
+      collectedParts.join(' ').length < 20000 &&
+      !localController.signal.aborted
+    ) {
+      throwIfAborted(opts?.signal);
+      const streamMarker = latinStr.indexOf('stream', searchPos);
+      if (streamMarker === -1) break;
+      let dataStart = streamMarker + 6;
+      if (latinStr[dataStart] === '\r' && latinStr[dataStart + 1] === '\n') dataStart += 2;
+      else if (latinStr[dataStart] === '\n' || latinStr[dataStart] === '\r') dataStart += 1;
+
+      const endMarker = latinStr.indexOf('endstream', dataStart);
+      if (endMarker === -1) break;
+      searchPos = endMarker + 9;
+
+      let dataEnd = endMarker;
+      while (dataEnd > dataStart && (latinStr[dataEnd - 1] === '\n' || latinStr[dataEnd - 1] === '\r')) {
+        dataEnd -= 1;
+      }
+
+      const len = dataEnd - dataStart;
+      if (len < 16 || len > 160_000) continue;
+
+      const headerContext = latinStr.slice(Math.max(0, streamMarker - 220), streamMarker);
+      if (/\/Subtype\s*\/Image\b/.test(headerContext)) continue;
+
+      streamsInspected += 1;
+      const rawChunk = sliceBytes.subarray(dataStart, dataEnd);
+      let streamText = '';
+      if (/\/FlateDecode\b/.test(headerContext)) {
+        const inflated = await tryInflateStream(rawChunk, localController.signal);
+        if (inflated) streamText = inflated;
+      } else {
+        streamText = new TextDecoder('utf-8', { fatal: false }).decode(rawChunk);
+      }
+
+      if (streamText && (streamText.includes('BT') || streamText.includes('Tj') || streamText.includes('TJ'))) {
+        const extracted = extractReadableTokensFromPdfStreamText(streamText);
+        if (extracted.length > 3) {
+          collectedParts.push(extracted);
+        }
       }
     }
-  } catch {}
 
-  const merged = Array.from(new Set(collectedParts))
-    .join('\n')
-    .trim()
-    .slice(0, 120000);
+    if (!localController.signal.aborted) {
+      try {
+        const utf8Slice = new TextDecoder('utf-8', { fatal: false }).decode(sliceBytes);
+        const arabicRuns = utf8Slice.match(/[\u0600-\u06FF\uFE70-\uFEFC][\u0600-\u06FF\uFE70-\uFEFC\s٠-٩0-9،؛؟.\-]{6,180}/g);
+        if (arabicRuns) {
+          for (const run of arabicRuns.slice(0, 20)) {
+            const clean = normalizeArabicPresentationForms(run).replace(/\s+/g, ' ').trim();
+            if (clean.length > 6) collectedParts.push(clean);
+          }
+        }
+      } catch {}
+    }
 
-  return {
-    text: merged,
-    isScannedLikely: merged.length < 40,
+    const merged = Array.from(new Set(collectedParts))
+      .join('\n')
+      .trim()
+      .slice(0, 120000);
+
+    return {
+      text: merged,
+      isScannedLikely: merged.length < 40,
+      ...(localController.signal.aborted && !opts?.signal?.aborted
+        ? {
+            timedOut: true,
+            fallbackNotice:
+              'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم التصنيف تلقائياً من اسم الملف ومتابعة الرفع.',
+          }
+        : {}),
+    };
   };
+
+  let raceTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let onRaceAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      runExtraction(),
+      new Promise<{
+        text: string;
+        isScannedLikely: boolean;
+        timedOut: boolean;
+        fallbackNotice: string;
+      }>((resolve, reject) => {
+        if (opts?.signal) {
+          onRaceAbort = () => reject(new UploadCancelledError());
+          opts.signal.addEventListener('abort', onRaceAbort, { once: true });
+        }
+        raceTimeoutHandle = setTimeout(() => {
+          resolve({
+            text: '',
+            isScannedLikely: true,
+            timedOut: true,
+            fallbackNotice:
+              'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم الاعتماد على تصنيف اسم الملف ومتابعة الرفع.',
+          });
+        }, deadlineMs);
+      }),
+    ]);
+  } catch (err: any) {
+    if (isFileHandleLostError(err) || isUploadCancelledError(err)) {
+      throw err;
+    }
+    return {
+      text: '',
+      isScannedLikely: true,
+      timedOut: false,
+      fallbackNotice: `تعذر قراءة محتوى صفحات PDF (${err?.message || 'worker_error'}) — تم التصنيف من اسم الملف ومتابعة الرفع.`,
+    };
+  } finally {
+    clearTimeout(timeoutHandle);
+    if (raceTimeoutHandle !== undefined) clearTimeout(raceTimeoutHandle);
+    opts?.signal?.removeEventListener('abort', onParentAbort);
+    if (onRaceAbort) opts?.signal?.removeEventListener('abort', onRaceAbort);
+  }
 }
