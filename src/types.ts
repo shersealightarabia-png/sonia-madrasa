@@ -252,6 +252,8 @@ export interface UploadSessionRecord {
   percent: number;
   status: ResumableUploadStatus;
   stepLabel: string;
+  stepStartedAt?: string;
+  completedAt?: string;
   classificationNotice?: string;
   errorReason?: string;
   createdAt: string;

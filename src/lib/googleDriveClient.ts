@@ -142,7 +142,7 @@ export async function getDriveAccountAndQuota(token: string): Promise<DriveQuota
   const email = String(data.user?.emailAddress || '').trim().toLowerCase();
   const isSchoolAccount = email === SCHOOL_DRIVE_EMAIL;
   if (!isSchoolAccount) {
-    clearDriveAccessToken();
+    clearDriveAccessToken(true);
     clearDriveFolderCache();
     throw new Error(
       `حساب Google Drive المتصل (${email || 'غير معروف'}) ليس حساب المدرسة الرسمي. يجب الربط بحساب ${SCHOOL_DRIVE_EMAIL} فقط.`

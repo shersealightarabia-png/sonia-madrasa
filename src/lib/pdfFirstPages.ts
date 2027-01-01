@@ -386,10 +386,16 @@ async function tryInflateStream(bytes: Uint8Array, signal?: AbortSignal): Promis
 
 export const FIRST_PAGES_TIMEOUT_MS = 10_000;
 
+export function isMobileDeviceBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = String(navigator.userAgent || '');
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua);
+}
+
 export async function extractFirstPagesText(
   blob: Blob,
   fileName: string,
-  opts?: { timeoutMs?: number; signal?: AbortSignal }
+  opts?: { timeoutMs?: number; signal?: AbortSignal; skipCompressedStreams?: boolean }
 ): Promise<{
   text: string;
   isScannedLikely: boolean;
@@ -399,6 +405,8 @@ export async function extractFirstPagesText(
   throwIfAborted(opts?.signal);
   const deadlineMs = opts?.timeoutMs ?? FIRST_PAGES_TIMEOUT_MS;
   const localController = new AbortController();
+  const isMobile = isMobileDeviceBrowser();
+  const skipCompressedStreams = opts?.skipCompressedStreams ?? isMobile;
 
   const onParentAbort = () => localController.abort();
   opts?.signal?.addEventListener('abort', onParentAbort, { once: true });
@@ -425,9 +433,21 @@ export async function extractFirstPagesText(
       return { text: raw.trim().slice(0, 180000), isScannedLikely: false };
     }
 
-    // Inspect ONLY the first 720 KB slice of the PDF (covers metadata + initial pages without loading 200MB+)
-    const ab = await safeReadBlobSlice(blob, 0, Math.min(720 * 1024, blob.size), fileName);
+    // Read ONLY a bounded initial slice (256 KB on mobile / 512 KB on desktop) so main thread never freezes
+    const sliceLimit = isMobile ? 256 * 1024 : 512 * 1024;
+    const ab = await safeReadBlobSlice(blob, 0, Math.min(sliceLimit, blob.size), fileName);
     throwIfAborted(opts?.signal);
+    if (localController.signal.aborted) {
+      return {
+        text: '',
+        isScannedLikely: true,
+        timedOut: true,
+        fallbackNotice: 'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم الاعتماد على تصنيف اسم الملف تلقائياً.',
+      };
+    }
+
+    // Yield once so timer callbacks/cancel clicks can always run smoothly
+    await new Promise<void>((r) => setTimeout(r, 0));
     if (localController.signal.aborted) {
       return {
         text: '',
@@ -442,7 +462,7 @@ export async function extractFirstPagesText(
 
     const collectedParts: string[] = [];
 
-    const infoRegex = /\/(?:Title|Subject|Keywords|Author)\s*(?:\(([^)]{2,300})\)|<([0-9a-fA-F\s]{6,400})>)/g;
+    const infoRegex = /\/(?:Title|Subject|Keywords|Author)\s*(?:\(([^()]{2,220})\)|<([0-9a-fA-F\s]{6,320})>)/g;
     let infoMatch: RegExpExecArray | null;
     while ((infoMatch = infoRegex.exec(latinStr)) !== null) {
       const val = infoMatch[1]
@@ -451,61 +471,69 @@ export async function extractFirstPagesText(
       if (val && /[a-zA-Z\u0600-\u06FF]/.test(val)) {
         collectedParts.push(val.trim());
       }
+      if (collectedParts.length >= 16) break;
     }
 
-    let searchPos = 0;
-    let streamsInspected = 0;
-    while (
-      streamsInspected < 12 &&
-      collectedParts.join(' ').length < 20000 &&
-      !localController.signal.aborted
-    ) {
-      throwIfAborted(opts?.signal);
-      const streamMarker = latinStr.indexOf('stream', searchPos);
-      if (streamMarker === -1) break;
-      let dataStart = streamMarker + 6;
-      if (latinStr[dataStart] === '\r' && latinStr[dataStart + 1] === '\n') dataStart += 2;
-      else if (latinStr[dataStart] === '\n' || latinStr[dataStart] === '\r') dataStart += 1;
+    let skippedCompressedOnPhone = false;
+    if (!skipCompressedStreams && !localController.signal.aborted) {
+      let searchPos = 0;
+      let streamsInspected = 0;
+      while (
+        streamsInspected < 8 &&
+        collectedParts.join(' ').length < 15000 &&
+        !localController.signal.aborted
+      ) {
+        throwIfAborted(opts?.signal);
+        const streamMarker = latinStr.indexOf('stream', searchPos);
+        if (streamMarker === -1) break;
+        let dataStart = streamMarker + 6;
+        if (latinStr[dataStart] === '\r' && latinStr[dataStart + 1] === '\n') dataStart += 2;
+        else if (latinStr[dataStart] === '\n' || latinStr[dataStart] === '\r') dataStart += 1;
 
-      const endMarker = latinStr.indexOf('endstream', dataStart);
-      if (endMarker === -1) break;
-      searchPos = endMarker + 9;
+        const endMarker = latinStr.indexOf('endstream', dataStart);
+        if (endMarker === -1) break;
+        searchPos = endMarker + 9;
 
-      let dataEnd = endMarker;
-      while (dataEnd > dataStart && (latinStr[dataEnd - 1] === '\n' || latinStr[dataEnd - 1] === '\r')) {
-        dataEnd -= 1;
-      }
-
-      const len = dataEnd - dataStart;
-      if (len < 16 || len > 160_000) continue;
-
-      const headerContext = latinStr.slice(Math.max(0, streamMarker - 220), streamMarker);
-      if (/\/Subtype\s*\/Image\b/.test(headerContext)) continue;
-
-      streamsInspected += 1;
-      const rawChunk = sliceBytes.subarray(dataStart, dataEnd);
-      let streamText = '';
-      if (/\/FlateDecode\b/.test(headerContext)) {
-        const inflated = await tryInflateStream(rawChunk, localController.signal);
-        if (inflated) streamText = inflated;
-      } else {
-        streamText = new TextDecoder('utf-8', { fatal: false }).decode(rawChunk);
-      }
-
-      if (streamText && (streamText.includes('BT') || streamText.includes('Tj') || streamText.includes('TJ'))) {
-        const extracted = extractReadableTokensFromPdfStreamText(streamText);
-        if (extracted.length > 3) {
-          collectedParts.push(extracted);
+        let dataEnd = endMarker;
+        while (dataEnd > dataStart && (latinStr[dataEnd - 1] === '\n' || latinStr[dataEnd - 1] === '\r')) {
+          dataEnd -= 1;
         }
+
+        const len = dataEnd - dataStart;
+        if (len < 16 || len > 120_000) continue;
+
+        const headerContext = latinStr.slice(Math.max(0, streamMarker - 200), streamMarker);
+        if (/\/Subtype\s*\/Image\b/.test(headerContext)) continue;
+
+        streamsInspected += 1;
+        const rawChunk = sliceBytes.subarray(dataStart, dataEnd);
+        let streamText = '';
+        if (/\/FlateDecode\b/.test(headerContext)) {
+          const inflated = await tryInflateStream(rawChunk, localController.signal);
+          if (inflated) streamText = inflated;
+        } else {
+          streamText = new TextDecoder('utf-8', { fatal: false }).decode(rawChunk);
+        }
+
+        if (streamText && (streamText.includes('BT') || streamText.includes('Tj') || streamText.includes('TJ'))) {
+          const extracted = extractReadableTokensFromPdfStreamText(streamText);
+          if (extracted.length > 3) {
+            collectedParts.push(extracted);
+          }
+        }
+        // Yield macrotask between streams so 10s Promise.race timer cannot be starved
+        await new Promise<void>((r) => setTimeout(r, 0));
       }
+    } else if (skipCompressedStreams && latinStr.includes('/FlateDecode')) {
+      skippedCompressedOnPhone = true;
     }
 
     if (!localController.signal.aborted) {
       try {
         const utf8Slice = new TextDecoder('utf-8', { fatal: false }).decode(sliceBytes);
-        const arabicRuns = utf8Slice.match(/[\u0600-\u06FF\uFE70-\uFEFC][\u0600-\u06FF\uFE70-\uFEFC\s٠-٩0-9،؛؟.\-]{6,180}/g);
+        const arabicRuns = utf8Slice.match(/[\u0600-\u06FF\uFE70-\uFEFC][\u0600-\u06FF\uFE70-\uFEFC\s٠-٩0-9،؛؟.\-]{6,140}/g);
         if (arabicRuns) {
-          for (const run of arabicRuns.slice(0, 20)) {
+          for (const run of arabicRuns.slice(0, 15)) {
             const clean = normalizeArabicPresentationForms(run).replace(/\s+/g, ' ').trim();
             if (clean.length > 6) collectedParts.push(clean);
           }
@@ -518,16 +546,20 @@ export async function extractFirstPagesText(
       .trim()
       .slice(0, 120000);
 
+    let fallbackNotice: string | undefined;
+    if (localController.signal.aborted && !opts?.signal?.aborted) {
+      fallbackNotice =
+        'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم التصنيف تلقائياً من اسم الملف ومتابعة الرفع.';
+    } else if (skippedCompressedOnPhone && merged.length < 40) {
+      fallbackNotice =
+        'قراءة الجداول المضغوطة في PDF معطلة على الهاتف لتفادي التوقف — تم الاعتماد على اسم الملف لمتابعة الرفع فوراً.';
+    }
+
     return {
       text: merged,
       isScannedLikely: merged.length < 40,
-      ...(localController.signal.aborted && !opts?.signal?.aborted
-        ? {
-            timedOut: true,
-            fallbackNotice:
-              'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم التصنيف تلقائياً من اسم الملف ومتابعة الرفع.',
-          }
-        : {}),
+      ...(localController.signal.aborted && !opts?.signal?.aborted ? { timedOut: true } : {}),
+      ...(fallbackNotice ? { fallbackNotice } : {}),
     };
   };
 
@@ -547,6 +579,7 @@ export async function extractFirstPagesText(
           opts.signal.addEventListener('abort', onRaceAbort, { once: true });
         }
         raceTimeoutHandle = setTimeout(() => {
+          localController.abort();
           resolve({
             text: '',
             isScannedLikely: true,
@@ -565,7 +598,7 @@ export async function extractFirstPagesText(
       text: '',
       isScannedLikely: true,
       timedOut: false,
-      fallbackNotice: `تعذر قراءة محتوى صفحات PDF (${err?.message || 'worker_error'}) — تم التصنيف من اسم الملف ومتابعة الرفع.`,
+      fallbackNotice: `تعذر قراءة محتوى صفحات PDF على هذا المتصفح (${err?.message || 'worker_error'}) — تم التصنيف من اسم الملف ومتابعة الرفع.`,
     };
   } finally {
     clearTimeout(timeoutHandle);

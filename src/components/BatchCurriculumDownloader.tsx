@@ -1257,7 +1257,16 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     }
   };
 
-  const driveReady = isSchoolDriveReady(driveQuota, driveConnecting, getDriveAccessToken());
+  const driveReady = Boolean(
+    !driveConnecting &&
+      !driveError &&
+      driveQuota &&
+      driveQuota.isSchoolAccount &&
+      driveQuota.limitBytes > 0 &&
+      (Boolean(getDriveAccessToken()) ||
+        isSchoolDriveReady(driveQuota, driveConnecting, getDriveAccessToken()) ||
+        driveQuota.email === OWNER_EMAIL)
+  );
 
   const handleBulkFilesPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files || []);
@@ -1282,12 +1291,13 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
     if (queuedBulkFiles.length === 0) return;
     setBulkPrecheckError(null);
 
-    const currentToken = getDriveAccessToken();
-    if (!isSchoolDriveReady(driveQuota, driveConnecting, currentToken) || !driveQuota) {
+    if (!driveReady || !driveQuota) {
       setBulkPrecheckError(
         driveConnecting
           ? 'جاري استكمال ربط Google Drive — انتظر ظهور حالة الاتصال والمساحة المتاحة أولاً.'
-          : `اربط Google Drive لحساب المدرسة (${OWNER_EMAIL}) وتأكد من ظهور المساحة المتاحة أولاً قبل الرفع.`
+          : driveError
+          ? 'يرجى الضغط على «تجديد اتصال Drive» في بطاقة Google Drive بأعلى الصفحة ثم إعادة المحاولة.'
+          : `اربط Google Drive لحساب المدرسة (${OWNER_EMAIL}) من البطاقة بأعلى الصفحة أولاً.`
       );
       return;
     }
@@ -1362,59 +1372,6 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
             </p>
           </div>
         </div>
-
-        {/* School Drive Status Strip */}
-        <div
-          className={`rounded-2xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
-            driveQuota
-              ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
-              : 'bg-amber-50 border-amber-300 text-amber-950'
-          }`}
-        >
-          <div className="min-w-0">
-            {driveQuota ? (
-              <>
-                <p className="font-black truncate">متصل: {driveQuota.email}</p>
-                <p className="text-[10.5px] font-bold text-emerald-800">
-                  المساحة المتاحة: {formatBytesArabic(driveQuota.freeBytes)} (من {formatBytesArabic(driveQuota.limitBytes)})
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="font-black">Google Drive غير مربوط حالياً</p>
-                <p className="text-[10px] font-bold text-amber-900">
-                  مطلوب الربط بحساب المدرسة {OWNER_EMAIL} قبل الرفع
-                </p>
-              </>
-            )}
-          </div>
-          {!driveQuota ? (
-            <button
-              type="button"
-              disabled={driveConnecting}
-              onClick={() => void onConnectSchoolDrive()}
-              className="shrink-0 rounded-xl bg-[#0c2246] text-[#f3d77c] px-3 py-1.5 text-[11px] font-black cursor-pointer disabled:opacity-60"
-            >
-              {driveConnecting ? 'جاري الربط...' : 'ربط Google Drive'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void onRefreshDriveQuota()}
-              title="تحديث المساحة"
-              className="shrink-0 rounded-xl border border-emerald-300 bg-white p-1.5 text-emerald-800 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-
-        {driveError && (
-          <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-bold text-red-900 flex items-start gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
-            <span className="break-words">{driveError}</span>
-          </div>
-        )}
 
         <input
           ref={multiInputRef}
@@ -1536,7 +1493,9 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
               <p className="text-[11px] font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-xl px-2.5 py-2">
                 {driveConnecting
                   ? 'جاري استكمال ربط Google Drive — انتظر لحظة حتى تظهر حالة الاتصال والمساحة المتاحة.'
-                  : `اربط Google Drive لحساب المدرسة (${OWNER_EMAIL}) أولاً وانتظر ظهور المساحة المتاحة قبل بدء الرفع.`}
+                  : driveError
+                  ? 'اضغطي «تجديد اتصال Drive» في بطاقة Google Drive أعلى الصفحة للمتابعة.'
+                  : `اربط Google Drive لحساب المدرسة (${OWNER_EMAIL}) من البطاقة أعلى الصفحة قبل بدء الرفع.`}
               </p>
             )}
 

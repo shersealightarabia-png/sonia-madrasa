@@ -71,7 +71,7 @@ import {
 } from '../data/curriculumData';
 import { BatchCurriculumDownloader } from './BatchCurriculumDownloader';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
-import { StickyUploadStatusBar, UploadSessionListCard } from './UploadQueuePanel';
+import { UploadSessionListCard } from './UploadQueuePanel';
 import {
   buildParentMailtoUrl,
   buildReportPlainText,
@@ -345,7 +345,14 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const term1Count = curriculumFiles.filter((f) => f.term === 'term1').length;
   const term2Count = curriculumFiles.filter((f) => f.term === 'term2').length;
 
-  const libDriveReady = isSchoolDriveReady(driveQuota, driveConnecting, getDriveAccessToken());
+  const libDriveReady = Boolean(
+    !driveConnecting &&
+      !driveError &&
+      driveQuota &&
+      driveQuota.isSchoolAccount &&
+      driveQuota.limitBytes > 0 &&
+      (Boolean(getDriveAccessToken()) || driveQuota.email === 'soniaalmodaresa@gmail.com')
+  );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files || []);
@@ -385,11 +392,15 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
     }
 
     const currentToken = getDriveAccessToken();
-    if (libFiles.length > 0 && (!isSchoolDriveReady(driveQuota, driveConnecting, currentToken) || !driveQuota)) {
+    const canProceedWithRememberedDrive =
+      libDriveReady || isSchoolDriveReady(driveQuota, driveConnecting, currentToken);
+    if (libFiles.length > 0 && (!canProceedWithRememberedDrive || !driveQuota)) {
       setLibMessage({
         type: 'err',
         text: driveConnecting
           ? 'جاري استكمال ربط Google Drive لحساب المدرسة — انتظر ظهور المساحة المتاحة أولاً.'
+          : driveError
+          ? `يلزم تجديد اتصال Google Drive أولاً من بطاقة Drive أعلاه (${driveError}).`
           : 'اربط Google Drive لحساب المدرسة (soniaalmodaresa@gmail.com) وتأكد من ظهور المساحة المتاحة أولاً قبل الرفع.',
       });
       return;
@@ -847,20 +858,100 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
         })}
       </nav>
 
-      {/* Sticky Upload Progress Bar (visible across all tabs while owner has active/paused/reselect uploads) */}
-      {isOwner && uploadSessions.length > 0 && (
-        <StickyUploadStatusBar
-          sessions={uploadSessions}
-          onPause={onPauseUploadSession}
-          onResume={onResumeUploadSession}
-          onCancel={onCancelUploadSession}
-          onReselectFile={onReselectUploadSessionFile}
-          onClearFinished={onClearFinishedUploadSessions}
-        />
-      )}
-
       {/* Tab Body */}
       <main className="flex-1 overflow-y-auto p-3.5 space-y-4 bg-[#fcfcfa] pb-24">
+        {/* ONE Unified School Google Drive Connection & Quota Card (shared for Plan & Library tabs) */}
+        {isOwner && (activeTab === 'plan' || activeTab === 'library') && (
+          <div className="rounded-3xl border-2 border-[#d4af37]/60 bg-white p-4 shadow-sm space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <span className="inline-flex items-center gap-1 rounded-lg bg-[#0c2246] text-[#f3d77c] px-2 py-0.5 text-[10px] font-black">
+                  <HardDrive className="w-3 h-3" />
+                  <span>Google Drive حساب المدرسة (مكتبة سونيا)</span>
+                </span>
+                <p className="text-xs font-black text-[#0d254c] truncate">
+                  {driveQuota
+                    ? driveError
+                      ? `مربوط: ${driveQuota.email} (بانتظار تجديد الصلاحية)`
+                      : `متصل ومربوط: ${driveQuota.email}`
+                    : 'غير مربوط بـ soniaalmodaresa@gmail.com'}
+                </p>
+              </div>
+              {driveQuota && !driveError ? (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void onRefreshDriveQuota()}
+                    title="تحديث مساحة Drive"
+                    className="rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-[11px] font-black text-[#0d254c] flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>تحديث</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onDisconnectSchoolDrive}
+                    title="فصل حساب Drive"
+                    className="rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-black text-rose-700 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    <span>فصل</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={driveConnecting}
+                    onClick={() => void onConnectSchoolDrive()}
+                    className="shrink-0 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white px-3 py-2 text-xs font-black cursor-pointer disabled:opacity-60"
+                  >
+                    {driveConnecting
+                      ? 'جاري الربط...'
+                      : driveQuota && driveError
+                      ? 'تجديد اتصال Drive'
+                      : 'ربط Google Drive للمدرسة'}
+                  </button>
+                  {driveQuota && (
+                    <button
+                      type="button"
+                      onClick={onDisconnectSchoolDrive}
+                      title="فصل حساب Drive"
+                      className="rounded-xl border border-rose-200 bg-rose-50 p-2 text-rose-700 cursor-pointer"
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {driveQuota && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                  <span className="text-[#057a55]">المتاح: {formatBytesArabic(driveQuota.freeBytes)}</span>
+                  <span>
+                    المستخدم: {formatBytesArabic(driveQuota.usageBytes)} / {formatBytesArabic(driveQuota.limitBytes)}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
+                  <div
+                    className="h-full bg-[#057a55]"
+                    style={{
+                      width: `${driveQuota.limitBytes > 0 ? Math.min(100, Math.round((driveQuota.usageBytes / driveQuota.limitBytes) * 100)) : 0}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {driveError && (
+              <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-bold text-red-900">
+                {driveError}
+              </div>
+            )}
+          </div>
+        )}
         {/* TAB 1: المواد والتحدي */}
         {activeTab === 'subjects' && (
           <>
@@ -971,75 +1062,6 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
         {/* TAB 2: منهج 2 إعدادي والصفوف الـ 12 (OWNER ONLY) */}
         {isOwner && activeTab === 'plan' && (
           <section className="space-y-3">
-            {/* School Google Drive Connection & Free Space Card */}
-            <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm space-y-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="space-y-0.5 min-w-0">
-                  <span className="inline-flex items-center gap-1 rounded-lg bg-[#0c2246] text-[#f3d77c] px-2 py-0.5 text-[10px] font-black">
-                    <HardDrive className="w-3 h-3" />
-                    <span>تخزين المدرسة: Google Drive (مجاناً)</span>
-                  </span>
-                  <p className="text-xs font-black text-[#0d254c] truncate">
-                    {driveQuota ? `مربوط: ${driveQuota.email}` : 'حساب المدرسة: soniaalmodaresa@gmail.com'}
-                  </p>
-                </div>
-                {driveQuota ? (
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void onRefreshDriveQuota()}
-                      title="تحديث مساحة Drive"
-                      className="rounded-xl border border-slate-300 bg-slate-50 p-1.5 text-[#0d254c] cursor-pointer"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onDisconnectSchoolDrive}
-                      title="فصل حساب Drive"
-                      className="rounded-xl border border-rose-200 bg-rose-50 p-1.5 text-rose-700 cursor-pointer"
-                    >
-                      <Unlink className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={driveConnecting}
-                    onClick={() => void onConnectSchoolDrive()}
-                    className="shrink-0 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white px-3 py-1.5 text-xs font-black cursor-pointer disabled:opacity-60"
-                  >
-                    {driveConnecting ? 'جاري الربط...' : 'ربط Google Drive للمدرسة'}
-                  </button>
-                )}
-              </div>
-
-              {driveQuota && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                    <span>المتاح: {formatBytesArabic(driveQuota.freeBytes)}</span>
-                    <span>
-                      المستخدم: {formatBytesArabic(driveQuota.usageBytes)} / {formatBytesArabic(driveQuota.limitBytes)}
-                    </span>
-                  </div>
-                  <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
-                    <div
-                      className="h-full bg-[#057a55]"
-                      style={{
-                        width: `${driveQuota.limitBytes > 0 ? Math.min(100, Math.round((driveQuota.usageBytes / driveQuota.limitBytes) * 100)) : 0}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {driveError && (
-                <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-bold text-red-900">
-                  {driveError}
-                </div>
-              )}
-            </div>
-
             <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
               <h2 className="text-[16px] font-black text-[#0d254c]">
                 مكتبة سونيا الشاملة (تبدأ بالصف الثاني الإعدادي 2026/2027)
@@ -1174,77 +1196,9 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
           </section>
         )}
 
-        {/* TAB 3: المكتبة (ربط Drive + الرفع الفردي والجماعي + قائمة محتاج تأكيد + النسخ الاحتياطي) (OWNER ONLY) */}
+        {/* TAB 3: المكتبة (الرفع الفردي والجماعي + قائمة محتاج تأكيد + النسخ الاحتياطي) (OWNER ONLY) */}
         {isOwner && activeTab === 'library' && (
           <section className="space-y-3">
-            {/* School Drive Connection Card */}
-            <div className="rounded-3xl border-2 border-[#d4af37]/60 bg-white p-4 shadow-sm space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0 space-y-0.5">
-                  <span className="inline-flex items-center gap-1 rounded-lg bg-[#0c2246] text-[#f3d77c] px-2 py-0.5 text-[10px] font-black">
-                    <HardDrive className="w-3 h-3" />
-                    <span>Google Drive حساب المدرسة (مكتبة سونيا)</span>
-                  </span>
-                  <p className="text-xs font-black text-[#0d254c] truncate">
-                    {driveQuota ? `متصل: ${driveQuota.email}` : 'غير مربوط بـ soniaalmodaresa@gmail.com'}
-                  </p>
-                </div>
-                {driveQuota ? (
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void onRefreshDriveQuota()}
-                      className="rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-[11px] font-black text-[#0d254c] flex items-center gap-1 cursor-pointer"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>تحديث</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onDisconnectSchoolDrive}
-                      className="rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-black text-rose-700 cursor-pointer"
-                    >
-                      فصل
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={driveConnecting}
-                    onClick={() => void onConnectSchoolDrive()}
-                    className="shrink-0 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white px-3 py-2 text-xs font-black cursor-pointer disabled:opacity-60"
-                  >
-                    {driveConnecting ? 'جاري الربط...' : 'ربط Drive للمدرسة'}
-                  </button>
-                )}
-              </div>
-
-              {driveQuota && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                    <span className="text-[#057a55]">المتاح قبل الرفع: {formatBytesArabic(driveQuota.freeBytes)}</span>
-                    <span>
-                      المستخدم: {formatBytesArabic(driveQuota.usageBytes)} / {formatBytesArabic(driveQuota.limitBytes)}
-                    </span>
-                  </div>
-                  <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
-                    <div
-                      className="h-full bg-[#057a55]"
-                      style={{
-                        width: `${driveQuota.limitBytes > 0 ? Math.min(100, Math.round((driveQuota.usageBytes / driveQuota.limitBytes) * 100)) : 0}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {driveError && (
-                <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-bold text-red-900">
-                  {driveError}
-                </div>
-              )}
-            </div>
-
             <BatchCurriculumDownloader
               curriculumFiles={curriculumFiles}
               isFirebaseUser={isFirebaseUser}
@@ -1475,7 +1429,9 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 <p className="text-[11px] font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-xl px-2.5 py-2">
                   {driveConnecting
                     ? 'جاري استكمال ربط Google Drive — انتظر ظهور حالة الاتصال والمساحة المتاحة أولاً.'
-                    : 'اربط Google Drive لحساب المدرسة (soniaalmodaresa@gmail.com) وانتظر ظهور المساحة المتاحة قبل بدء الرفع.'}
+                    : driveError
+                    ? 'يرجى الضغط على «تجديد اتصال Drive» في بطاقة Drive أعلاه للمتابعة.'
+                    : 'اربط Google Drive لحساب المدرسة (soniaalmodaresa@gmail.com) من البطاقة أعلاه قبل بدء الرفع.'}
                 </p>
               )}
 
@@ -1489,6 +1445,8 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                   : libFiles.length > 0 && !libDriveReady
                   ? driveConnecting
                     ? 'جاري ربط Google Drive...'
+                    : driveError
+                    ? 'جدّد اتصال Drive أعلاه أولاً'
                     : 'اربط Google Drive للمدرسة أولاً'
                   : libFiles.length > 1
                   ? `رفع وفرز (${libFiles.length} ملفات) في Google Drive`

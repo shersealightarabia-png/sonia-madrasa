@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Pause,
   Play,
@@ -11,6 +11,8 @@ import {
   ChevronDown,
   ChevronUp,
   Trash2,
+  Clock,
+  BookOpen,
 } from 'lucide-react';
 import { ResumableUploadStatus, UploadSessionRecord } from '../types';
 import { formatBytesArabic } from '../lib/googleDriveClient';
@@ -22,6 +24,7 @@ interface UploadControlsProps {
   onCancel: (sessionId: string) => void;
   onReselectFile: (sessionId: string, file: File) => Promise<{ ok: boolean; error?: string }>;
   onClearFinished: () => void;
+  onOpenLibrary?: () => void;
 }
 
 function getStepBadgeInfo(status: ResumableUploadStatus): {
@@ -34,7 +37,7 @@ function getStepBadgeInfo(status: ResumableUploadStatus): {
     case 'hashing':
       return { badge: 'بيحسب البصمة', cls: 'bg-sky-100 text-sky-900 border-sky-300' };
     case 'classifying':
-      return { badge: 'بيصنف (حد أقصى 10ث)', cls: 'bg-indigo-100 text-indigo-900 border-indigo-300' };
+      return { badge: 'بيصنف', cls: 'bg-indigo-100 text-indigo-900 border-indigo-300' };
     case 'uploading':
       return { badge: 'بيترفع لـ Drive', cls: 'bg-emerald-100 text-emerald-950 border-emerald-300' };
     case 'paused':
@@ -56,6 +59,52 @@ function getStepBadgeInfo(status: ResumableUploadStatus): {
   }
 }
 
+function useLiveStepClock(sessions: UploadSessionRecord[]): number {
+  const hasRunning = sessions.some(
+    (s) =>
+      s.status === 'queued' ||
+      s.status === 'hashing' ||
+      s.status === 'classifying' ||
+      s.status === 'uploading' ||
+      s.status === 'saving_card'
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasRunning) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasRunning]);
+  return nowMs;
+}
+
+function formatStepTimeTag(row: UploadSessionRecord, nowMs: number): string {
+  const isRunning =
+    row.status === 'hashing' ||
+    row.status === 'classifying' ||
+    row.status === 'uploading' ||
+    row.status === 'saving_card';
+  if (isRunning) {
+    const startIso = row.stepStartedAt || row.updatedAt || row.createdAt;
+    const startMs = new Date(startIso).getTime();
+    if (Number.isFinite(startMs)) {
+      const secs = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+      if (secs < 60) return `منذ ${secs}ث`;
+      const mins = Math.floor(secs / 60);
+      return `منذ ${mins}د ${secs % 60}ث`;
+    }
+  }
+  const refIso = row.completedAt || row.updatedAt || row.createdAt;
+  try {
+    return new Date(refIso).toLocaleTimeString('ar-EG', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: string }> = ({
   sessions,
   onPause,
@@ -68,6 +117,7 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
   const reselectInputRef = useRef<HTMLInputElement | null>(null);
   const [reselectSessionId, setReselectSessionId] = useState<string | null>(null);
   const [reselectError, setReselectError] = useState<string | null>(null);
+  const nowMs = useLiveStepClock(sessions);
 
   if (sessions.length === 0) return null;
 
@@ -164,10 +214,12 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
             row.status === 'classifying' ||
             row.status === 'uploading' ||
             row.status === 'saving_card';
+          // Percentage & progress bar ONLY shown for actual byte upload / paused / awaiting reselect
           const showByteProgress =
             row.status === 'uploading' ||
             row.status === 'paused' ||
             row.status === 'awaiting_reselect';
+          const timeTag = formatStepTimeTag(row, nowMs);
 
           return (
             <div
@@ -196,14 +248,22 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
                   {isRunning && <Loader2 className="w-3 h-3 animate-spin shrink-0" />}
                   <span className="truncate">{row.stepLabel}</span>
                 </span>
-                {showByteProgress && (
-                  <span className="shrink-0 font-black">
-                    {row.percent}% ({formatBytesArabic(row.uploadedBytes)} / {row.fileSizeLabel})
-                  </span>
-                )}
+                <div className="shrink-0 flex items-center gap-1.5">
+                  {timeTag && (
+                    <span className="inline-flex items-center gap-0.5 text-[9.5px] font-bold text-slate-600">
+                      <Clock className="w-2.5 h-2.5" />
+                      <span>{timeTag}</span>
+                    </span>
+                  )}
+                  {showByteProgress && (
+                    <span className="font-black">
+                      {row.percent}% ({formatBytesArabic(row.uploadedBytes)} / {row.fileSizeLabel})
+                    </span>
+                  )}
+                </div>
               </div>
 
-              {/* Strictly only show % progress bar for byte transfer or paused/reselect upload bytes */}
+              {/* Strictly only show % progress bar during byte upload / pause / awaiting reselect */}
               {showByteProgress && (
                 <div className="h-1.5 w-full rounded-full bg-white/90 overflow-hidden">
                   <div
@@ -252,7 +312,7 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
                     className="inline-flex items-center gap-1 rounded-lg bg-[#057a55] text-white px-2.5 py-1 text-[10px] font-black cursor-pointer"
                   >
                     <Play className="w-3 h-3 fill-white" />
-                    <span>استئناف من {row.percent}%</span>
+                    <span>استئناف{row.uploadedBytes > 0 ? ` من ${row.percent}%` : ''}</span>
                   </button>
                 )}
 
@@ -314,11 +374,13 @@ export const StickyUploadStatusBar: React.FC<UploadControlsProps> = ({
   onCancel,
   onReselectFile,
   onClearFinished,
+  onOpenLibrary,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const reselectInputRef = useRef<HTMLInputElement | null>(null);
   const [reselectSessionId, setReselectSessionId] = useState<string | null>(null);
   const [reselectErr, setReselectErr] = useState<string | null>(null);
+  const nowMs = useLiveStepClock(sessions);
 
   if (sessions.length === 0) return null;
 
@@ -364,9 +426,10 @@ export const StickyUploadStatusBar: React.FC<UploadControlsProps> = ({
     activeSession.status === 'uploading' ||
     activeSession.status === 'paused' ||
     activeSession.status === 'awaiting_reselect';
+  const timeTag = formatStepTimeTag(activeSession, nowMs);
 
   return (
-    <div className="shrink-0 bg-[#0c2246] text-white border-b-2 border-[#d4af37] px-3 py-2 space-y-1.5">
+    <div className="sticky top-0 z-50 w-full max-w-md mx-auto bg-[#0c2246] text-white border-b-2 border-[#d4af37] px-3 py-2 space-y-1.5 shadow-lg">
       <input
         ref={reselectInputRef}
         type="file"
@@ -404,9 +467,14 @@ export const StickyUploadStatusBar: React.FC<UploadControlsProps> = ({
 
       <div className="flex items-center justify-between gap-2 text-[10px]">
         <span className="font-bold text-emerald-200 truncate">{activeSession.stepLabel}</span>
-        {showBytePct && (
-          <span className="shrink-0 font-black text-[#f3d77c]">{activeSession.percent}%</span>
-        )}
+        <div className="shrink-0 flex items-center gap-1.5">
+          {timeTag && (
+            <span className="text-[9.5px] font-bold text-white/75">{timeTag}</span>
+          )}
+          {showBytePct && (
+            <span className="font-black text-[#f3d77c]">{activeSession.percent}%</span>
+          )}
+        </div>
       </div>
 
       {showBytePct && (
@@ -478,6 +546,16 @@ export const StickyUploadStatusBar: React.FC<UploadControlsProps> = ({
             >
               <XCircle className="w-2.5 h-2.5" />
               <span>إلغاء</span>
+            </button>
+          )}
+          {onOpenLibrary && (
+            <button
+              type="button"
+              onClick={onOpenLibrary}
+              className="inline-flex items-center gap-1 rounded-md bg-white/15 hover:bg-white/25 text-[#f3d77c] px-2 py-0.5 text-[9.5px] font-black cursor-pointer"
+            >
+              <BookOpen className="w-2.5 h-2.5" />
+              <span>المكتبة</span>
             </button>
           )}
           {activeCount === 0 && waitingCount === 0 && (

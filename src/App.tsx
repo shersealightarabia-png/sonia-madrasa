@@ -64,6 +64,7 @@ import { Classroom } from './components/Classroom';
 import { TeacherOffice } from './components/TeacherOffice';
 import { StudentSubjectsDownloads } from './components/StudentSubjectsDownloads';
 import { BottomDock, DockTarget } from './components/BottomDock';
+import { StickyUploadStatusBar } from './components/UploadQueuePanel';
 import {
   auth,
   db,
@@ -71,6 +72,10 @@ import {
   facebookProvider,
   connectSchoolGoogleDrive,
   getDriveAccessToken,
+  getDriveTokenExpiresAt,
+  getStoredDriveSessionMeta,
+  saveDriveSessionQuota,
+  refreshDriveTokenSilently,
   clearDriveAccessToken,
   signInWithPopup,
   signOut,
@@ -183,7 +188,17 @@ export default function App() {
   );
   const [pendingReviews, setPendingReviews] = useState<PendingReviewLibraryItem[]>([]);
   const [uploadSessions, setUploadSessions] = useState<UploadSessionRecord[]>([]);
-  const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(null);
+  const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(() => {
+    const saved = getStoredDriveSessionMeta();
+    if (
+      saved?.connected &&
+      !saved.manuallyDisconnected &&
+      saved.quota?.email?.toLowerCase() === SCHOOL_DRIVE_EMAIL
+    ) {
+      return saved.quota;
+    }
+    return null;
+  });
   const [driveError, setDriveError] = useState<string | null>(null);
   const [driveConnecting, setDriveConnecting] = useState(false);
   const [quizzes, setQuizzes] = useState<QuizAttempt[]>(() =>
@@ -217,7 +232,8 @@ export default function App() {
     Map<string, { abortController: AbortController; pauseRequested: boolean }>
   >(new Map());
   const queueRunnerActiveRef = React.useRef(false);
-  const driveQuotaRef = React.useRef<DriveQuotaInfo | null>(null);
+  const driveQuotaRef = React.useRef<DriveQuotaInfo | null>(driveQuota);
+  const driveSilentErrShownRef = React.useRef<string | null>(null);
 
   useEffect(() => {
     uploadSessionsRef.current = uploadSessions;
@@ -999,35 +1015,130 @@ export default function App() {
   };
 
   const refreshDriveQuota = useCallback(async (): Promise<DriveQuotaInfo | null> => {
-    const token = getDriveAccessToken();
+    let token = getDriveAccessToken();
+    const meta = getStoredDriveSessionMeta();
+
     if (!token) {
-      setDriveQuota(null);
-      return null;
+      if (meta?.connected && !meta.manuallyDisconnected) {
+        const silent = await refreshDriveTokenSilently();
+        if (silent.ok && silent.accessToken) {
+          token = silent.accessToken;
+        } else {
+          if (silent.reasonArabic && driveSilentErrShownRef.current !== silent.reasonArabic) {
+            driveSilentErrShownRef.current = silent.reasonArabic;
+            setDriveError(silent.reasonArabic);
+          }
+          return driveQuotaRef.current;
+        }
+      } else {
+        setDriveQuota(null);
+        return null;
+      }
     }
+
     try {
       const qInfo = await getDriveAccountAndQuota(token);
       setDriveQuota(qInfo);
+      saveDriveSessionQuota(qInfo);
       setDriveError(null);
+      driveSilentErrShownRef.current = null;
       return qInfo;
     } catch (err: any) {
-      setDriveQuota(null);
-      setDriveError(err?.message || 'تعذر قراءة مساحة Google Drive');
-      return null;
+      if (err instanceof DriveAuthExpiredError && meta?.connected && !meta.manuallyDisconnected) {
+        const silent = await refreshDriveTokenSilently();
+        if (silent.ok && silent.accessToken) {
+          try {
+            const qInfo = await getDriveAccountAndQuota(silent.accessToken);
+            setDriveQuota(qInfo);
+            saveDriveSessionQuota(qInfo);
+            setDriveError(null);
+            driveSilentErrShownRef.current = null;
+            return qInfo;
+          } catch {}
+        }
+        const reason = silent.reasonArabic || err?.message || 'انتهت جلسة Google Drive — اضغطي «تجديد اتصال Drive» مرة واحدة.';
+        if (driveSilentErrShownRef.current !== reason) {
+          driveSilentErrShownRef.current = reason;
+          setDriveError(reason);
+        }
+        return driveQuotaRef.current;
+      }
+      const msg = err?.message || 'تعذر قراءة مساحة Google Drive';
+      setDriveError(msg);
+      return driveQuotaRef.current;
     }
   }, []);
 
+  // Proactive background silent Drive session hydration & renewal for owner (no repeat reconnect popups)
+  useEffect(() => {
+    if (!authReady || !isOwner) return;
+    let cancelled = false;
+
+    const ensureFreshDriveInBackground = async () => {
+      if (cancelled) return;
+      const meta = getStoredDriveSessionMeta();
+      if (!meta?.connected || meta.manuallyDisconnected) return;
+      if (meta.quota && !driveQuotaRef.current) {
+        setDriveQuota(meta.quota);
+      }
+      const active = getDriveAccessToken();
+      const exp = getDriveTokenExpiresAt();
+      if (!active || exp - Date.now() < 6 * 60_000) {
+        const silent = await refreshDriveTokenSilently();
+        if (cancelled) return;
+        if (silent.ok && silent.accessToken) {
+          try {
+            const qInfo = await getDriveAccountAndQuota(silent.accessToken);
+            if (!cancelled) {
+              setDriveQuota(qInfo);
+              saveDriveSessionQuota(qInfo);
+              setDriveError(null);
+              driveSilentErrShownRef.current = null;
+            }
+          } catch {}
+        } else if (silent.reasonArabic && driveSilentErrShownRef.current !== silent.reasonArabic) {
+          driveSilentErrShownRef.current = silent.reasonArabic;
+          setDriveError(silent.reasonArabic);
+        }
+      } else if (!driveQuotaRef.current) {
+        void refreshDriveQuota();
+      }
+    };
+
+    void ensureFreshDriveInBackground();
+    const timer = window.setInterval(() => {
+      void ensureFreshDriveInBackground();
+    }, 10 * 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void ensureFreshDriveInBackground();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [authReady, isOwner, refreshDriveQuota]);
+
   const handleConnectSchoolDrive = async (): Promise<DriveQuotaInfo | null> => {
     setDriveError(null);
+    driveSilentErrShownRef.current = null;
     setDriveConnecting(true);
     try {
-      const { user, accessToken } = await connectSchoolGoogleDrive();
+      const meta = getStoredDriveSessionMeta();
+      const { user, accessToken } = await connectSchoolGoogleDrive({
+        forceConsent: Boolean(!meta?.connected || meta?.manuallyDisconnected),
+      });
       setFirebaseUser(user);
       const qInfo = await getDriveAccountAndQuota(accessToken);
       setDriveQuota(qInfo);
+      saveDriveSessionQuota(qInfo);
       return qInfo;
     } catch (err: any) {
-      clearDriveAccessToken();
-      setDriveQuota(null);
+      clearDriveAccessToken(false);
       setDriveError(
         err?.code === 'auth/popup-closed-by-user'
           ? 'تم إغلاق نافذة ربط Google Drive قبل استكمال الإذن.'
@@ -1040,7 +1151,8 @@ export default function App() {
   };
 
   const handleDisconnectSchoolDrive = () => {
-    clearDriveAccessToken();
+    clearDriveAccessToken(true);
+    driveSilentErrShownRef.current = null;
     setDriveQuota(null);
     setDriveError(null);
   };
@@ -1072,6 +1184,12 @@ export default function App() {
       }
 
       activeDriveToken = getDriveAccessToken();
+      if (!activeDriveToken && getStoredDriveSessionMeta()?.connected && !getStoredDriveSessionMeta()?.manuallyDisconnected) {
+        const silent = await refreshDriveTokenSilently();
+        if (silent.ok && silent.accessToken) {
+          activeDriveToken = silent.accessToken;
+        }
+      }
       if (!activeDriveToken) {
         throw new Error(
           `يرجى ربط Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً وتأكيد ظهور المساحة المتاحة قبل بدء الرفع.`
@@ -1083,6 +1201,7 @@ export default function App() {
       if (!verifiedQuota || !verifiedQuota.isSchoolAccount || verifiedQuota.email !== SCHOOL_DRIVE_EMAIL || verifiedQuota.limitBytes <= 0) {
         verifiedQuota = await getDriveAccountAndQuota(activeDriveToken);
         setDriveQuota(verifiedQuota);
+        saveDriveSessionQuota(verifiedQuota);
       }
       if (verifiedQuota.freeBytes < rawFile.size) {
         throw new Error(
@@ -1097,16 +1216,16 @@ export default function App() {
         if (!fileHash) {
           ingestOptions?.onProgress?.({
             stage: 'hashing',
-            percent: 0,
-            stageLabel: `بيحسب البصمة 0% (${formatBytesArabic(rawFile.size)})`,
+            percent: null,
+            stageLabel: `بيحسب البصمة (${formatBytesArabic(rawFile.size)})...`,
           });
           fileHash = await computeFileSha256(rawFile, {
             fileName: rawFile.name,
             onProgress: (pct) => {
               ingestOptions?.onProgress?.({
                 stage: 'hashing',
-                percent: pct,
-                stageLabel: `بيحسب البصمة ${pct}%`,
+                percent: null,
+                stageLabel: pct >= 100 ? 'اكتمل حساب البصمة' : `بيحسب البصمة (${pct}%)`,
               });
             },
           });
@@ -1121,16 +1240,51 @@ export default function App() {
           throw new Error(`DUPLICATE_FILE::ملف مكرر بنفس البصمة (${dupTitle}) — تم رفض التكرار فوراً.`);
         }
 
-        ingestOptions?.onProgress?.({
-          stage: 'classifying',
-          percent: null,
-          stageLabel: 'بيقرأ أول صفحات ويصنف (بحد أقصى 10 ثواني)...',
-        });
-        const firstPages = await extractFirstPagesText(rawFile, rawFile.name);
-        if (firstPages.text && firstPages.text.trim().length > 0) {
-          extractedText = extractedText.trim()
-            ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
-            : firstPages.text;
+        // Filename-first classification: if filename already yields high-confidence result, skip waiting for PDF parse
+        const fnCheck = ingestOptions?.autoClassify
+          ? classifyCurriculumFile({
+              fileName: data.fileName || data.title || rawFile.name,
+              extractedText,
+              overrideStage: ingestOptions.overrideStage,
+              overrideGrade: ingestOptions.overrideGrade,
+            })
+          : null;
+        const canSkipPdfWait =
+          !ingestOptions?.autoClassify || Boolean(fnCheck && !fnCheck.needsReview && fnCheck.confidence >= 80);
+
+        if (canSkipPdfWait) {
+          ingestOptions?.onProgress?.({
+            stage: 'classifying',
+            percent: null,
+            stageLabel: 'تم التصنيف الفوري من اسم الملف — جاري تجهيز الرفع...',
+          });
+        } else {
+          ingestOptions?.onProgress?.({
+            stage: 'classifying',
+            percent: null,
+            stageLabel: 'بيقرأ أول صفحات ويصنف (بحد أقصى 10 ثواني)...',
+          });
+          let hardTimer: number | undefined;
+          const firstPages = await Promise.race([
+            extractFirstPagesText(rawFile, rawFile.name, { timeoutMs: 10_000 }),
+            new Promise<Awaited<ReturnType<typeof extractFirstPagesText>>>((resolve) => {
+              hardTimer = window.setTimeout(() => {
+                resolve({
+                  text: '',
+                  isScannedLikely: true,
+                  timedOut: true,
+                  fallbackNotice: 'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم التصنيف تلقائياً من اسم الملف ومتابعة الرفع.',
+                });
+              }, 10_000);
+            }),
+          ]).finally(() => {
+            if (hardTimer !== undefined) window.clearTimeout(hardTimer);
+          });
+          if (firstPages.text && firstPages.text.trim().length > 0) {
+            extractedText = extractedText.trim()
+              ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
+              : firstPages.text;
+          }
         }
       } catch (err) {
         if (isFileHandleLostError(err)) {
@@ -1573,11 +1727,24 @@ export default function App() {
         uploadSessionsRef.current.find((s) => s.sessionId === sessionId) || current;
 
       try {
-        const activeDriveToken = getDriveAccessToken();
+        let activeDriveToken = getDriveAccessToken();
         if (!activeDriveToken) {
-          throw new DriveAuthExpiredError(
-            `انتهت صلاحية ربط Google Drive (${SCHOOL_DRIVE_EMAIL}) — اضغطي «ربط Drive» ثم «استئناف» للمتابعة من ${current.percent}%.`
-          );
+          const meta = getStoredDriveSessionMeta();
+          if (meta?.connected && !meta.manuallyDisconnected) {
+            const silent = await refreshDriveTokenSilently();
+            if (silent.ok && silent.accessToken) {
+              activeDriveToken = silent.accessToken;
+            } else {
+              throw new DriveAuthExpiredError(
+                silent.reasonArabic ||
+                  `انتهت صلاحية ربط Google Drive (${SCHOOL_DRIVE_EMAIL}) — اضغطي «تجديد اتصال Drive» ثم «استئناف» للمتابعة من ${current.percent}%.`
+              );
+            }
+          } else {
+            throw new DriveAuthExpiredError(
+              `انتهت صلاحية ربط Google Drive (${SCHOOL_DRIVE_EMAIL}) — اضغطي «ربط Drive» ثم «استئناف» للمتابعة من ${current.percent}%.`
+            );
+          }
         }
 
         let verifiedQuota = driveQuotaRef.current;
@@ -1589,6 +1756,7 @@ export default function App() {
         ) {
           verifiedQuota = await getDriveAccountAndQuota(activeDriveToken);
           setDriveQuota(verifiedQuota);
+          saveDriveSessionQuota(verifiedQuota);
         }
 
         // Only verify total quota when starting a brand-new upload (not already partially uploaded on Drive)
@@ -1601,14 +1769,16 @@ export default function App() {
 
         await verifyFileReadable(rawFile);
 
-        // STEP 1: SHA-256 fingerprint on 4 MiB slices (skip if already saved in session checkpoint)
+        // STEP 1: SHA-256 fingerprint on 4 MiB slices (NEVER report 100% upload % during hashing)
         let fileHash = getLatest().fileHash || '';
         if (!fileHash) {
           patchUploadSession(
             sessionId,
             {
               status: 'hashing',
-              stepLabel: `بيحسب البصمة 0% (${formatBytesArabic(rawFile.size)})`,
+              percent: getLatest().uploadedBytes > 0 ? getLatest().percent : 0,
+              stepStartedAt: new Date().toISOString(),
+              stepLabel: `بيحسب البصمة (${formatBytesArabic(rawFile.size)})...`,
               errorReason: undefined,
             },
             { syncRemote: true }
@@ -1622,7 +1792,10 @@ export default function App() {
               lastHashPct = pct;
               patchUploadSession(sessionId, {
                 status: 'hashing',
-                stepLabel: `بيحسب البصمة ${pct}%`,
+                stepLabel:
+                  pct >= 100
+                    ? 'اكتمل حساب البصمة — جاري فحص التكرار...'
+                    : `بيفحص البصمة (SHA-256) (${pct}%)`,
               });
             },
           });
@@ -1630,7 +1803,7 @@ export default function App() {
             sessionId,
             {
               fileHash,
-              stepLabel: 'تم حساب البصمة — جاري فحص التكرار...',
+              stepLabel: 'تم حساب البصمة — جاري الانتقال للتصنيف...',
             },
             { syncRemote: true }
           );
@@ -1647,7 +1820,8 @@ export default function App() {
               sessionId,
               {
                 status: 'duplicate',
-                percent: 100,
+                percent: 0,
+                completedAt: new Date().toISOString(),
                 stepLabel: 'مكرر ⏭️',
                 errorReason: `ملف مكرر بنفس البصمة (${dupTitle}) — تم رفض التكرار فوراً.`,
               },
@@ -1658,7 +1832,7 @@ export default function App() {
           }
         }
 
-        // STEP 2: 10-second guarded first-pages read & automatic classification
+        // STEP 2: Filename-First Fast Classification + Genuine Full Outer Promise.race (10s max) for ambiguous PDFs
         let cls = getLatest().classification;
         let classificationNotice = getLatest().classificationNotice;
 
@@ -1667,33 +1841,21 @@ export default function App() {
             sessionId,
             {
               status: 'classifying',
-              stepLabel: 'بيقرأ أول صفحات ويصنف (بحد أقصى 10 ثواني)...',
+              percent: getLatest().uploadedBytes > 0 ? getLatest().percent : 0,
+              stepStartedAt: new Date().toISOString(),
+              stepLabel: 'بيصنف الملف...',
               errorReason: undefined,
             },
             { syncRemote: true }
           );
 
-          let extractedText = getLatest().manualDefaults?.contentText || '';
-          const firstPages = await extractFirstPagesText(rawFile, rawFile.name, {
-            timeoutMs: 10_000,
-            signal: ctrl.signal,
-          });
-          if (firstPages.fallbackNotice) {
-            classificationNotice = firstPages.fallbackNotice;
-          }
-          if (firstPages.text && firstPages.text.trim().length > 0) {
-            extractedText = extractedText.trim()
-              ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
-              : firstPages.text;
-          }
-
-          if (ctrlEntry.pauseRequested) throw new UploadPausedError(getLatest().uploadedBytes, rawFile.size, getLatest().driveSessionUri);
-          if (ctrl.signal.aborted) throw new UploadCancelledError();
-
           const sSnap = getLatest();
           const autoMode = sSnap.autoClassify;
           const md = sSnap.manualDefaults || {};
-          const classified = autoMode
+          let extractedText = md.contentText || '';
+
+          // Run filename classification FIRST without blocking on PDF bytes
+          const filenameClassified = autoMode
             ? classifyCurriculumFile({
                 fileName: rawFile.name,
                 extractedText,
@@ -1713,18 +1875,72 @@ export default function App() {
                 overrideSeries: md.series,
               });
 
-          const resolvedStage = sSnap.overrideStage || classified.stage;
-          const resolvedGrade = sSnap.overrideGrade || classified.grade;
-          const resolvedSubjectId = autoMode ? classified.subjectId : md.subjectId || classified.subjectId;
+          const canClassifyImmediatelyFromName =
+            !autoMode || (!filenameClassified.needsReview && filenameClassified.confidence >= 80);
+
+          let finalClassified = filenameClassified;
+
+          if (canClassifyImmediatelyFromName) {
+            classificationNotice =
+              'تم التصنيف الفوري من اسم الملف والانتقال للرفع مباشرة دون تعطيل قراءة صفحات PDF.';
+          } else {
+            patchUploadSession(sessionId, {
+              status: 'classifying',
+              stepLabel: 'اسم الملف غير مكتمل — بيقرأ أول صفحات (بحد أقصى 10 ثواني)...',
+            });
+
+            let hardTimer: number | undefined;
+            const firstPages = await Promise.race([
+              extractFirstPagesText(rawFile, rawFile.name, {
+                timeoutMs: 10_000,
+                signal: ctrl.signal,
+              }),
+              new Promise<Awaited<ReturnType<typeof extractFirstPagesText>>>((resolve) => {
+                hardTimer = window.setTimeout(() => {
+                  resolve({
+                    text: '',
+                    isScannedLikely: true,
+                    timedOut: true,
+                    fallbackNotice:
+                      'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم التصنيف تلقائياً من اسم الملف والبدء في الرفع فوراً.',
+                  });
+                }, 10_000);
+              }),
+            ]).finally(() => {
+              if (hardTimer !== undefined) window.clearTimeout(hardTimer);
+            });
+
+            if (firstPages.fallbackNotice) {
+              classificationNotice = firstPages.fallbackNotice;
+            }
+            if (firstPages.text && firstPages.text.trim().length > 0) {
+              extractedText = extractedText.trim()
+                ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
+                : firstPages.text;
+              finalClassified = classifyCurriculumFile({
+                fileName: rawFile.name,
+                extractedText,
+                overrideStage: sSnap.overrideStage,
+                overrideGrade: sSnap.overrideGrade,
+              });
+            }
+          }
+
+          if (ctrlEntry.pauseRequested) throw new UploadPausedError(getLatest().uploadedBytes, rawFile.size, getLatest().driveSessionUri);
+          if (ctrl.signal.aborted) throw new UploadCancelledError();
+
+          const resolvedStage = sSnap.overrideStage || finalClassified.stage;
+          const resolvedGrade = sSnap.overrideGrade || finalClassified.grade;
+          const resolvedSubjectId = autoMode ? finalClassified.subjectId : md.subjectId || finalClassified.subjectId;
           const resolvedSubjectName = autoMode
-            ? classified.subjectName
+            ? finalClassified.subjectName
             : getSubjectById(resolvedSubjectId).name;
-          const resolvedTerm = autoMode ? classified.term : md.term || classified.term;
+          const resolvedTerm = autoMode ? finalClassified.term : md.term || finalClassified.term;
           const resolvedFileType = autoMode
-            ? classified.fileType
-            : normalizeCanonicalFileType(md.fileType || classified.fileType);
-          const resolvedSeries = autoMode ? classified.series : md.series || classified.series;
-          const resolvedYear = md.year || classified.year || '2026/2027';
+            ? finalClassified.fileType
+            : normalizeCanonicalFileType(md.fileType || finalClassified.fileType);
+          const resolvedSeries = autoMode ? finalClassified.series : md.series || finalClassified.series;
+          const resolvedYear = md.year || finalClassified.year || '2026/2027';
           const cleanTitle = (md.title || rawFile.name.replace(/\.[^.]+$/, '')).trim().slice(0, 200);
           const finalText =
             extractedText.trim() ||
@@ -1743,10 +1959,10 @@ export default function App() {
             fileType: resolvedFileType,
             series: resolvedSeries,
             year: resolvedYear,
-            scopeTag: classified.scopeTag,
-            confidence: classified.confidence,
-            needsReview: classified.needsReview,
-            reviewReason: classified.reviewReason,
+            scopeTag: finalClassified.scopeTag,
+            confidence: finalClassified.confidence,
+            needsReview: finalClassified.needsReview,
+            reviewReason: finalClassified.reviewReason,
             contentText: finalText.slice(0, 180000),
           };
 
@@ -1764,96 +1980,124 @@ export default function App() {
         if (ctrlEntry.pauseRequested) throw new UploadPausedError(getLatest().uploadedBytes, rawFile.size, getLatest().driveSessionUri);
         if (ctrl.signal.aborted) throw new UploadCancelledError();
 
-        // STEP 3: Prepare destination folder on Google Drive & run resumable chunked upload
-        let folderId = getLatest().driveFolderId || '';
-        let folderPath = getLatest().driveFolderPath || '';
-        if (!folderId) {
-          patchUploadSession(sessionId, {
-            status: 'uploading',
-            stepLabel: 'بيجهز مجلد Google Drive...',
-          });
-          const folder = await ensureOrganizedLibraryFolder(activeDriveToken, {
-            stage: cls.stage,
-            grade: cls.grade,
-            subjectName: cls.subjectName,
-            term: cls.term,
-            fileType: cls.fileType,
-            needsReview: cls.needsReview,
-          });
-          folderId = folder.folderId;
-          folderPath = folder.folderPath;
-          patchUploadSession(
-            sessionId,
-            {
-              driveFolderId: folderId,
-              driveFolderPath: folderPath,
-              status: 'uploading',
-              stepLabel: getLatest().driveSessionUri
-                ? `بيستأنف الرفع من ${getLatest().percent}%...`
-                : 'بيجهز جلسة رفع Google Drive...',
-            },
-            { syncRemote: true }
-          );
-        } else {
-          patchUploadSession(sessionId, {
-            status: 'uploading',
-            stepLabel: `بيستأنف الرفع من ${getLatest().percent}%...`,
-          });
-        }
+        // STEP 3: Prepare destination folder on Google Drive & run resumable chunked upload (with silent refresh retry on 401)
+        const runDriveUploadWithSilentRefresh = async () => {
+          const executeOnce = async (tokenToUse: string) => {
+            let folderId = getLatest().driveFolderId || '';
+            let folderPath = getLatest().driveFolderPath || '';
+            if (!folderId) {
+              patchUploadSession(sessionId, {
+                status: 'uploading',
+                stepStartedAt: new Date().toISOString(),
+                stepLabel: 'بيجهز مجلد Google Drive...',
+              });
+              const folder = await ensureOrganizedLibraryFolder(tokenToUse, {
+                stage: cls!.stage,
+                grade: cls!.grade,
+                subjectName: cls!.subjectName,
+                term: cls!.term,
+                fileType: cls!.fileType,
+                needsReview: cls!.needsReview,
+              });
+              folderId = folder.folderId;
+              folderPath = folder.folderPath;
+              patchUploadSession(
+                sessionId,
+                {
+                  driveFolderId: folderId,
+                  driveFolderPath: folderPath,
+                  status: 'uploading',
+                  stepStartedAt: new Date().toISOString(),
+                  stepLabel: getLatest().driveSessionUri
+                    ? `بيستأنف الرفع من ${getLatest().percent}%...`
+                    : 'بيجهز جلسة رفع Google Drive...',
+                },
+                { syncRemote: true }
+              );
+            } else {
+              patchUploadSession(sessionId, {
+                status: 'uploading',
+                stepStartedAt: new Date().toISOString(),
+                stepLabel: `بيستأنف الرفع من ${getLatest().percent}%...`,
+              });
+            }
 
-        const uploaded = await uploadFileToDriveFolder(
-          activeDriveToken,
-          rawFile,
-          rawFile.name,
-          folderId,
-          `${cls.title} | ${cls.grade} | ${cls.subjectName} | ${cls.year}`,
-          (pct, sentBytes, totalBytes) => {
-            patchUploadSession(sessionId, {
-              status: 'uploading',
-              percent: pct,
-              uploadedBytes: sentBytes,
-              stepLabel: `بيترفع ${pct}% (${formatBytesArabic(sentBytes)} / ${formatBytesArabic(totalBytes)})`,
-            });
-          },
-          {
-            existingSessionUri: getLatest().driveSessionUri,
-            initialOffset: getLatest().uploadedBytes,
-            signal: ctrl.signal,
-            isPaused: () => ctrlEntry.pauseRequested,
-            onSessionCreated: (uri) => {
-              patchUploadSession(
-                sessionId,
-                { driveSessionUri: uri, uploadedBytes: 0, percent: 0 },
-                { syncRemote: true }
-              );
-            },
-            onChunkCommitted: (sentBytes, totalBytes, pct) => {
-              patchUploadSession(
-                sessionId,
-                {
+            const uploadedRes = await uploadFileToDriveFolder(
+              tokenToUse,
+              rawFile,
+              rawFile.name,
+              folderId,
+              `${cls!.title} | ${cls!.grade} | ${cls!.subjectName} | ${cls!.year}`,
+              (pct, sentBytes, totalBytes) => {
+                patchUploadSession(sessionId, {
                   status: 'uploading',
-                  uploadedBytes: sentBytes,
                   percent: pct,
+                  uploadedBytes: sentBytes,
                   stepLabel: `بيترفع ${pct}% (${formatBytesArabic(sentBytes)} / ${formatBytesArabic(totalBytes)})`,
+                });
+              },
+              {
+                existingSessionUri: getLatest().driveSessionUri,
+                initialOffset: getLatest().uploadedBytes,
+                signal: ctrl.signal,
+                isPaused: () => ctrlEntry.pauseRequested,
+                onSessionCreated: (uri) => {
+                  patchUploadSession(
+                    sessionId,
+                    { driveSessionUri: uri, uploadedBytes: 0, percent: 0 },
+                    { syncRemote: true }
+                  );
                 },
-                { syncRemote: true }
-              );
-            },
-            onWaitingNetwork: (sentBytes, totalBytes) => {
-              const pct = Math.min(99, Math.round((sentBytes / totalBytes) * 100));
-              patchUploadSession(
-                sessionId,
-                {
-                  status: 'uploading',
-                  uploadedBytes: sentBytes,
-                  percent: pct,
-                  stepLabel: `انقطع الإنترنت — محفوظ عند ${pct}% وفي انتظار عودة الشبكة...`,
+                onChunkCommitted: (sentBytes, totalBytes, pct) => {
+                  patchUploadSession(
+                    sessionId,
+                    {
+                      status: 'uploading',
+                      uploadedBytes: sentBytes,
+                      percent: pct,
+                      stepLabel: `بيترفع ${pct}% (${formatBytesArabic(sentBytes)} / ${formatBytesArabic(totalBytes)})`,
+                    },
+                    { syncRemote: true }
+                  );
                 },
-                { syncRemote: true }
+                onWaitingNetwork: (sentBytes, totalBytes) => {
+                  const pct = Math.min(99, Math.round((sentBytes / totalBytes) * 100));
+                  patchUploadSession(
+                    sessionId,
+                    {
+                      status: 'uploading',
+                      uploadedBytes: sentBytes,
+                      percent: pct,
+                      stepLabel: `انقطع الإنترنت — محفوظ عند ${pct}% وفي انتظار عودة الشبكة...`,
+                    },
+                    { syncRemote: true }
+                  );
+                },
+              }
+            );
+            return { uploaded: uploadedRes, folderPath, tokenUsed: tokenToUse };
+          };
+
+          try {
+            return await executeOnce(activeDriveToken!);
+          } catch (err) {
+            if (err instanceof DriveAuthExpiredError && !getStoredDriveSessionMeta()?.manuallyDisconnected) {
+              const silent = await refreshDriveTokenSilently();
+              if (silent.ok && silent.accessToken) {
+                activeDriveToken = silent.accessToken;
+                return await executeOnce(silent.accessToken);
+              }
+              throw new DriveAuthExpiredError(
+                silent.reasonArabic ||
+                  `انتهت صلاحية ربط Google Drive عند ${getLatest().percent}% — اضغطي «تجديد اتصال Drive» ثم «استئناف».`
               );
-            },
+            }
+            throw err;
           }
-        );
+        };
+
+        const { uploaded, folderPath, tokenUsed } = await runDriveUploadWithSilentRefresh();
+        activeDriveToken = tokenUsed;
 
         // STEP 4: Persist final Firestore card (ONLY mark complete AFTER Firestore write commits!)
         patchUploadSession(
@@ -1862,6 +2106,7 @@ export default function App() {
             status: 'saving_card',
             uploadedBytes: rawFile.size,
             percent: 100,
+            stepStartedAt: new Date().toISOString(),
             stepLabel: 'بيحفظ البطاقة والفهرس في Firestore...',
           },
           { syncRemote: true }
@@ -1952,6 +2197,7 @@ export default function App() {
             {
               status: 'needs_review',
               percent: 100,
+              completedAt: new Date().toISOString(),
               stepLabel: `محتاج تأكيد 🟡 (${cls.reviewReason})`,
               errorReason: undefined,
             },
@@ -2040,6 +2286,7 @@ export default function App() {
             {
               status: 'done',
               percent: 100,
+              completedAt: new Date().toISOString(),
               stepLabel: `خلص ✅ (${cls.subjectName} · ${cls.grade} · Drive + البطاقة)`,
               errorReason: undefined,
             },
@@ -2065,6 +2312,7 @@ export default function App() {
             sessionId,
             {
               status: 'cancelled',
+              completedAt: new Date().toISOString(),
               stepLabel: 'تم الإلغاء ⛔',
               errorReason: 'تم إلغاء الرفع بواسطة المعلمة.',
             },
@@ -2091,12 +2339,16 @@ export default function App() {
             },
             { syncRemote: true }
           );
-          void refreshDriveQuota();
+          if (driveSilentErrShownRef.current !== err.message) {
+            driveSilentErrShownRef.current = err.message;
+            setDriveError(err.message);
+          }
         } else {
           patchUploadSession(
             sessionId,
             {
               status: 'failed',
+              completedAt: new Date().toISOString(),
               stepLabel: 'فشل ❌',
               errorReason: String(err?.message || 'حدث خطأ غير متوقع أثناء الرفع.'),
             },
@@ -3046,7 +3298,8 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    clearDriveAccessToken();
+    clearDriveAccessToken(true);
+    driveSilentErrShownRef.current = null;
     setDriveQuota(null);
     setDriveError(null);
     setPendingReviews([]);
@@ -3068,7 +3321,21 @@ export default function App() {
   }, [curriculumFiles, student?.grade]);
 
   return (
-    <div className="min-h-[100dvh] bg-[#081834]" dir="rtl">
+    <div className="min-h-[100dvh] bg-[#081834] flex flex-col" dir="rtl">
+      {isOwner && student && uploadSessions.length > 0 && (
+        <StickyUploadStatusBar
+          sessions={uploadSessions}
+          onPause={handlePauseUploadSession}
+          onResume={handleResumeUploadSession}
+          onCancel={handleCancelUploadSession}
+          onReselectFile={handleReselectUploadSessionFile}
+          onClearFinished={handleClearFinishedUploadSessions}
+          onOpenLibrary={() => {
+            setOfficeTab('library');
+            navigateTo('office');
+          }}
+        />
+      )}
       {screen === 'register' || !student ? (
         <RegistrationScreen
           existingProfile={student}
