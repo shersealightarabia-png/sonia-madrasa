@@ -38,6 +38,14 @@ import {
   SchoolDriveFileItem,
 } from './types';
 import { ParentConsentGate } from './components/Phase2LearningHub';
+import { StudentConsentRow } from './components/OwnerConsentManager';
+import {
+  CURRENT_CONSENT_VERSION,
+  getConsentChangeNotice,
+  isConsentSatisfied,
+  loadLocalConsentRecord,
+  saveLocalConsentRecord,
+} from './lib/consentConfig';
 import {
   appendLocalUtterance,
   clearPhase2LocalData,
@@ -438,6 +446,32 @@ export default function App() {
         const snap = await getDoc(userRef);
         if (snap.exists() && !cancelled) {
           const data = snap.data();
+          const localConsent = loadLocalConsentRecord(null, uid);
+          const remoteRevokedAt =
+            typeof data.consentRevokedAt === 'string' ? data.consentRevokedAt : '';
+          const remoteParentConsent = Boolean(data.parentConsentAccepted);
+          const remoteStudentConsent =
+            data.studentConsentAccepted !== undefined
+              ? Boolean(data.studentConsentAccepted)
+              : remoteParentConsent;
+          const remoteConsentVersion =
+            typeof data.parentConsentVersion === 'string' ? data.parentConsentVersion : '';
+          const remoteConsentAt =
+            typeof data.parentConsentAt === 'string' ? data.parentConsentAt : '';
+
+          const effectiveRevoked = remoteRevokedAt;
+          const effectiveParentConsent = effectiveRevoked
+            ? false
+            : remoteParentConsent || Boolean(localConsent?.parentConsentAccepted && !localConsent.consentRevokedAt);
+          const effectiveStudentConsent = effectiveRevoked
+            ? false
+            : remoteStudentConsent || Boolean(localConsent?.studentConsentAccepted && !localConsent.consentRevokedAt);
+          const effectiveConsentAt = remoteConsentAt || localConsent?.parentConsentAt || '';
+          const effectiveConsentVersion =
+            remoteConsentVersion ||
+            localConsent?.parentConsentVersion ||
+            (effectiveParentConsent ? CURRENT_CONSENT_VERSION : '');
+
           setStudent({
             uid,
             name: data.name || firebaseUser.displayName || 'طالب متميز',
@@ -458,10 +492,40 @@ export default function App() {
             secondStudentStars: Number(data.secondStudentStars) || 0,
             parentEmail: typeof data.parentEmail === 'string' ? data.parentEmail : '',
             parentEmailConfirmed: Boolean(data.parentEmailConfirmed),
+            teacherPersona: data.teacherPersona === 'mister' ? 'mister' : 'sonia',
+            personaLocked: Boolean(data.personaLocked),
+            parentConsentAccepted: effectiveParentConsent,
+            studentConsentAccepted: effectiveStudentConsent,
+            parentConsentAt: effectiveConsentAt,
+            parentConsentVersion: effectiveConsentVersion,
+            consentRevokedAt: effectiveRevoked,
+            dailySessionMinutes:
+              typeof data.dailySessionMinutes === 'number' ? data.dailySessionMinutes : undefined,
             authProvider:
               firebaseUser.providerData[0]?.providerId === 'facebook.com' ? 'facebook' : 'google',
             savedInFirebase: true,
           });
+          if (effectiveRevoked) {
+            saveLocalConsentRecord(null, uid, {
+              uidOrKey: uid,
+              studentConsentAccepted: false,
+              parentConsentAccepted: false,
+              parentConsentAt: effectiveConsentAt,
+              parentConsentVersion: effectiveConsentVersion || CURRENT_CONSENT_VERSION,
+              consentRevokedAt: effectiveRevoked,
+              syncedToFirestore: true,
+            });
+          } else if (effectiveParentConsent && effectiveStudentConsent) {
+            saveLocalConsentRecord(null, uid, {
+              uidOrKey: uid,
+              studentConsentAccepted: true,
+              parentConsentAccepted: true,
+              parentConsentAt: effectiveConsentAt,
+              parentConsentVersion: effectiveConsentVersion || CURRENT_CONSENT_VERSION,
+              consentRevokedAt: '',
+              syncedToFirestore: remoteParentConsent,
+            });
+          }
         } else if (!cancelled) {
           const fresh = defaultProfile(
             firebaseUser.displayName || student?.name || 'طالب الصف الثاني الإعدادي',
@@ -1205,7 +1269,14 @@ export default function App() {
           teacherPersona: merged.teacherPersona || 'sonia',
           personaLocked: Boolean(merged.personaLocked),
           parentConsentAccepted: Boolean(merged.parentConsentAccepted),
+          studentConsentAccepted: Boolean(
+            merged.studentConsentAccepted ?? merged.parentConsentAccepted
+          ),
           ...(merged.parentConsentAt ? { parentConsentAt: merged.parentConsentAt } : {}),
+          ...(merged.parentConsentVersion
+            ? { parentConsentVersion: merged.parentConsentVersion }
+            : {}),
+          consentRevokedAt: merged.consentRevokedAt || '',
           ...(typeof merged.dailySessionMinutes === 'number'
             ? { dailySessionMinutes: Math.max(5, Math.min(120, Math.round(merged.dailySessionMinutes))) }
             : {}),
@@ -1218,6 +1289,145 @@ export default function App() {
       }
     }
   };
+
+  const handleAcceptConsent = useCallback(
+    async (payload: {
+      studentAccepted: boolean;
+      parentAccepted: boolean;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      if (!student) return { ok: false, error: 'لا يوجد حساب طالب نشط حالياً.' };
+      if (!payload.studentAccepted || !payload.parentAccepted) {
+        return { ok: false, error: 'يجب وضع علامة موافقة الطالب وولي الأمر معاً.' };
+      }
+      const nowIso = new Date().toISOString();
+      const uid = firebaseUser?.uid || student.uid || 'local_student';
+
+      // Save locally IMMEDIATELY so the modal never loops even if Firestore is temporarily unavailable
+      saveLocalConsentRecord(student, firebaseUser?.uid, {
+        uidOrKey: uid,
+        studentConsentAccepted: true,
+        parentConsentAccepted: true,
+        parentConsentAt: nowIso,
+        parentConsentVersion: CURRENT_CONSENT_VERSION,
+        consentRevokedAt: '',
+        syncedToFirestore: false,
+      });
+
+      setStudent((prev) =>
+        prev
+          ? {
+              ...prev,
+              studentConsentAccepted: true,
+              parentConsentAccepted: true,
+              parentConsentAt: nowIso,
+              parentConsentVersion: CURRENT_CONSENT_VERSION,
+              consentRevokedAt: '',
+            }
+          : prev
+      );
+
+      if (!firebaseUser) {
+        return { ok: true };
+      }
+
+      try {
+        await updateDoc(doc(db, 'users', firebaseUser.uid), {
+          studentConsentAccepted: true,
+          parentConsentAccepted: true,
+          parentConsentAt: nowIso,
+          parentConsentVersion: CURRENT_CONSENT_VERSION,
+          consentRevokedAt: '',
+          updatedAt: serverTimestamp(),
+        });
+        saveLocalConsentRecord(student, firebaseUser.uid, {
+          uidOrKey: firebaseUser.uid,
+          studentConsentAccepted: true,
+          parentConsentAccepted: true,
+          parentConsentAt: nowIso,
+          parentConsentVersion: CURRENT_CONSENT_VERSION,
+          consentRevokedAt: '',
+          syncedToFirestore: true,
+        });
+        return { ok: true };
+      } catch (err: any) {
+        const msg = String(err?.message || err?.code || 'خطأ غير معروف');
+        return {
+          ok: false,
+          error: `تعذر الحفظ في Firestore (${msg}). تم حفظ الموافقة محلياً على الجهاز ولن تتكرر الشاشة.`,
+        };
+      }
+    },
+    [firebaseUser, student]
+  );
+
+  const handleLoadStudentConsents = useCallback(async (): Promise<StudentConsentRow[]> => {
+    if (!isOwner || !firebaseUser) return [];
+    const snap = await getDocs(query(collection(db, 'users'), limit(100)));
+    const rows: StudentConsentRow[] = [];
+    snap.forEach((d) => {
+      const data = d.data();
+      rows.push({
+        uid: d.id,
+        name: String(data.name || 'طالب'),
+        parentEmail: String(data.parentEmail || ''),
+        studentConsentAccepted: Boolean(
+          data.studentConsentAccepted !== undefined
+            ? data.studentConsentAccepted
+            : data.parentConsentAccepted
+        ),
+        parentConsentAccepted: Boolean(data.parentConsentAccepted),
+        parentConsentAt: String(data.parentConsentAt || ''),
+        parentConsentVersion: String(data.parentConsentVersion || ''),
+        consentRevokedAt: String(data.consentRevokedAt || ''),
+      });
+    });
+    return rows.sort((a, b) => (b.parentConsentAt || '').localeCompare(a.parentConsentAt || ''));
+  }, [firebaseUser, isOwner]);
+
+  const handleRevokeStudentConsent = useCallback(
+    async (targetUid: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!isOwner || !firebaseUser) {
+        return { ok: false, error: 'هذه الصلاحية للمالك فقط.' };
+      }
+      try {
+        const revokedAt = new Date().toISOString();
+        await updateDoc(doc(db, 'users', targetUid), {
+          studentConsentAccepted: false,
+          parentConsentAccepted: false,
+          consentRevokedAt: revokedAt,
+          updatedAt: serverTimestamp(),
+        });
+        if (targetUid === firebaseUser.uid) {
+          saveLocalConsentRecord(student, firebaseUser.uid, {
+            uidOrKey: firebaseUser.uid,
+            studentConsentAccepted: false,
+            parentConsentAccepted: false,
+            parentConsentAt: student?.parentConsentAt || '',
+            parentConsentVersion: student?.parentConsentVersion || CURRENT_CONSENT_VERSION,
+            consentRevokedAt: revokedAt,
+            syncedToFirestore: true,
+          });
+          setStudent((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  studentConsentAccepted: false,
+                  parentConsentAccepted: false,
+                  consentRevokedAt: revokedAt,
+                }
+              : prev
+          );
+        }
+        return { ok: true };
+      } catch (err: any) {
+        return {
+          ok: false,
+          error: `تعذر إلغاء الموافقة (${err?.message || err?.code || 'خطأ'})`,
+        };
+      }
+    },
+    [firebaseUser, isOwner, student]
+  );
 
   // Phase 2 Handlers
   const handleAddMistake = useCallback(
@@ -4150,9 +4360,60 @@ export default function App() {
       indexPauseSetRef.current.delete(file.id);
 
       const patchLocalFile = (patch: Partial<CurriculumFileRecord>) => {
-        setCurriculumFiles((prev) =>
-          prev.map((f) => (f.id === file.id ? { ...f, ...patch } : f))
-        );
+        setCurriculumFiles((prev) => {
+          const updated = prev.map((f) => (f.id === file.id ? { ...f, ...patch } : f));
+          curriculumFilesRef.current = updated;
+          return updated;
+        });
+      };
+
+      const pushIdxNotice = (text: string, kind: 'ready' | 'found' | 'warn') => {
+        setAutoPipeline((prev) => {
+          const next: AutoPipelineState = {
+            ...prev,
+            notices: [
+              { id: `nt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, text, kind, at: new Date().toISOString() },
+              ...prev.notices.filter((n) => n.text !== text),
+            ].slice(0, 6),
+          };
+          savePersistedPipelineState(next);
+          return next;
+        });
+      };
+
+      const pushIdxFailure = (id: string, title: string, reason: string) => {
+        setAutoPipeline((prev) => {
+          const next: AutoPipelineState = {
+            ...prev,
+            failedItems: [
+              { id, title, reason: reason.slice(0, 260), at: new Date().toISOString() },
+              ...prev.failedItems.filter((f) => f.id !== id),
+            ].slice(0, 25),
+          };
+          savePersistedPipelineState(next);
+          return next;
+        });
+      };
+
+      const mapIndexStageLabel = (stage?: string): string => {
+        switch (stage) {
+          case 'drive_download':
+            return 'تنزيل الملف من Drive';
+          case 'pdf_parse':
+            return 'قراءة PDF على الخادم';
+          case 'ocr':
+            return 'OCR عبر Gemini';
+          case 'gemini_quota':
+            return 'حد Gemini';
+          case 'timeout':
+            return 'مهلة الخادم (60 ث)';
+          case 'network':
+            return 'اتصال الخادم';
+          case 'firestore':
+            return 'حفظ في Firestore';
+          default:
+            return 'قراءة الصفحة (Drive/PDF/OCR)';
+        }
       };
 
       try {
@@ -4255,6 +4516,51 @@ export default function App() {
         let lastUnitTitle = '';
         const lessonsSet = new Set<string>(file.indexLessons || []);
 
+        const bookStartAt = Date.now();
+        let pagesDoneInRun = 0;
+        let lastProgressAt = Date.now();
+        const pageRetries = new Map<number, number>();
+        let skippedPagesInBook = 0;
+
+        const emitLiveProgress = (opts: {
+          page: number;
+          stageLabel: string;
+          stalled?: boolean;
+          retryCount?: number;
+          errorReason?: string;
+        }) => {
+          const elapsedMin = Math.max(0.05, (Date.now() - bookStartAt) / 60_000);
+          const pagesPerMin = pagesDoneInRun > 0 ? pagesDoneInRun / elapsedMin : 0;
+          setIndexingBooks((prev) => ({
+            ...prev,
+            [file.id]: `${opts.stalled ? 'علقة: ' : ''}ص ${opts.page}${
+              totalPages > 0 ? ` من ${totalPages}` : ''
+            } (${opts.stageLabel})`,
+          }));
+          setAutoPipeline((prev) => ({
+            ...prev,
+            detail: `${file.title} — ص ${opts.page}${
+              totalPages > 0 ? ` من ${totalPages}` : ''
+            } (${opts.stageLabel})`,
+            activeIndexProgress: {
+              fileId: file.id,
+              title: file.title,
+              currentPage: opts.page,
+              totalPages,
+              stageLabel: opts.stageLabel,
+              lastProgressAt,
+              pagesPerMin,
+              stalled: Boolean(opts.stalled),
+              retryCount: opts.retryCount || 0,
+              errorReason: opts.errorReason || '',
+            },
+          }));
+        };
+
+        if (nextPage > 1) {
+          pushIdxNotice(`تم استئناف فهرسة «${file.title}» تلقائياً من صفحة ${nextPage}`, 'found');
+        }
+
         patchLocalFile({ indexStatus: 'indexing', indexError: '' });
         await updateDoc(doc(db, 'curriculum_files', file.id), {
           indexStatus: 'indexing',
@@ -4280,11 +4586,14 @@ export default function App() {
             break;
           }
 
-          setIndexingBooks((prev) => ({
-            ...prev,
-            [file.id]: `جاري الفهرسة: ص ${nextPage}${totalPages > 0 ? ` من ${totalPages}` : ''}...`,
-          }));
+          const currentRetry = pageRetries.get(nextPage) || 0;
+          emitLiveProgress({
+            page: nextPage,
+            stageLabel: currentRetry > 0 ? 'إعادة محاولة قراءة الصفحة' : 'قراءة الصفحة (Drive/PDF/OCR)',
+            retryCount: currentRetry,
+          });
 
+          // 60-second client stall watchdog around single-page request
           const resp = await requestIndexBookBatch({
             idToken,
             driveAccessToken: driveToken,
@@ -4293,32 +4602,83 @@ export default function App() {
             title: file.title,
             subjectId: file.subjectId,
             startPage: nextPage,
-            batchSize: 2,
+            batchSize: 1,
             lastLessonTitle,
             lastUnitTitle,
+            timeoutMs: 55_000,
           });
 
           if (!resp || (!resp.ok && !resp.pages?.length)) {
             const reached = Math.max(0, nextPage - 1);
             const lessonsArr = Array.from(lessonsSet).slice(0, 160);
-            const errMsg = (
-              resp?.error || 'توقفت الفهرسة مؤقتاً — اضغطي استكمال للمتابعة.'
-            ).slice(0, 480);
-            const st = resp?.quotaExhausted || resp?.authExpired ? 'paused' : 'error';
+            const stageLabel = mapIndexStageLabel(resp?.stage);
+            const rawErr = (
+              resp?.error || 'توقفت الفهرسة عند هذه الصفحة بدون رد واضح من الخادم.'
+            ).slice(0, 360);
+            const fullErr = `${stageLabel}: ${rawErr}`;
+
+            // Quota or Drive auth expiry: pause immediately without skipping
+            if (resp?.quotaExhausted || resp?.authExpired) {
+              patchLocalFile({
+                indexStatus: 'paused',
+                indexedPagesCount: reached,
+                totalPagesCount: totalPages,
+                indexLessons: lessonsArr,
+                indexError: fullErr,
+              });
+              await updateDoc(doc(db, 'curriculum_files', file.id), {
+                indexStatus: 'paused',
+                indexedPagesCount: reached,
+                totalPagesCount: totalPages,
+                indexLessons: lessonsArr,
+                indexError: fullErr,
+              }).catch(() => {});
+              pushIdxFailure(file.id, file.title, fullErr);
+              break;
+            }
+
+            // Retry SAME page once on stall/timeout/transient failure
+            if (currentRetry < 1) {
+              pageRetries.set(nextPage, currentRetry + 1);
+              emitLiveProgress({
+                page: nextPage,
+                stageLabel,
+                stalled: true,
+                retryCount: currentRetry + 1,
+                errorReason: fullErr,
+              });
+              pushIdxNotice(`علقة في «${file.title}» ص ${nextPage} (${stageLabel}) — إعادة محاولة واحدة`, 'warn');
+              await new Promise((r) => window.setTimeout(r, 1500));
+              continue;
+            }
+
+            // Retry also failed: record Arabic reason and skip page (or book if unknown total / too many skips)
+            pushIdxFailure(`${file.id}_p${nextPage}`, `${file.title} (ص ${nextPage})`, fullErr);
+            skippedPagesInBook += 1;
+            const canSkipPage =
+              totalPages > 0 && nextPage < totalPages && skippedPagesInBook <= 5;
+            if (canSkipPage) {
+              pushIdxNotice(`تم تخطي ص ${nextPage} في «${file.title}» والانتقال للصفحة التالية`, 'warn');
+              nextPage += 1;
+              lastProgressAt = Date.now();
+              continue;
+            }
+
             patchLocalFile({
-              indexStatus: st,
+              indexStatus: 'error',
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
-              indexError: errMsg,
+              indexError: fullErr,
             });
             await updateDoc(doc(db, 'curriculum_files', file.id), {
-              indexStatus: st,
+              indexStatus: 'error',
               indexedPagesCount: reached,
               totalPagesCount: totalPages,
               indexLessons: lessonsArr,
-              indexError: errMsg,
+              indexError: fullErr,
             }).catch(() => {});
+            pushIdxFailure(file.id, file.title, fullErr);
             break;
           }
 
@@ -4328,6 +4688,8 @@ export default function App() {
           if (resp.lastLessonTitle) lastLessonTitle = resp.lastLessonTitle;
           if (resp.lastUnitTitle) lastUnitTitle = resp.lastUnitTitle;
 
+          emitLiveProgress({ page: nextPage, stageLabel: 'حفظ في Firestore' });
+          let firestoreSaveError: string | null = null;
           for (const p of resp.pages || []) {
             const pageNum = Math.max(1, Math.min(5000, Math.round(p.filePageNumber)));
             const safeQuestions = (p.questions || []).slice(0, 30).map((q) => ({
@@ -4342,21 +4704,58 @@ export default function App() {
             if (!p.isCoverOrToc && safeLesson && safeLesson !== 'unknown') {
               lessonsSet.add(safeLesson);
             }
-            await setDoc(doc(db, 'curriculum_files', file.id, 'pages', `p_${pageNum}`), {
-              fileId: file.id,
-              filePageNumber: pageNum,
-              printedPageNumber: String(p.printedPageNumber || 'unknown').slice(0, 24),
-              unitTitle: String(p.unitTitle || '').slice(0, 180),
-              lessonTitle: safeLesson,
-              isCoverOrToc: Boolean(p.isCoverOrToc),
-              bodyText: String(p.bodyText || '').slice(0, 12000),
-              summaryPoints: (p.summaryPoints || [])
-                .slice(0, 20)
-                .map((s) => String(s).slice(0, 320)),
-              questions: safeQuestions,
-              ownerId: firebaseUser.uid,
-              updatedAt: serverTimestamp(),
+            if (p.pageError) {
+              pushIdxFailure(
+                `${file.id}_p${pageNum}`,
+                `${file.title} (ص ${pageNum})`,
+                `OCR/قراءة: ${p.pageError}`
+              );
+            }
+            try {
+              await setDoc(doc(db, 'curriculum_files', file.id, 'pages', `p_${pageNum}`), {
+                fileId: file.id,
+                filePageNumber: pageNum,
+                printedPageNumber: String(p.printedPageNumber || 'unknown').slice(0, 24),
+                unitTitle: String(p.unitTitle || '').slice(0, 180),
+                lessonTitle: safeLesson,
+                isCoverOrToc: Boolean(p.isCoverOrToc),
+                bodyText: String(p.bodyText || '').slice(0, 12000),
+                summaryPoints: (p.summaryPoints || [])
+                  .slice(0, 20)
+                  .map((s) => String(s).slice(0, 320)),
+                questions: safeQuestions,
+                ownerId: firebaseUser.uid,
+                updatedAt: serverTimestamp(),
+              });
+              pagesDoneInRun += 1;
+              lastProgressAt = Date.now();
+            } catch (saveErr: any) {
+              firestoreSaveError = `حفظ في Firestore: ${String(
+                saveErr?.message || saveErr?.code || 'تعذر حفظ الصفحة'
+              )}`;
+              break;
+            }
+          }
+
+          if (firestoreSaveError) {
+            const reached = Math.max(0, nextPage - 1);
+            const lessonsArr = Array.from(lessonsSet).slice(0, 160);
+            patchLocalFile({
+              indexStatus: 'error',
+              indexedPagesCount: reached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+              indexError: firestoreSaveError,
             });
+            await updateDoc(doc(db, 'curriculum_files', file.id), {
+              indexStatus: 'error',
+              indexedPagesCount: reached,
+              totalPagesCount: totalPages,
+              indexLessons: lessonsArr,
+              indexError: firestoreSaveError,
+            }).catch(() => {});
+            pushIdxFailure(file.id, file.title, firestoreSaveError);
+            break;
           }
 
           const newReached = Math.max(
@@ -4366,12 +4765,15 @@ export default function App() {
           const lessonsArr = Array.from(lessonsSet).slice(0, 160);
 
           if (resp.quotaExhausted || resp.authExpired) {
-            const errMsg = (
+            const stageLabel = mapIndexStageLabel(
+              resp.quotaExhausted ? 'gemini_quota' : 'drive_download'
+            );
+            const errMsg = `${stageLabel}: ${(
               resp.error ||
               (resp.quotaExhausted
                 ? 'تم الوصول لحد الحصة مؤقتاً — استكملي غداً من حيث وقفنا.'
                 : 'انتهت جلسة Drive — أعيدي ربط Drive واستكملي.')
-            ).slice(0, 480);
+            ).slice(0, 420)}`;
             patchLocalFile({
               indexStatus: 'paused',
               indexedPagesCount: newReached,
@@ -4386,6 +4788,7 @@ export default function App() {
               indexLessons: lessonsArr,
               indexError: errMsg,
             }).catch(() => {});
+            pushIdxFailure(file.id, file.title, errMsg);
             break;
           }
 
@@ -4424,15 +4827,17 @@ export default function App() {
             indexLessons: lessonsArr,
           }).catch(() => {});
 
-          nextPage = typeof resp.nextPage === 'number' ? resp.nextPage : nextPage + 2;
+          nextPage = typeof resp.nextPage === 'number' ? resp.nextPage : nextPage + 1;
+          emitLiveProgress({ page: nextPage, stageLabel: 'تم حفظ الصفحة السابقة' });
         }
       } catch (err: any) {
-        const errMsg = String(err?.message || 'حدث خطأ أثناء فهرسة الكتاب.').slice(0, 480);
+        const errMsg = `خطأ فهرسة: ${String(err?.message || 'حدث خطأ أثناء فهرسة الكتاب.').slice(0, 440)}`;
         patchLocalFile({ indexStatus: 'error', indexError: errMsg });
         await updateDoc(doc(db, 'curriculum_files', file.id), {
           indexStatus: 'error',
           indexError: errMsg,
         }).catch(() => {});
+        pushIdxFailure(file.id, file.title, errMsg);
       } finally {
         indexRunningRef.current.delete(file.id);
         indexPauseSetRef.current.delete(file.id);
@@ -4441,6 +4846,11 @@ export default function App() {
           delete next[file.id];
           return next;
         });
+        setAutoPipeline((prev) => ({
+          ...prev,
+          activeIndexProgress:
+            prev.activeIndexProgress?.fileId === file.id ? null : prev.activeIndexProgress,
+        }));
       }
     },
     [firebaseUser, isOwner]
@@ -4821,28 +5231,43 @@ export default function App() {
           priorityBookIdRef.current
         );
         if (queue.length > 0 && schoolDriveVerified) {
-          const target = queue[0];
           priorityBookIdRef.current = undefined;
-          updatePipeline({
-            stepIndex: 5,
-            stepLabel: 'فهرسة صفحة صفحة بالأولوية',
-            detail: `جاري فهرسة «${target.title}» (${queue.length} كتاب في انتظار الفهرسة)...`,
-            progressPercent: 74,
-          });
-          try {
-            await handleIndexBook(target);
-            const after = curriculumFilesRef.current.find((f) => f.id === target.id);
-            if (after?.indexStatus === 'ready') {
-              pushPipelineNotice(`كتاب «${target.title}» بقى جاهز لسونيا بالكامل ✓`, 'ready');
-            } else if (after?.indexStatus === 'error') {
+          const batchTargets = queue.slice(0, 3);
+          for (let i = 0; i < batchTargets.length; i++) {
+            const target = batchTargets[i];
+            const startPageHint =
+              target.indexStatus === 'ready' ? 1 : Math.max(1, (target.indexedPagesCount || 0) + 1);
+            updatePipeline({
+              stepIndex: 5,
+              stepLabel: 'فهرسة صفحة صفحة بالأولوية',
+              detail: `${target.title} — ص ${startPageHint}${
+                target.totalPagesCount ? ` من ${target.totalPagesCount}` : ''
+              } (متبقي ${Math.max(0, queue.length - i - 1)} كتاب)`,
+              progressPercent: Math.min(84, 70 + i * 5),
+            });
+            try {
+              await handleIndexBook(target);
+              const after = curriculumFilesRef.current.find((f) => f.id === target.id);
+              if (after?.indexStatus === 'ready') {
+                pushPipelineNotice(`كتاب «${target.title}» بقى جاهز لسونيا بالكامل ✓`, 'ready');
+              } else if (after?.indexStatus === 'error') {
+                autoPipelineSkippedIdsRef.current.add(target.id);
+                pushPipelineFailure(target.id, target.title, after.indexError || 'فشلت الفهرسة');
+                pushPipelineNotice(`تم تخطي «${target.title}» مؤقتاً والانتقال للكتاب التالي`, 'warn');
+              } else if (after?.indexStatus === 'paused') {
+                autoPipelineSkippedIdsRef.current.add(target.id);
+                // If quota/auth stopped indexing, break the queue immediately
+                if (
+                  after.indexError?.includes('حد Gemini') ||
+                  after.indexError?.includes('انتهت جلسة')
+                ) {
+                  break;
+                }
+              }
+            } catch (e: any) {
               autoPipelineSkippedIdsRef.current.add(target.id);
-              pushPipelineFailure(target.id, target.title, after.indexError || 'فشلت الفهرسة');
-            } else if (after?.indexStatus === 'paused') {
-              autoPipelineSkippedIdsRef.current.add(target.id);
+              pushPipelineFailure(target.id, target.title, e?.message || 'تعذرت فهرسة الكتاب');
             }
-          } catch (e: any) {
-            autoPipelineSkippedIdsRef.current.add(target.id);
-            pushPipelineFailure(target.id, target.title, e?.message || 'تعذرت فهرسة الكتاب');
           }
         }
 
@@ -5201,6 +5626,8 @@ export default function App() {
               void runAutoLibraryPipeline('تحديث يدوي');
             }}
             onDismissPipelineNotice={dismissPipelineNotice}
+            onLoadStudentConsents={handleLoadStudentConsents}
+            onRevokeStudentConsent={handleRevokeStudentConsent}
           />
           <BottomDock
             active={officeTab === 'exam' ? 'exam' : 'reports'}
@@ -5264,17 +5691,14 @@ export default function App() {
         </div>
       )}
 
-      {/* Phase 2: Mandatory Guardian Consent Gate before student starts */}
-      {student && !student.parentConsentAccepted && screen !== 'register' && (
+      {/* Phase 2: One-time Student & Parent Consent Gate (persisted in Firestore + localStorage) */}
+      {student && !isConsentSatisfied(student, firebaseUser?.uid) && screen !== 'register' && (
         <ParentConsentGate
           studentName={student.name}
           parentEmail={student.parentEmail}
-          onAccept={() =>
-            handleUpdateProfile({
-              parentConsentAccepted: true,
-              parentConsentAt: new Date().toISOString(),
-            })
-          }
+          consentVersion={CURRENT_CONSENT_VERSION}
+          changeNote={getConsentChangeNotice(student, firebaseUser?.uid)}
+          onAccept={handleAcceptConsent}
         />
       )}
     </div>

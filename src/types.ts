@@ -68,7 +68,10 @@ export interface StudentProfile {
   teacherPersona?: TeacherPersonaId;
   personaLocked?: boolean;
   parentConsentAccepted?: boolean;
+  studentConsentAccepted?: boolean;
   parentConsentAt?: string;
+  parentConsentVersion?: string;
+  consentRevokedAt?: string;
   dailySessionMinutes?: number;
   authProvider?: 'google' | 'facebook' | 'local';
   savedInFirebase?: boolean;
@@ -801,6 +804,19 @@ export interface AutoPipelineNotice {
   at: string;
 }
 
+export interface BookIndexLiveProgress {
+  fileId: string;
+  title: string;
+  currentPage: number;
+  totalPages: number;
+  stageLabel: string;
+  lastProgressAt: number;
+  pagesPerMin: number;
+  stalled: boolean;
+  retryCount: number;
+  errorReason?: string;
+}
+
 export interface AutoPipelineState {
   running: boolean;
   stepIndex: number;
@@ -813,4 +829,5 @@ export interface AutoPipelineState {
   lastRunAt: string;
   lastReportSummary: string;
   priorityBookId?: string;
+  activeIndexProgress?: BookIndexLiveProgress | null;
 }

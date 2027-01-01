@@ -399,6 +399,7 @@ export async function requestIndexBookBatch(params: {
   batchSize?: number;
   lastLessonTitle?: string;
   lastUnitTitle?: string;
+  timeoutMs?: number;
   baseUrl?: string;
 }): Promise<{
   ok: boolean;
@@ -419,16 +420,22 @@ export async function requestIndexBookBatch(params: {
       answerHint: string;
       difficulty: 'easy' | 'medium' | 'hard';
     }>;
+    pageError?: string;
   }>;
   nextPage?: number;
   done?: boolean;
   quotaExhausted?: boolean;
   authExpired?: boolean;
+  timedOut?: boolean;
+  stage?: 'drive_download' | 'pdf_parse' | 'ocr' | 'gemini_quota' | 'timeout' | 'done' | 'network';
+  durationMs?: number;
   lastLessonTitle?: string;
   lastUnitTitle?: string;
   error?: string;
 } | null> {
   const baseUrl = params.baseUrl || resolveBackendBaseUrl();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), params.timeoutMs ?? 55_000);
   try {
     const res = await fetch(`${baseUrl}/api/owner/index-book-batch`, {
       method: 'POST',
@@ -444,16 +451,33 @@ export async function requestIndexBookBatch(params: {
         title: params.title,
         subjectId: params.subjectId,
         startPage: params.startPage,
-        batchSize: params.batchSize ?? 2,
+        batchSize: params.batchSize ?? 1,
         lastLessonTitle: params.lastLessonTitle || '',
         lastUnitTitle: params.lastUnitTitle || '',
       }),
+      signal: controller.signal,
     });
     const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (!ct.includes('application/json')) return null;
+    if (!ct.includes('application/json')) {
+      return {
+        ok: false,
+        stage: 'network',
+        error: `الخادم لم يرد ببيانات صالحة (HTTP ${res.status}) — ربما يُعاد تشغيل Railway الآن.`,
+      };
+    }
     return await res.json();
   } catch (e: any) {
-    return { ok: false, error: e?.message || 'تعذر الاتصال بالخادم أثناء الفهرسة.' };
+    const isAbort = e?.name === 'AbortError';
+    return {
+      ok: false,
+      timedOut: isAbort,
+      stage: isAbort ? 'timeout' : 'network',
+      error: isAbort
+        ? 'انتهت مهلة انتظار الخادم للصفحة (55 ثانية) — قد يكون الخادم نائماً أو الملف كبير جداً.'
+        : e?.message || 'تعذر الاتصال بالخادم أثناء الفهرسة.',
+    };
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 

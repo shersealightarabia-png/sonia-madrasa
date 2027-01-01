@@ -1774,7 +1774,7 @@ app.post('/api/owner/index-book-batch', requireOwnerAuth, async (req, res) => {
   const subjectId = String(req.body?.subjectId || 'arabic');
   const subjectName = ALLOWED_SUBJECTS[subjectId] || 'اللغة العربية';
   const startPage = Math.max(1, Number(req.body?.startPage) || 1);
-  const batchSize = Math.max(1, Math.min(3, Number(req.body?.batchSize) || 2));
+  const batchSize = Math.max(1, Math.min(2, Number(req.body?.batchSize) || 1));
   const lastLessonTitle = String(req.body?.lastLessonTitle || '').slice(0, 180);
   const lastUnitTitle = String(req.body?.lastUnitTitle || '').slice(0, 160);
 

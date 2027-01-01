@@ -36,10 +36,11 @@ service cloud.firestore {
           'totalStars', 'totalPoints', 'earnedBadges', 'completedQuizzesCount',
           'completedLessonsCount', 'secondStudentName',
           'secondStudentStars', 'parentEmail', 'parentEmailConfirmed',
-          'teacherPersona', 'personaLocked', 'parentConsentAccepted', 'parentConsentAt', 'dailySessionMinutes',
+          'teacherPersona', 'personaLocked', 'parentConsentAccepted', 'studentConsentAccepted',
+          'parentConsentAt', 'parentConsentVersion', 'consentRevokedAt', 'dailySessionMinutes',
           'updatedAt', 'createdAt'
         ])
-        && data.uid is string && data.uid == request.auth.uid
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.grade == 'الصف الثاني الإعدادي'
         && data.educationType == 'حكومي عربي'
@@ -61,7 +62,10 @@ service cloud.firestore {
         && (!('teacherPersona' in data) || data.teacherPersona in ['sonia', 'mister'])
         && (!('personaLocked' in data) || data.personaLocked is bool)
         && (!('parentConsentAccepted' in data) || data.parentConsentAccepted is bool)
+        && (!('studentConsentAccepted' in data) || data.studentConsentAccepted is bool)
         && (!('parentConsentAt' in data) || (data.parentConsentAt is string && data.parentConsentAt.size() <= 60))
+        && (!('parentConsentVersion' in data) || (data.parentConsentVersion is string && data.parentConsentVersion.size() <= 24))
+        && (!('consentRevokedAt' in data) || (data.consentRevokedAt is string && data.consentRevokedAt.size() <= 60))
         && (!('dailySessionMinutes' in data) || (data.dailySessionMinutes is int && data.dailySessionMinutes >= 5 && data.dailySessionMinutes <= 120))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -474,8 +478,10 @@ service cloud.firestore {
     // Student Profile & Private Subcollections
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isValidId(userId) && isOwner(userId)
         && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId) && (isOwner(userId) || isAdmin())
@@ -489,7 +495,8 @@ service cloud.firestore {
           'earnedBadges', 'completedQuizzesCount', 'completedLessonsCount',
           'secondStudentName', 'secondStudentStars',
           'parentEmail', 'parentEmailConfirmed',
-          'teacherPersona', 'personaLocked', 'parentConsentAccepted', 'parentConsentAt', 'dailySessionMinutes',
+          'teacherPersona', 'personaLocked', 'parentConsentAccepted', 'studentConsentAccepted',
+          'parentConsentAt', 'parentConsentVersion', 'consentRevokedAt', 'dailySessionMinutes',
           'updatedAt'
         ]);
       allow delete: if false;

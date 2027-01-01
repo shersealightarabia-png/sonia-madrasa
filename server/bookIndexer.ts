@@ -7,7 +7,24 @@ import type { GoogleGenAI } from '@google/genai';
 const CACHE_DIR = path.join(os.tmpdir(), 'sonia_book_index_cache');
 const MAX_PDF_BYTES = 260 * 1024 * 1024; // 260 MB guard
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const PAGE_OCR_TIMEOUT_MS = 28_000;
+const DRIVE_DOWNLOAD_TIMEOUT_MS = 35_000; // 35s max per Drive fetch
+const PAGE_OCR_TIMEOUT_MS = 25_000; // 25s max per single-page OCR
+
+// Keep 1 parsed PDFDocument in memory briefly so 1-page batches stay fast without re-parsing 100MB every request
+let cachedParsedDoc: {
+  fileId: string;
+  doc: PDFDocument;
+  totalPages: number;
+  loadedAt: number;
+} | null = null;
+
+export type BookIndexStage =
+  | 'drive_download'
+  | 'pdf_parse'
+  | 'ocr'
+  | 'gemini_quota'
+  | 'timeout'
+  | 'done';
 
 export interface ExtractedBookPageQuestion {
   number: string;
@@ -27,6 +44,7 @@ export interface ExtractedBookPage {
   bodyText: string;
   summaryPoints: string[];
   questions: ExtractedBookPageQuestion[];
+  pageError?: string;
 }
 
 function ensureCacheDir(): void {
@@ -58,6 +76,9 @@ export function cleanupExpiredBookCaches(): void {
         fs.unlinkSync(full);
       }
     }
+    if (cachedParsedDoc && now - cachedParsedDoc.loadedAt > 10 * 60 * 1000) {
+      cachedParsedDoc = null;
+    }
   } catch {
     // Non-fatal cleanup
   }
@@ -65,6 +86,9 @@ export function cleanupExpiredBookCaches(): void {
 
 export function removeBookCache(fileId: string): void {
   try {
+    if (cachedParsedDoc?.fileId === fileId) {
+      cachedParsedDoc = null;
+    }
     const p = getCachePath(fileId);
     if (fs.existsSync(p)) fs.unlinkSync(p);
   } catch {
@@ -89,39 +113,72 @@ async function downloadDrivePdfToCache(
     }
   }
 
-  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(safeDriveId)}?alt=media`;
-  const resp = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${driveAccessToken}`,
-    },
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DRIVE_DOWNLOAD_TIMEOUT_MS);
 
-  if (!resp.ok) {
-    if (resp.status === 401 || resp.status === 403) {
-      throw new Error('DRIVE_AUTH_EXPIRED');
+  try {
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(safeDriveId)}?alt=media`;
+    const resp = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${driveAccessToken}`,
+      },
+      signal: controller.signal,
+    });
+
+    if (!resp.ok) {
+      if (resp.status === 401 || resp.status === 403) {
+        throw new Error('DRIVE_AUTH_EXPIRED');
+      }
+      throw new Error(`DRIVE_DOWNLOAD_HTTP_${resp.status}`);
     }
-    throw new Error(`DRIVE_DOWNLOAD_HTTP_${resp.status}`);
+
+    const contentLength = Number(resp.headers.get('content-length') || 0);
+    if (contentLength > MAX_PDF_BYTES) {
+      throw new Error('PDF_TOO_LARGE');
+    }
+
+    const arrBuf = await resp.arrayBuffer();
+    if (arrBuf.byteLength > MAX_PDF_BYTES) {
+      throw new Error('PDF_TOO_LARGE');
+    }
+    const buf = Buffer.from(arrBuf);
+    const magic = buf.subarray(0, 5).toString('ascii');
+    if (magic !== '%PDF-') {
+      throw new Error('INVALID_PDF_MAGIC');
+    }
+
+    const tmpPath = `${cachePath}.tmp_${Date.now()}`;
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, cachePath);
+    return cachePath;
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('DRIVE_DOWNLOAD_TIMEOUT');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function loadCachedPdfDoc(fileId: string, cachePath: string): Promise<PDFDocument> {
+  if (
+    cachedParsedDoc &&
+    cachedParsedDoc.fileId === fileId &&
+    Date.now() - cachedParsedDoc.loadedAt < 10 * 60 * 1000
+  ) {
+    return cachedParsedDoc.doc;
   }
 
-  const contentLength = Number(resp.headers.get('content-length') || 0);
-  if (contentLength > MAX_PDF_BYTES) {
-    throw new Error('PDF_TOO_LARGE');
-  }
-
-  const arrBuf = await resp.arrayBuffer();
-  if (arrBuf.byteLength > MAX_PDF_BYTES) {
-    throw new Error('PDF_TOO_LARGE');
-  }
-  const buf = Buffer.from(arrBuf);
-  const magic = buf.subarray(0, 5).toString('ascii');
-  if (magic !== '%PDF-') {
-    throw new Error('INVALID_PDF_MAGIC');
-  }
-
-  const tmpPath = `${cachePath}.tmp_${Date.now()}`;
-  fs.writeFileSync(tmpPath, buf);
-  fs.renameSync(tmpPath, cachePath);
-  return cachePath;
+  const fullBytes = fs.readFileSync(cachePath);
+  const srcDoc = await PDFDocument.load(fullBytes, { ignoreEncryption: true });
+  cachedParsedDoc = {
+    fileId,
+    doc: srcDoc,
+    totalPages: srcDoc.getPageCount(),
+    loadedAt: Date.now(),
+  };
+  return srcDoc;
 }
 
 const PAGE_EXTRACT_SCHEMA = {
@@ -243,17 +300,26 @@ async function extractSinglePageWithGemini(params: {
     const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
 
     const questions: ExtractedBookPageQuestion[] = Array.isArray(parsed?.questions)
-      ? parsed.questions.slice(0, 25).map((q: any, idx: number) => ({
-          number: String(q?.number || idx + 1).slice(0, 24),
-          text: String(q?.text || '').slice(0, 500),
-          options: Array.isArray(q?.options) ? q.options.slice(0, 6).map((o: any) => String(o).slice(0, 200)) : [],
-          answerHint: String(q?.answerHint || '').slice(0, 300),
-          difficulty: q?.difficulty === 'easy' || q?.difficulty === 'hard' ? q.difficulty : 'medium',
-        })).filter((q: ExtractedBookPageQuestion) => q.text.trim().length > 2)
+      ? parsed.questions
+          .slice(0, 25)
+          .map((q: any, idx: number) => ({
+            number: String(q?.number || idx + 1).slice(0, 24),
+            text: String(q?.text || '').slice(0, 500),
+            options: Array.isArray(q?.options)
+              ? q.options.slice(0, 6).map((o: any) => String(o).slice(0, 200))
+              : [],
+            answerHint: String(q?.answerHint || '').slice(0, 300),
+            difficulty:
+              q?.difficulty === 'easy' || q?.difficulty === 'hard' ? q.difficulty : 'medium',
+          }))
+          .filter((q: ExtractedBookPageQuestion) => q.text.trim().length > 2)
       : [];
 
     const summaryPoints: string[] = Array.isArray(parsed?.summaryPoints)
-      ? parsed.summaryPoints.slice(0, 10).map((s: any) => String(s).trim().slice(0, 260)).filter(Boolean)
+      ? parsed.summaryPoints
+          .slice(0, 10)
+          .map((s: any) => String(s).trim().slice(0, 260))
+          .filter(Boolean)
       : [];
 
     const lessonRaw = String(parsed?.lessonTitle || '').trim();
@@ -301,31 +367,85 @@ export async function indexBookBatchFromDrive(params: {
   nextPage: number;
   done: boolean;
   quotaExhausted?: boolean;
+  authExpired?: boolean;
+  stage: BookIndexStage;
+  durationMs: number;
   lastLessonTitle: string;
   lastUnitTitle: string;
   error?: string;
 }> {
-  const cachePath = await downloadDrivePdfToCache(
-    params.fileId,
-    params.driveFileId,
-    params.driveAccessToken
-  );
-  const fullBytes = fs.readFileSync(cachePath);
-  const srcDoc = await PDFDocument.load(fullBytes, { ignoreEncryption: true });
-  const totalPages = srcDoc.getPageCount();
+  const startedAt = Date.now();
+  let cachePath = '';
+  try {
+    cachePath = await downloadDrivePdfToCache(
+      params.fileId,
+      params.driveFileId,
+      params.driveAccessToken
+    );
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    const isAuth = msg === 'DRIVE_AUTH_EXPIRED';
+    const isTimeout = msg === 'DRIVE_DOWNLOAD_TIMEOUT';
+    return {
+      ok: false,
+      totalPages: 0,
+      pages: [],
+      nextPage: params.startPage || 1,
+      done: false,
+      authExpired: isAuth,
+      stage: isTimeout ? 'timeout' : 'drive_download',
+      durationMs: Date.now() - startedAt,
+      lastLessonTitle: params.lastLessonTitle || '',
+      lastUnitTitle: params.lastUnitTitle || '',
+      error: isAuth
+        ? 'انتهت جلسة Google Drive — أعيدي ربط Drive المدرسة للاستكمال.'
+        : isTimeout
+          ? 'تأخر تنزيل الملف من Google Drive أكثر من 35 ثانية (مهلة خادم).'
+          : msg === 'PDF_TOO_LARGE'
+            ? 'حجم الكتاب أكبر من الحد المسموح للفهرسة على الخادم (260 MB).'
+            : msg === 'INVALID_PDF_MAGIC'
+              ? 'الملف المحمّل من Drive ليس ملف PDF صالحاً (%PDF-).'
+              : `فشل تنزيل الملف من Drive (${msg || 'خطأ غير معروف'}).`,
+    };
+  }
 
+  let srcDoc: PDFDocument;
+  try {
+    srcDoc = await loadCachedPdfDoc(params.fileId, cachePath);
+  } catch (err: any) {
+    removeBookCache(params.fileId);
+    return {
+      ok: false,
+      totalPages: 0,
+      pages: [],
+      nextPage: params.startPage || 1,
+      done: false,
+      stage: 'pdf_parse',
+      durationMs: Date.now() - startedAt,
+      lastLessonTitle: params.lastLessonTitle || '',
+      lastUnitTitle: params.lastUnitTitle || '',
+      error: `فشل قراءة بنية PDF على الخادم: ${String(err?.message || 'ملف تالف أو محمي').slice(0, 120)}`,
+    };
+  }
+
+  const totalPages = srcDoc.getPageCount();
   const start = Math.max(1, Math.min(params.startPage || 1, totalPages));
-  const count = Math.max(1, Math.min(params.batchSize || 2, 4));
+  // Small batch (default 1 page per call) so Railway never hits request timeout and progress moves visibly
+  const count = Math.max(1, Math.min(params.batchSize || 1, 2));
   const end = Math.min(totalPages, start + count - 1);
 
   const pages: ExtractedBookPage[] = [];
   let currentLesson = params.lastLessonTitle || '';
   let currentUnit = params.lastUnitTitle || '';
   let quotaExhausted = false;
+  let lastStage: BookIndexStage = 'ocr';
+  let lastError: string | undefined;
 
   for (let pNum = start; pNum <= end; pNum++) {
     if (params.isQuotaExhausted()) {
       quotaExhausted = true;
+      lastStage = 'gemini_quota';
+      lastError = 'تم الوصول لحد حصة Gemini اليومية (429) — ستستأنف الفهرسة عند تجدد الحصة.';
       break;
     }
 
@@ -356,9 +476,15 @@ export async function indexBookBatchFromDrive(params: {
       const is429 = err?.status === 429 || /429|quota|RESOURCE_EXHAUSTED/i.test(msg);
       if (is429) {
         quotaExhausted = true;
+        lastStage = 'gemini_quota';
+        lastError = 'تم الوصول لحد حصة Gemini (429) — ستستأنف الفهرسة لاحقاً من نفس الصفحة.';
         break;
       }
-      // Keep going on transient single-page failure with placeholder note
+      const isTimeout = msg === 'PAGE_OCR_TIMEOUT';
+      lastStage = isTimeout ? 'timeout' : 'ocr';
+      lastError = isTimeout
+        ? `انتهت مهلة OCR للصفحة ${pNum} (25 ثانية)`
+        : `تعذر OCR للصفحة ${pNum}: ${msg.slice(0, 120)}`;
       pages.push({
         fileId: params.fileId,
         filePageNumber: pNum,
@@ -369,6 +495,7 @@ export async function indexBookBatchFromDrive(params: {
         bodyText: '',
         summaryPoints: [],
         questions: [],
+        pageError: lastError,
       });
     }
   }
@@ -377,6 +504,7 @@ export async function indexBookBatchFromDrive(params: {
   const done = !quotaExhausted && nextPage > totalPages;
   if (done) {
     removeBookCache(params.fileId);
+    lastStage = 'done';
   }
 
   return {
@@ -386,7 +514,10 @@ export async function indexBookBatchFromDrive(params: {
     nextPage,
     done,
     quotaExhausted,
+    stage: lastStage,
+    durationMs: Date.now() - startedAt,
     lastLessonTitle: currentLesson,
     lastUnitTitle: currentUnit,
+    ...(lastError ? { error: lastError } : {}),
   };
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -67,6 +67,13 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | UnifiedEntryStatus>('all');
   const [openSubjects, setOpenSubjects] = useState<Record<string, boolean>>({});
   const [showFailures, setShowFailures] = useState(false);
+  const [, setNowTick] = useState(0);
+
+  useEffect(() => {
+    if (!pipeline.activeIndexProgress) return;
+    const timer = window.setInterval(() => setNowTick((t) => t + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [Boolean(pipeline.activeIndexProgress)]);
 
   const filteredEntries = useMemo(() => {
     if (statusFilter === 'all') return entries;
@@ -128,6 +135,30 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
           </div>
         </div>
         <p className="text-[10.5px] text-white/85 font-semibold truncate">{pipeline.detail}</p>
+        {pipeline.activeIndexProgress && (
+          <div className="rounded-xl bg-white/10 px-2.5 py-1.5 text-[10px] font-bold text-[#fbf0be] flex flex-wrap items-center justify-between gap-2">
+            <span className="truncate">
+              {pipeline.activeIndexProgress.stalled ? 'علقة مؤقتة: ' : ''}
+              {pipeline.activeIndexProgress.title} — ص{' '}
+              {pipeline.activeIndexProgress.currentPage}
+              {pipeline.activeIndexProgress.totalPages > 0
+                ? ` من ${pipeline.activeIndexProgress.totalPages}`
+                : ''}{' '}
+              ({pipeline.activeIndexProgress.stageLabel})
+            </span>
+            <span className="shrink-0 text-[#f5b82e]">
+              آخر تقدم: منذ{' '}
+              {Math.max(
+                0,
+                Math.round((Date.now() - pipeline.activeIndexProgress.lastProgressAt) / 1000)
+              )}{' '}
+              ث
+              {pipeline.activeIndexProgress.pagesPerMin > 0
+                ? ` · ${pipeline.activeIndexProgress.pagesPerMin.toFixed(1)} ص/د`
+                : ''}
+            </span>
+          </div>
+        )}
         {pipeline.running && (
           <div className="h-1 rounded-full bg-white/15 overflow-hidden">
             <div

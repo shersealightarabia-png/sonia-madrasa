@@ -60,6 +60,7 @@ import {
   QuotaStatus,
 } from '../types';
 import { OwnerCorrectionsPanel } from './Phase2LearningHub';
+import { OwnerConsentManager, StudentConsentRow } from './OwnerConsentManager';
 import {
   ALL_EGYPTIAN_GRADES,
   GOVERNMENT_SUBJECTS,
@@ -211,6 +212,8 @@ interface TeacherOfficeProps {
   autoPipeline?: AutoPipelineState;
   onRunAutoPipelineNow?: () => void;
   onDismissPipelineNotice?: (id: string) => void;
+  onLoadStudentConsents?: () => Promise<StudentConsentRow[]>;
+  onRevokeStudentConsent?: (uid: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const OFFICE_TABS: { id: OfficeTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -285,6 +288,8 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   autoPipeline,
   onRunAutoPipelineNow,
   onDismissPipelineNotice,
+  onLoadStudentConsents,
+  onRevokeStudentConsent,
 }) => {
   const visibleTabs = isOwner
     ? OFFICE_TABS
@@ -2259,14 +2264,22 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
             </div>
 
             {isOwner && (
-              <OwnerCorrectionsPanel
-                utterances={utterances}
-                corrections={ownerCorrections}
-                safetyAlerts={safetyAlerts}
-                quotaStatus={quotaStatus}
-                onAddCorrection={onAddOwnerCorrection}
-                onDeleteCorrection={onDeleteOwnerCorrection}
-              />
+              <>
+                <OwnerCorrectionsPanel
+                  utterances={utterances}
+                  corrections={ownerCorrections}
+                  safetyAlerts={safetyAlerts}
+                  quotaStatus={quotaStatus}
+                  onAddCorrection={onAddOwnerCorrection}
+                  onDeleteCorrection={onDeleteOwnerCorrection}
+                />
+                {onLoadStudentConsents && onRevokeStudentConsent && (
+                  <OwnerConsentManager
+                    onLoadConsents={onLoadStudentConsents}
+                    onRevokeConsent={onRevokeStudentConsent}
+                  />
+                )}
+              </>
             )}
           </section>
         )}

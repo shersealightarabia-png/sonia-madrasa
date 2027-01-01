@@ -64,19 +64,28 @@ import {
 export const ParentConsentGate: React.FC<{
   studentName: string;
   parentEmail?: string;
-  onAccept: () => Promise<void> | void;
-}> = ({ studentName, parentEmail, onAccept }) => {
-  const [checkedPrivacy, setCheckedPrivacy] = useState(false);
-  const [checkedTeacherOnly, setCheckedTeacherOnly] = useState(false);
+  consentVersion?: string;
+  changeNote?: string | null;
+  onAccept: (payload: { studentAccepted: boolean; parentAccepted: boolean }) => Promise<{ ok: boolean; error?: string }>;
+}> = ({ studentName, parentEmail, consentVersion = 'v1', changeNote, onAccept }) => {
+  const [checkedStudent, setCheckedStudent] = useState(false);
+  const [checkedParent, setCheckedParent] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  const canProceed = checkedPrivacy && checkedTeacherOnly && !saving;
+  const canProceed = checkedStudent && checkedParent && !saving;
 
   const handleConfirm = async () => {
     if (!canProceed) return;
     setSaving(true);
+    setSaveError(null);
     try {
-      await onAccept();
+      const res = await onAccept({ studentAccepted: true, parentAccepted: true });
+      if (!res.ok) {
+        setSaveError(res.error || 'تعذر حفظ الموافقة على السحابة — تم حفظها محلياً على جهازك ولن تتكرر.');
+      }
+    } catch (err: any) {
+      setSaveError(err?.message || 'حدث خطأ أثناء حفظ الموافقة.');
     } finally {
       setSaving(false);
     }
@@ -93,41 +102,56 @@ export const ParentConsentGate: React.FC<{
             <ShieldCheck className="h-6 w-6" />
           </div>
           <div>
-            <h2 className="text-base font-extrabold">موافقة ولي الأمر قبل البدء</h2>
-            <p className="text-[11px] text-[#f8d77a]">خصوصية وأمان {studentName || 'الطالب'}</p>
+            <h2 className="text-base font-extrabold">موافقة الطالب وولي الأمر (مرة واحدة)</h2>
+            <p className="text-[11px] text-[#f8d77a]">
+              {studentName || 'الطالب'} · نسخة النص: {consentVersion}
+            </p>
           </div>
         </div>
 
         <div className="space-y-3 p-5 text-xs leading-6">
+          {changeNote && (
+            <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 text-[11px] font-bold text-amber-950">
+              {changeNote}
+            </div>
+          )}
+
           <p className="font-semibold text-[#16345c]">
-            قبل ما نبدأ الحصة الأولى، محتاجين موافقة سريعة من ولي الأمر لضمان تجربة تعليمية آمنة:
+            تُسجّل هذه الموافقة مرة واحدة فقط وتُحفظ في حساب الطالب وعلى الجهاز، ولن تظهر مرة أخرى:
           </p>
 
           <label className="flex cursor-pointer items-start gap-2.5 rounded-2xl border border-[#d9c8a3] bg-white p-3">
             <input
               type="checkbox"
-              checked={checkedPrivacy}
-              onChange={(e) => setCheckedPrivacy(e.target.checked)}
+              checked={checkedStudent}
+              onChange={(e) => setCheckedStudent(e.target.checked)}
               className="mt-1 h-4 w-4 accent-[#0d2546]"
             />
             <span>
-              أوافق إن صوت الطالب وكتاباته ودرجاته تكون خاصة تماماً بالطالب وولي الأمر
-              {parentEmail ? ` (${parentEmail})` : ''} وإدارة المنصة فقط، ولا تُشارك مع أي طالب آخر.
+              <strong>موافقة الطالب:</strong> أوافق على التعلم مع الأستاذة سونيا / مستر كريم
+              باحترام، وأفهم أنها معلمة دراسية فقط لحفظ خصوصيتي ودرجاتي.
             </span>
           </label>
 
           <label className="flex cursor-pointer items-start gap-2.5 rounded-2xl border border-[#d9c8a3] bg-white p-3">
             <input
               type="checkbox"
-              checked={checkedTeacherOnly}
-              onChange={(e) => setCheckedTeacherOnly(e.target.checked)}
+              checked={checkedParent}
+              onChange={(e) => setCheckedParent(e.target.checked)}
               className="mt-1 h-4 w-4 accent-[#0d2546]"
             />
             <span>
-              أفهم إن الأستاذة سونيا / مستر كريم معلم دراسي فقط وليس طبيباً أو أخصائياً نفسياً، وفي
-              حالة رصد حزن شديد أو تعب يظهر تنبيه هادئ لولي الأمر.
+              <strong>موافقة ولي الأمر:</strong> أوافق إن صوت الطالب وكتاباته ودرجاته تكون خاصة
+              بالطالب وولي الأمر{parentEmail ? ` (${parentEmail})` : ''} وإدارة المنصة فقط، وأن
+              سونيا معلم دراسي فقط وليست طبيباً أو أخصائياً نفسياً.
             </span>
           </label>
+
+          {saveError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] font-bold text-rose-800">
+              {saveError}
+            </div>
+          )}
 
           <button
             type="button"
@@ -139,7 +163,7 @@ export const ParentConsentGate: React.FC<{
                 : 'cursor-not-allowed bg-slate-200 text-slate-400'
             }`}
           >
-            {saving ? 'جاري حفظ الموافقة...' : 'موافق — ابدأ التعلم بأمان'}
+            {saving ? 'جاري حفظ الموافقة...' : 'موافق — احفظ وابدأ الحصة'}
           </button>
         </div>
       </div>
