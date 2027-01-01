@@ -37,8 +37,15 @@ import {
   QuizAttempt,
   AnswerRecord,
   SkillMastery,
+  CurriculumFileRecord,
+  MistakeNotebookEntry,
+  PlacementTestResult,
+  DictationEntry,
+  SafetyAlertEntry,
+  DailyChallengeState,
 } from '../types';
 import { GOVERNMENT_SUBJECTS, getSubjectById } from '../data/curriculumData';
+import { PersonaSelectorCard, StudentPhase2Dashboard } from './Phase2LearningHub';
 
 interface AccountScreenProps {
   student: StudentProfile;
@@ -56,6 +63,25 @@ interface AccountScreenProps {
   onOpenDownloads: () => void;
   isFirebaseUser: boolean;
   isOwner?: boolean;
+  curriculumFiles?: CurriculumFileRecord[];
+  mistakes?: MistakeNotebookEntry[];
+  placements?: PlacementTestResult[];
+  dictations?: DictationEntry[];
+  safetyAlerts?: SafetyAlertEntry[];
+  dailyChallenge?: DailyChallengeState | null;
+  onUpdateMistake?: (updated: MistakeNotebookEntry) => Promise<void> | void;
+  onAddMistake?: (entry: {
+    subjectId: SubjectId;
+    lessonTitle: string;
+    questionText: string;
+    studentAnswer: string;
+    correctAnswer: string;
+    reason: string;
+  }) => Promise<void> | void;
+  onSavePlacement?: (result: PlacementTestResult) => Promise<void> | void;
+  onSaveDictation?: (entry: DictationEntry) => Promise<void> | void;
+  onSaveDailyChallenge?: (state: DailyChallengeState) => void;
+  onAwardBonus?: (stars: number, points: number) => Promise<void> | void;
 }
 
 export const AccountScreen: React.FC<AccountScreenProps> = ({
@@ -74,6 +100,18 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
   onOpenDownloads,
   isFirebaseUser,
   isOwner = false,
+  curriculumFiles = [],
+  mistakes = [],
+  placements = [],
+  dictations = [],
+  safetyAlerts = [],
+  dailyChallenge = null,
+  onUpdateMistake = () => {},
+  onAddMistake = () => {},
+  onSavePlacement = () => {},
+  onSaveDictation = () => {},
+  onSaveDailyChallenge = () => {},
+  onAwardBonus = () => {},
 }) => {
   const [showAllSubjects, setShowAllSubjects] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -763,6 +801,26 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
             </p>
           </button>
         </section>
+
+        {/* Phase 2: Persona Selector (Sonia / Mister) & Student Learning Hub */}
+        <PersonaSelectorCard student={student} onUpdateProfile={onUpdateProfile} />
+
+        <StudentPhase2Dashboard
+          student={student}
+          curriculumFiles={curriculumFiles}
+          mistakes={mistakes}
+          placements={placements}
+          dictations={dictations}
+          safetyAlerts={safetyAlerts}
+          dailyChallenge={dailyChallenge}
+          onUpdateMistake={onUpdateMistake}
+          onAddMistake={onAddMistake}
+          onSavePlacement={onSavePlacement}
+          onSaveDictation={onSaveDictation}
+          onSaveDailyChallenge={onSaveDailyChallenge}
+          onAwardBonus={onAwardBonus}
+          onOpenSubject={onOpenSubject}
+        />
       </main>
 
       {/* Edit Profile Modal */}

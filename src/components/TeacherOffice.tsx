@@ -54,7 +54,12 @@ import {
   AnswerRecord,
   AnswerOutcome,
   UploadSessionRecord,
+  OwnerCorrection,
+  SoniaUtteranceLog,
+  SafetyAlertEntry,
+  QuotaStatus,
 } from '../types';
+import { OwnerCorrectionsPanel } from './Phase2LearningHub';
 import {
   ALL_EGYPTIAN_GRADES,
   GOVERNMENT_SUBJECTS,
@@ -171,6 +176,26 @@ interface TeacherOfficeProps {
   onInstallPWA: () => void;
   onSignOut: () => Promise<void>;
   onExplainPage: (lesson: LessonPageContext) => void;
+  utterances?: SoniaUtteranceLog[];
+  ownerCorrections?: OwnerCorrection[];
+  safetyAlerts?: SafetyAlertEntry[];
+  quotaStatus?: QuotaStatus | null;
+  onAddOwnerCorrection?: (input: {
+    subjectId: SubjectId;
+    lessonTitle: string;
+    wrongStatement: string;
+    correctedStatement: string;
+    note?: string;
+  }) => Promise<void> | void;
+  onDeleteOwnerCorrection?: (id: string) => Promise<void> | void;
+  onAddMistake?: (entry: {
+    subjectId: SubjectId;
+    lessonTitle: string;
+    questionText: string;
+    studentAnswer: string;
+    correctAnswer: string;
+    reason: string;
+  }) => Promise<void> | void;
 }
 
 const OFFICE_TABS: { id: OfficeTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -230,6 +255,13 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   onInstallPWA,
   onSignOut,
   onExplainPage,
+  utterances = [],
+  ownerCorrections = [],
+  safetyAlerts = [],
+  quotaStatus = null,
+  onAddOwnerCorrection = () => {},
+  onDeleteOwnerCorrection = () => {},
+  onAddMistake,
 }) => {
   const visibleTabs = isOwner
     ? OFFICE_TABS
@@ -665,6 +697,16 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
         durationSeconds: elapsedSec,
         attempts,
         hintUsed: attempts > 1 || outcome === 'wrong',
+      });
+    }
+    if (outcome !== 'correct' && onAddMistake) {
+      await onAddMistake({
+        subjectId: selectedSubjectId,
+        lessonTitle: q.lesson || currentSubject.name,
+        questionText: q.question,
+        studentAnswer: q.options[selectedOption] || '',
+        correctAnswer: q.options[q.correctIndex] || '',
+        reason: q.explanation || fb.extra || 'إجابة غير مكتملة — تحتاج مراجعة',
       });
     }
   };
@@ -2263,6 +2305,17 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 <span>تسجيل الخروج والعودة لصفحة التسجيل</span>
               </button>
             </div>
+
+            {isOwner && (
+              <OwnerCorrectionsPanel
+                utterances={utterances}
+                corrections={ownerCorrections}
+                safetyAlerts={safetyAlerts}
+                quotaStatus={quotaStatus}
+                onAddCorrection={onAddOwnerCorrection}
+                onDeleteCorrection={onDeleteOwnerCorrection}
+              />
+            )}
           </section>
         )}
       </main>

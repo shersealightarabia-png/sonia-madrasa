@@ -40,13 +40,19 @@ export function resolveBackendBaseUrl(): string {
 /**
  * Resolves the WebSocket URL for live full-duplex session with Kore.
  */
-export function resolveLiveWsUrl(subjectId: string, studentName: string): string {
+export function resolveLiveWsUrl(
+  subjectId: string,
+  studentName: string,
+  opts?: { persona?: 'sonia' | 'mister'; grade?: string }
+): string {
   const base = resolveBackendBaseUrl();
   const wsProto = base.startsWith('https:') ? 'wss:' : 'ws:';
   const wsHost = base.replace(/^https?:\/\//, '');
+  const personaParam = opts?.persona === 'mister' ? '&persona=mister' : '&persona=sonia';
+  const gradeParam = opts?.grade ? `&grade=${encodeURIComponent(opts.grade)}` : '';
   return `${wsProto}//${wsHost}/api/live-sonia?subjectId=${encodeURIComponent(
     subjectId
-  )}&studentName=${encodeURIComponent(studentName)}`;
+  )}&studentName=${encodeURIComponent(studentName)}${personaParam}${gradeParam}`;
 }
 
 let cachedHealth: SoniaBackendHealth | null = null;
@@ -204,7 +210,8 @@ export interface KoreTtsAudio {
 export async function requestKoreTts(
   text: string,
   signal?: AbortSignal,
-  baseUrl = resolveBackendBaseUrl()
+  baseUrl = resolveBackendBaseUrl(),
+  teacherPersona: 'sonia' | 'mister' = 'sonia'
 ): Promise<KoreTtsAudio | null> {
   const clean = text.trim();
   if (!clean) return null;
@@ -212,7 +219,7 @@ export async function requestKoreTts(
     const res = await fetch(`${baseUrl}/api/sonia-tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ text: clean.slice(0, 1100) }),
+      body: JSON.stringify({ text: clean.slice(0, 1100), teacherPersona }),
       signal,
     });
     const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -235,16 +242,41 @@ export interface SoniaChatReply {
   boardTrickQuestion?: string;
   inCurriculum: boolean;
   sourceNote: string;
+  memoryScore?: number;
+  understandingScore?: number;
+  intelligenceScore?: number;
+  cognitiveHint?: string;
+  recommendedStyle?: string;
+  recommendedLevel?: string;
+  fallbackRequired?: boolean;
+  quota?: {
+    dateKey: string;
+    callsUsed?: number;
+    dailyLimit?: number;
+    level: 'ok' | 'near_limit' | 'exhausted';
+    fallbackActive: boolean;
+    messageArabic?: string;
+  };
 }
 
 /**
- * Sends message to Gemini via server.ts POST /api/sonia-chat when Live WS is reconnecting.
+ * Sends message to Gemini via server.ts POST /api/sonia-chat when Live WS is reconnecting
+ * or when sending Phase 2 pedagogical context.
  */
 export async function requestSoniaChat(params: {
   message: string;
   subjectId: string;
   studentName: string;
   curriculumContext?: string;
+  teacherPersona?: 'sonia' | 'mister';
+  studentGrade?: string;
+  explanationStyle?: string;
+  roleplayMode?: string;
+  challengeLevel?: string;
+  pausedPoint?: string;
+  ownerCorrections?: string[];
+  recentMistakes?: string[];
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   signal?: AbortSignal;
   baseUrl?: string;
 }): Promise<SoniaChatReply | null> {
@@ -258,12 +290,99 @@ export async function requestSoniaChat(params: {
         subjectId: params.subjectId,
         studentName: params.studentName,
         curriculumContext: params.curriculumContext || '',
+        teacherPersona: params.teacherPersona || 'sonia',
+        studentGrade: params.studentGrade || 'الصف الثاني الإعدادي',
+        explanationStyle: params.explanationStyle || '',
+        roleplayMode: params.roleplayMode || 'none',
+        challengeLevel: params.challengeLevel || 'medium',
+        pausedPoint: params.pausedPoint || '',
+        ownerCorrections: params.ownerCorrections || [],
+        recentMistakes: params.recentMistakes || [],
+        history: params.history || [],
       }),
       signal: params.signal,
     });
-    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
     const data = await res.json();
+    if (res.status === 429 || data?.fallbackRequired) {
+      return {
+        reply: '',
+        boardTitle: '',
+        boardBullets: [],
+        inCurriculum: false,
+        sourceNote: '',
+        fallbackRequired: true,
+        quota: data?.quota,
+      };
+    }
+    if (!res.ok) return null;
     return data as SoniaChatReply;
+  } catch {
+    return null;
+  }
+}
+
+export async function requestQuotaStatus(baseUrl = resolveBackendBaseUrl(), idToken?: string) {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    const res = await fetch(`${baseUrl}/api/quota-status`, { headers, cache: 'no-store' });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function requestSoniaSummarize(params: {
+  lessonTitle: string;
+  sourceText: string;
+  studentSummary: string;
+  teacherPersona?: 'sonia' | 'mister';
+  baseUrl?: string;
+}): Promise<{ ok: boolean; masteryPercent?: number; feedback?: string; missingPoints?: string[]; fallbackRequired?: boolean } | null> {
+  const baseUrl = params.baseUrl || resolveBackendBaseUrl();
+  try {
+    const res = await fetch(`${baseUrl}/api/sonia-summarize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function requestSoniaPlacement(params: {
+  subjectId: string;
+  curriculumContext: string;
+  baseUrl?: string;
+}): Promise<{
+  ok: boolean;
+  fallbackRequired?: boolean;
+  error?: string;
+  questions?: Array<{
+    question: string;
+    options: string[];
+    correctIndex: number;
+    explanation: string;
+    skill: 'memory' | 'understanding' | 'intelligence';
+  }>;
+} | null> {
+  const baseUrl = params.baseUrl || resolveBackendBaseUrl();
+  try {
+    const res = await fetch(`${baseUrl}/api/sonia-placement`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
+    return await res.json();
   } catch {
     return null;
   }

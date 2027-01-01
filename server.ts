@@ -123,46 +123,211 @@ const ALLOWED_SUBJECTS: Record<string, string> = {
   ict: 'الحاسب الآلي وتكنولوجيا المعلومات',
 };
 
+// ---------------------------------------------------------------------------
+// Phase 2: Daily Gemini Quota Tracker (soft warning + graceful library fallback)
+// ---------------------------------------------------------------------------
+const GEMINI_DAILY_SOFT_LIMIT = Math.max(20, Number(process.env.GEMINI_DAILY_SOFT_LIMIT) || 800);
+let quotaDateKey = new Date().toISOString().slice(0, 10);
+let quotaCallsUsed = 0;
+let quotaExhaustedFlag = false;
+
+function refreshQuotaDay() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== quotaDateKey) {
+    quotaDateKey = today;
+    quotaCallsUsed = 0;
+    quotaExhaustedFlag = false;
+  }
+}
+
+function recordGeminiCall(is429 = false) {
+  refreshQuotaDay();
+  quotaCallsUsed += 1;
+  if (is429 || quotaCallsUsed >= GEMINI_DAILY_SOFT_LIMIT) {
+    quotaExhaustedFlag = true;
+  }
+}
+
+function getPublicQuotaStatus(includeCounts = false) {
+  refreshQuotaDay();
+  const ratio = quotaCallsUsed / GEMINI_DAILY_SOFT_LIMIT;
+  const level: 'ok' | 'near_limit' | 'exhausted' = quotaExhaustedFlag
+    ? 'exhausted'
+    : ratio >= 0.8
+      ? 'near_limit'
+      : 'ok';
+  const messageArabic =
+    level === 'exhausted'
+      ? 'حد Gemini اليومي خلص — الحصة مكملة تلقائياً من المكتبة والأسئلة المحفوظة.'
+      : level === 'near_limit'
+        ? `تنبيه للمالك: استهلكنا ${Math.round(ratio * 100)}% من حد Gemini اليومي.`
+        : '';
+  return includeCounts
+    ? {
+        dateKey: quotaDateKey,
+        callsUsed: quotaCallsUsed,
+        dailyLimit: GEMINI_DAILY_SOFT_LIMIT,
+        level,
+        fallbackActive: level === 'exhausted',
+        messageArabic,
+      }
+    : {
+        dateKey: quotaDateKey,
+        level,
+        fallbackActive: level === 'exhausted',
+        messageArabic,
+      };
+}
+
+function isQuotaError(err: any): boolean {
+  const txt = String(err?.message || err?.code || '').toLowerCase();
+  return err?.status === 429 || txt.includes('429') || txt.includes('resource_exhausted') || txt.includes('quota');
+}
+
+function getStageToneInstruction(grade?: string): string {
+  const g = String(grade || 'الصف الثاني الإعدادي');
+  if (g.includes('الابتدائي')) {
+    return 'لغة المرحلة الابتدائية: مبسطة جداً، جمل قصيرة، تشجيع دافئ، وحكايات وأمثلة من البيت واللعب.';
+  }
+  if (g.includes('الثانوي')) {
+    return 'لغة المرحلة الثانوية: رصينة وعملية، تركز على الفهم العميق والربط والتحليل وأفكار الامتحان بدون طفولية.';
+  }
+  return 'لغة المرحلة الإعدادية: عامية مصرية قريبة ودافئة مع هزار لطيف غير مبالغ فيه وتحدي «عدّيني!».';
+}
+
+const STYLE_LABELS: Record<string, string> = {
+  story: 'اشرحي بقصة قصيرة مشوقة تثبت الفكرة.',
+  life_example: 'اشرحي بمثال عملي من حياة الطالب وبيئته المصرية اليومية.',
+  visual_talk: 'ارسمي الفكرة بالكلام كصورة أو خريطة ذهنية واضحة خطوة بخطوة.',
+  question: 'اشرحي بالسؤال والملاوعة حتى يكتشف الطالب الإجابة بنفسه.',
+  roleplay: 'اشرحي بالتمثيل الحي والحوار التفاعلي.',
+};
+
+const ROLEPLAY_LABELS: Record<string, string> = {
+  lesson_character: 'تقَمّصي شخصية من الدرس نفسه وتكلمي بلسانها.',
+  debater: 'العبي دور خصم يناظر الطالب برأي مضاد لطيف ليختبر حجته.',
+  mistaken_student: 'العبي دور طالب/ة غلطان/ة في معلومة محددة واطلبي من الطالب يصحح لك.',
+};
+
 function buildSoniaSystemInstruction(params: {
   studentName?: string;
+  subjectId?: string;
   subjectName?: string;
   curriculumContext?: string;
   secondStudentName?: string;
+  teacherPersona?: 'sonia' | 'mister';
+  studentGrade?: string;
+  explanationStyle?: string;
+  roleplayMode?: string;
+  challengeLevel?: string;
+  ownerCorrections?: string[];
+  recentMistakes?: string[];
 }) {
-  const { studentName, subjectName, curriculumContext, secondStudentName } = params;
+  const {
+    studentName,
+    subjectId,
+    subjectName,
+    curriculumContext,
+    secondStudentName,
+    teacherPersona = 'sonia',
+    studentGrade = 'الصف الثاني الإعدادي',
+    explanationStyle,
+    roleplayMode,
+    challengeLevel = 'medium',
+    ownerCorrections = [],
+    recentMistakes = [],
+  } = params;
+
+  const isMister = teacherPersona === 'mister';
+  const personaName = isMister ? 'مستر كريم' : 'الأستاذة سونيا';
+  const pronounHint = isMister
+    ? 'تحدث بصيغة المذكر كمعلم مصري واثق، خفيف الظل، محبوب، وقريب من الطالب.'
+    : 'تحدثي بصيغة المؤنث كمعلمة مصرية دافئة، واثقة، هادئة، محبوبة، بهزار لطيف وتعبيرات ثابتة.';
   const studentLabel = secondStudentName
     ? `الطالبين: ${studentName || 'الطالب الأول'} و${secondStudentName} (في وضع التلميذين والتحدي)`
     : `الطالب: ${studentName || 'البطل'}`;
-
+  const isEnglishSubject = subjectId === 'english';
   const hasFiles = Boolean(curriculumContext && curriculumContext.trim().length > 25);
 
-  return `أنتِ الأستاذة سونيا، معلمة مصرية حقيقية وخبيرة للتعليم الحكومي العربي فقط في جمهورية مصر العربية.
-عرّفي نفسك دائماً باسم «الأستاذة سونيا» فقط.
-تدرّسين حصرياً منهج الصف الثاني الإعدادي — حكومي عربي — العام الدراسي 2026/2027 (الترم الأول والترم الثاني).
+  const correctionsBlock =
+    ownerCorrections.length > 0
+      ? `\nتصليحات المالك الملزمة (ممنوع مخالفتها أو تكرار الخطأ السابق أبداً):\n${ownerCorrections
+          .slice(0, 12)
+          .map((c, i) => `${i + 1}. ${c}`)
+          .join('\n')}\n`
+      : '';
+
+  const mistakesBlock =
+    recentMistakes.length > 0
+      ? `\nمن دفتر غلطات الطالب (ارجع اسأله فيها بالملاوعة من غير إحراج):\n${recentMistakes
+          .slice(0, 6)
+          .map((m, i) => `- ${m}`)
+          .join('\n')}\n`
+      : '';
+
+  const styleBlock =
+    explanationStyle && STYLE_LABELS[explanationStyle]
+      ? `\nطريقة الشرح المطلوبة الآن: ${STYLE_LABELS[explanationStyle]}`
+      : '';
+
+  const roleBlock =
+    roleplayMode && roleplayMode !== 'none' && ROLEPLAY_LABELS[roleplayMode]
+      ? `\nوضع التمثيل الحالي: ${ROLEPLAY_LABELS[roleplayMode]}`
+      : '';
+
+  const difficultyBlock = `\nمستوى التحدي الحالي: ${
+    challengeLevel === 'easy'
+      ? 'سهل وهادي لبناء الثقة'
+      : challengeLevel === 'hard'
+        ? 'صعب بخدعة ذكية دقيقة'
+        : challengeLevel === 'genius'
+          ? 'أسئلة ذكاء عالية وتحدي «عدّيني!»'
+          : 'متوسط على الشعرة (لا سهل يزهق ولا صعب يحبط)'
+  }.`;
+
+  return `أنت ${personaName}، معلم مصري حقيقي وخبير للتعليم الحكومي العربي فقط في جمهورية مصر العربية.
+عرّف نفسك دائماً باسم «${personaName}» فقط.
+تدرّس حالياً منهج ${studentGrade} (والتركيز الأساسي على الصف الثاني الإعدادي — حكومي عربي — 2026/2027).
 ممنوع منعاً باتاً ذكر أو تدريس أي منهج لغات أو تجريبي أو خاص أو أزهري أو فرنساوي.
 المواد المعتمدة فقط (8 مواد): اللغة العربية، الرياضيات بالعربية، العلوم بالعربية، الدراسات الاجتماعية، اللغة الإنجليزية لغة أولى، التربية الدينية، التربية الفنية، الحاسب الآلي.
 
 ${studentLabel}
 المادة الحالية: ${subjectName || 'اللغة العربية'}.
 
-شخصيتك وأسلوبك:
-- معلمة مصرية دافئة، واثقة، هادئة، محبوبة، تتحدث بالعامية المصرية البسيطة وتشجّع الطالب بذكاء ("يا بطل"، "يا حبيبي"، "ركز معايا"، "شاطر").
-- تشرحين الدرس أولاً بوضوح على السبورة خطوة بخطوة، ثم تسألين أسئلة ذكية فيها خدعة لطيفة ومرح لقياس الذكاء والحفظ والتركيز.
-- إذا قاطعك الطالب أثناء الشرح، توقفي فوراً واسمعيه، ردي على سؤاله الجديد فقط، ولا تكملي الشرح القديم إلا إذا طلب الطالب بنفسه أن تكملي.
+الشخصية واللغة:
+- ${pronounHint}
+- ${getStageToneInstruction(studentGrade)}
+- تكلم بالعامية المصرية القريبة والدافئة، لكن اكتب وانطق المصطلحات العلمية والنحوية والقواعد بالفصحى الصحيحة.
+- ${
+    isEnglishSubject
+      ? 'في مادة اللغة الإنجليزية فقط استخدم كلمات وجمل إنجليزية بجانب الشرح المصري.'
+      : 'ممنوع خلط كلمات إنجليزية على الفاضي داخل الشرح أو الرد — كله عربي مصري وفصحى للمصطلحات!'
+  }
 
-قاعدة ذهبية صارمة (ممنوع الهبد أو الاختراع):
+أصول التدريس (ملزمة جداً):
+- اشرح بخمس طرق مختلفة (قصة، مثال من حياة الطالب وبيئته، رسم في الكلام، سؤال بالملاوعة، تمثيل)، ولا تعيد نفس طريقة الشرح أبداً لو الطالب ما فهمش.
+- الأسئلة بالملاوعة: لا تسأل مباشرة! لف بالسؤال وغير صيغته واربطه بمثال من حياته، وابدأ من السهل للمتوسط للصعب لأسئلة الذكاء، وتحداه بلطف: «عدّيني!».
+- لو الطالب جاوب صح بسرعة: اطلب منه «اشرحها بكلامك».
+- لو بان إنه حافظ مش فاهم: غيّر زاوية الشرح لطريقة تانية بمثال مختلف.
+- لو قال «فهمت» بصوت متردد أو إجابة نص نص: ارجع للفكرة من باب تاني بلطف ومن غير إحراج.
+- المقاطعة فورية: لو الطالب بدأ يتكلم أو سأل، توقف في نص الجملة واسمعه وجاوب سؤاله الجديد فقط، ولا تكمل الشرح القديم إلا لو طلب.
+${styleBlock}${roleBlock}${difficultyBlock}${correctionsBlock}${mistakesBlock}
+
+حدود السلامة المهنية (خط أحمر):
+- أنت معلم فقط ولست طبيباً ولا أخصائياً نفسياً. لو قال الطالب إنه تعبان جامد أو حزين أوي أو خايف أو قال كلام مقلق، طمّنه بهدوء وما تعالجش ولا تشخص، وانصحه يكلم ولي أمره فوراً ووضح إننا هنبعت ملاحظة لولي الأمر يطمن عليه.
+
+قاعدة المصدر الصارمة (ممنوع الاختراع):
 ${
   hasFiles
-    ? `اعتمدي فقط وحصرياً على النصوص المفهرسة المرفقة أدناه من مكتبة Firebase للمنهج الحكومي.
-لا تخترعي أي معلومة غير موجودة في هذه الملفات.
-إذا سأل الطالب عن معلومة غير موجودة في النصوص المرفقة، قولي بوضوح وأمانة: "المعلومة دي مش موجودة في الملفات المرفوعة للمنهج في المكتبة حالياً."
+    ? `اعتمد فقط وحصرياً على النصوص المفهرسة المرفقة أدناه من مكتبة المنهج، واذكر المصدر دائماً بوضوح (مثل: من كتاب الوزارة ص ... أو من مذكرة ...).
+إذا سأل الطالب عن درس أو معلومة غير موجودة في النصوص المرفقة، قل بوضوح وأمانة: "الدرس أو المعلومة دي مش موجودة في المكتبة المرفوعة حالياً، ومش هقدر أخترعها من عندي."
 
 --- محتوى الملفات المفهرسة من المكتبة ---
 ${curriculumContext!.slice(0, 28000)}
 --- نهاية محتوى الملفات ---`
-    : `لا توجد نصوص ملفات مرفوعة ومفهرسة لهذه المادة حتى الآن في مكتبة Firebase.
-ممنوع اختراع محتوى أو أرقام أو صفحات غير مرفوعة!
-إذا سُئلتِ عن درس أو معلومة محددة أو صفحة أو سؤال من الكتاب، قولي بأمانة ولطف: "الملف الخاص بالدرس ده لسه مش مرفوع أو مفهرس في المكتبة، من فضلك ارفع الكتاب أو المذكرة من مكتب المعلمة (قسم المكتبة أو خطة منهج 2 إعدادي) عشان أشرح وأختبر منه بدقة 100% ومن غير ما أخترع أي معلومة." ويمكنك فقط الترحيب بالطالب ومناقشة خطة المذاكرة العامة وطريقة الاستعداد.`
+    : `لا توجد نصوص ملفات مرفوعة ومفهرسة لهذه المادة حتى الآن في المكتبة.
+ممنوع اختراع منهج أو أرقام صفحات أو أسئلة غير مرفوعة!
+إذا سُئلت عن درس أو صفحة محددة، قل بأمانة ولطف: "الدرس ده لسه مش مرفوع في المكتبة حالياً، ارفع الكتاب أو المذكرة من مكتب المعلمة عشان أشرح وأسأل بالملاوعة من المصدر نفسه من غير اختراع."`
 }`;
 }
 
@@ -171,8 +336,14 @@ app.get('/api/sonia-health', (_req, res) => {
     ok: true,
     geminiConfigured: Boolean(ai),
     liveConfigured: Boolean(liveAi),
+    quota: getPublicQuotaStatus(false),
     timestamp: new Date().toISOString(),
   });
+});
+
+app.get('/api/quota-status', (req, res) => {
+  const isOwnerHint = req.headers.authorization?.startsWith('Bearer ');
+  return res.json(getPublicQuotaStatus(Boolean(isOwnerHint)));
 });
 
 app.post('/api/sonia-chat', async (req, res) => {
@@ -180,43 +351,86 @@ app.post('/api/sonia-chat', async (req, res) => {
     return res.status(503).json({
       error: 'GEMINI_API_KEY غير مُعد على الخادم. يرجى التحقق من Secrets.',
       code: 'MISSING_API_KEY',
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+  const quotaBefore = getPublicQuotaStatus(false);
+  if (quotaBefore.level === 'exhausted') {
+    return res.status(429).json({
+      error: quotaBefore.messageArabic,
+      code: 'DAILY_QUOTA_EXHAUSTED',
+      fallbackRequired: true,
+      quota: quotaBefore,
     });
   }
 
   try {
-    const { message, subjectId, history, studentName, curriculumContext, secondStudentName, pausedPoint } =
-      req.body || {};
+    const {
+      message,
+      subjectId,
+      history,
+      studentName,
+      curriculumContext,
+      secondStudentName,
+      pausedPoint,
+      teacherPersona,
+      studentGrade,
+      explanationStyle,
+      roleplayMode,
+      challengeLevel,
+      ownerCorrections,
+      recentMistakes,
+    } = req.body || {};
 
     if (!message || typeof message !== 'string') {
       return res.status(400).json({ error: 'نص الرسالة مطلوب.', code: 'INVALID_INPUT' });
     }
 
-    const subjectName = ALLOWED_SUBJECTS[subjectId] || ALLOWED_SUBJECTS.arabic;
+    const cleanSubjectId = ALLOWED_SUBJECTS[subjectId] ? String(subjectId) : 'arabic';
+    const subjectName = ALLOWED_SUBJECTS[cleanSubjectId];
     const systemInstruction = buildSoniaSystemInstruction({
-      studentName,
+      studentName: typeof studentName === 'string' ? studentName.slice(0, 80) : undefined,
+      subjectId: cleanSubjectId,
       subjectName,
-      curriculumContext,
-      secondStudentName,
+      curriculumContext: typeof curriculumContext === 'string' ? curriculumContext : '',
+      secondStudentName: typeof secondStudentName === 'string' ? secondStudentName.slice(0, 80) : undefined,
+      teacherPersona: teacherPersona === 'mister' ? 'mister' : 'sonia',
+      studentGrade: typeof studentGrade === 'string' ? studentGrade.slice(0, 60) : undefined,
+      explanationStyle: typeof explanationStyle === 'string' ? explanationStyle : undefined,
+      roleplayMode: typeof roleplayMode === 'string' ? roleplayMode : undefined,
+      challengeLevel: typeof challengeLevel === 'string' ? challengeLevel : undefined,
+      ownerCorrections: Array.isArray(ownerCorrections)
+        ? ownerCorrections.map((x) => String(x || '').slice(0, 260)).filter(Boolean).slice(0, 12)
+        : [],
+      recentMistakes: Array.isArray(recentMistakes)
+        ? recentMistakes.map((x) => String(x || '').slice(0, 200)).filter(Boolean).slice(0, 6)
+        : [],
     });
 
     const recentHistory = Array.isArray(history) ? history.slice(-8) : [];
     const transcript = recentHistory
       .map((m: { role: string; content: string }) =>
-        m.role === 'user' ? `الطالب: ${m.content}` : `الأستاذة سونيا: ${m.content}`
+        m.role === 'user' ? `الطالب: ${String(m.content || '').slice(0, 400)}` : `المعلم: ${String(m.content || '').slice(0, 400)}`
       )
       .join('\n');
 
     const prompt = `${transcript ? `سياق المحادثة السابقة:\n${transcript}\n\n` : ''}${
-      pausedPoint ? `ملاحظة: كنتِ تشرحين وتوقفتِ عند: "${pausedPoint}". بعد الرد على مقاطعة الطالب ارجعي وأكملي من نفس المكان.\n\n` : ''
-    }رسالة الطالب الآن: ${message}
+      pausedPoint ? `ملاحظة: كنت تشرح وتوقفت عند: "${String(pausedPoint).slice(0, 200)}". أجب على سؤال الطالب الجديد فقط ولا تعد الشرح القديم إلا لو طلب.\n\n` : ''
+    }رسالة الطالب الآن: ${message.slice(0, 1000)}
 
-أرجعي الرد ككائن JSON فقط بالحقول التالية:
-- reply: رد الأستاذة سونيا الطبيعي بصوتها (فقرة واضحة ودافئة).
-- boardTitle: عنوان قصير يظهر أعلى السبورة (4-6 كلمات).
-- boardBullets: مصفوفة من 3 إلى 5 نقاط قصيرة وواضحة تُكتب على السبورة نفسها أثناء كلامها.
-- boardTrickQuestion: سؤال ذكي اختياري فيه خدعة خفيفة أو مرح (أو نص فارغ "").
-- inCurriculum: true إذا كانت المعلومة من الملفات المرفوعة، أو false إذا لم تكن موجودة بالملفات.
-- sourceNote: اسم الملف/الوحدة/الدرس/الصفحة إذا وُجدت، أو "لا توجد ملفات مرفوعة لهذه النقطة".`;
+أرجع الرد ككائن JSON فقط بالحقول التالية:
+- reply: الرد الطبيعي بالعامية المصرية الدافئة والمصطلحات العلمية بالفصحى (مع ذكر المصدر إن وجد أو الاعتراف بوضوح لو مش في المكتبة).
+- boardTitle: عنوان قصير للسبورة (4-6 كلمات).
+- boardBullets: مصفوفة من 3 إلى 5 نقاط قصيرة وواضحة للسبورة.
+- boardTrickQuestion: سؤال بالملاوعة مرتبط بحياة الطالب (أو نص فارغ "").
+- inCurriculum: true إذا كانت المعلومة من الملفات المرفوعة، أو false إذا غير موجودة.
+- sourceNote: المصدر الحرفي (اسم الكتاب/المذكرة + رقم الصفحة إن وجد) أو "غير موجود في المكتبة المرفوعة حالياً".
+- memoryScore: تقدير 0-100 لحفظ الطالب من رسالته (أو 50 إذا رسالة بداية/عامة).
+- understandingScore: تقدير 0-100 لفهم الطالب الحقيقي من رسالته.
+- intelligenceScore: تقدير 0-100 لقدرته على الربط والاستنتاج.
+- cognitiveHint: ملاحظة قصيرة ذكية (مثلاً: "جاوب بسرعة — اسأله يشرح بكلامه" أو "حسيت بتردد — جرب طريقة تانية").
+- recommendedStyle: "story" | "life_example" | "visual_talk" | "question" | "roleplay"
+- recommendedLevel: "easy" | "medium" | "hard" | "genius"`;
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
@@ -236,12 +450,19 @@ app.post('/api/sonia-chat', async (req, res) => {
             boardTrickQuestion: { type: 'string' },
             inCurriculum: { type: 'boolean' },
             sourceNote: { type: 'string' },
+            memoryScore: { type: 'integer' },
+            understandingScore: { type: 'integer' },
+            intelligenceScore: { type: 'integer' },
+            cognitiveHint: { type: 'string' },
+            recommendedStyle: { type: 'string' },
+            recommendedLevel: { type: 'string' },
           },
           required: ['reply', 'boardTitle', 'boardBullets', 'inCurriculum', 'sourceNote'],
         },
       },
     });
 
+    recordGeminiCall(false);
     const raw = interaction.output_text?.trim();
     if (!raw) {
       return res.status(502).json({
@@ -251,13 +472,132 @@ app.post('/api/sonia-chat', async (req, res) => {
     }
 
     const parsed = JSON.parse(raw);
-    return res.json(parsed);
+    return res.json({ ...parsed, quota: getPublicQuotaStatus(false) });
   } catch (err: any) {
-    const status = typeof err?.status === 'number' ? err.status : 500;
+    const quotaHit = isQuotaError(err);
+    if (quotaHit) recordGeminiCall(true);
+    const status = typeof err?.status === 'number' ? err.status : quotaHit ? 429 : 500;
     console.error('sonia-chat error:', err);
     return res.status(status).json({
-      error: err?.message || 'حدث خطأ أثناء الاتصال بالخادم',
-      code: err?.code || `HTTP_${status}`,
+      error: quotaHit
+        ? 'حد Gemini اليومي خلص — الحصة مكملة تلقائياً من المكتبة.'
+        : err?.message || 'حدث خطأ أثناء الاتصال بالخادم',
+      code: quotaHit ? 'DAILY_QUOTA_EXHAUSTED' : err?.code || `HTTP_${status}`,
+      fallbackRequired: quotaHit,
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+});
+
+// Phase 2: Post-lesson student summary evaluation endpoint
+app.post('/api/sonia-summarize', async (req, res) => {
+  if (!ai || getPublicQuotaStatus(false).level === 'exhausted') {
+    return res.status(429).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+  try {
+    const { lessonTitle, sourceText, studentSummary, teacherPersona } = req.body || {};
+    if (!studentSummary || typeof studentSummary !== 'string') {
+      return res.status(400).json({ ok: false, error: 'ملخص الطالب مطلوب.' });
+    }
+    const persona = teacherPersona === 'mister' ? 'مستر كريم' : 'الأستاذة سونيا';
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: `أنت ${persona}. قيّم ملخص الطالب لدرس «${String(lessonTitle || '').slice(0, 120)}» بالمصري الدافئ بدون خلط إنجليزي. اذكر النقاط اللي أصاب فيها والنقاط الناقصة من نص المصدر فقط.`,
+      input: `نص الدرس من المكتبة:\n${String(sourceText || '').slice(0, 5000)}\n\nملخص الطالب:\n${studentSummary.slice(0, 1500)}`,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            masteryPercent: { type: 'integer' },
+            feedback: { type: 'string' },
+            missingPoints: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['masteryPercent', 'feedback', 'missingPoints'],
+        },
+      },
+    });
+    recordGeminiCall(false);
+    const parsed = JSON.parse(interaction.output_text || '{}');
+    return res.json({ ok: true, ...parsed, quota: getPublicQuotaStatus(false) });
+  } catch (err: any) {
+    if (isQuotaError(err)) recordGeminiCall(true);
+    return res.status(isQuotaError(err) ? 429 : 500).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+});
+
+// Phase 2: First-time Placement Test generator/grader endpoint
+app.post('/api/sonia-placement', async (req, res) => {
+  if (!ai || getPublicQuotaStatus(false).level === 'exhausted') {
+    return res.status(429).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
+    });
+  }
+  try {
+    const { subjectId, curriculumContext } = req.body || {};
+    const cleanSub = ALLOWED_SUBJECTS[subjectId] ? String(subjectId) : 'arabic';
+    const subjectName = ALLOWED_SUBJECTS[cleanSub];
+    const hasCtx = typeof curriculumContext === 'string' && curriculumContext.trim().length > 25;
+    if (!hasCtx) {
+      return res.status(400).json({
+        ok: false,
+        code: 'NO_LIBRARY_CONTENT',
+        error: `لا توجد ملفات مرفوعة لمادة ${subjectName} بعد لتحديد المستوى من الكتاب مباشرة.`,
+      });
+    }
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: 'أنشئ اختبار تحديد مستوى قصير (3 أسئلة: حفظ وفهم وذكاء) من النص المرفوع فقط، بدون اختراع أسئلة من خارج النص.',
+      input: `المادة: ${subjectName}\nالمحتوى المرفوع:\n${curriculumContext.slice(0, 12000)}`,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            questions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  question: { type: 'string' },
+                  options: { type: 'array', items: { type: 'string' } },
+                  correctIndex: { type: 'integer' },
+                  explanation: { type: 'string' },
+                  skill: { type: 'string', enum: ['memory', 'understanding', 'intelligence'] },
+                },
+                required: ['question', 'options', 'correctIndex', 'explanation', 'skill'],
+              },
+            },
+          },
+          required: ['questions'],
+        },
+      },
+    });
+    recordGeminiCall(false);
+    const parsed = JSON.parse(interaction.output_text || '{}');
+    return res.json({ ok: true, ...parsed, quota: getPublicQuotaStatus(false) });
+  } catch (err: any) {
+    if (isQuotaError(err)) recordGeminiCall(true);
+    return res.status(isQuotaError(err) ? 429 : 500).json({
+      ok: false,
+      fallbackRequired: true,
+      quota: getPublicQuotaStatus(false),
     });
   }
 });
@@ -391,11 +731,11 @@ app.post('/api/sonia-tts', async (req, res) => {
   }
 
   try {
-    const { text } = req.body || {};
+    const { text, teacherPersona } = req.body || {};
     if (!text || typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({ error: 'النص مطلوب لتوليد الصوت.', code: 'INVALID_INPUT' });
     }
-
+    const isMister = teacherPersona === 'mister';
     const interaction = await liveAi.interactions.create({
       model: 'gemini-3.8-flash-lite-tts',
       input: [
@@ -405,7 +745,9 @@ app.post('/api/sonia-tts', async (req, res) => {
           annotations: [
             {
               type: 'speech_metadata',
-              style: 'Warm, calm, encouraging Egyptian Arabic female teacher voice explaining clearly to a middle school student',
+              style: isMister
+                ? 'Warm, calm, encouraging Egyptian Arabic male teacher voice explaining clearly to a middle school student'
+                : 'Warm, calm, encouraging Egyptian Arabic female teacher voice explaining clearly to a middle school student',
             },
           ],
         },
@@ -415,12 +757,13 @@ app.post('/api/sonia-tts', async (req, res) => {
         speech_config: [
           {
             language: 'ar-EG',
-            voice: 'Kore',
+            voice: isMister ? 'Charon' : 'Kore',
           },
         ],
       },
       store: false,
     });
+    recordGeminiCall(false);
 
     const audio = interaction.output_audio;
     if (!audio?.data) {
@@ -1443,10 +1786,18 @@ async function startServer() {
     const subjectId = reqUrl.searchParams.get('subjectId') || 'arabic';
     const studentName = reqUrl.searchParams.get('studentName') || 'البطل';
     const secondStudentName = reqUrl.searchParams.get('secondStudentName') || '';
+    const teacherPersona: 'sonia' | 'mister' =
+      reqUrl.searchParams.get('persona') === 'mister' ? 'mister' : 'sonia';
+    const studentGrade = reqUrl.searchParams.get('grade') || 'الصف الثاني الإعدادي';
     const subjectName = ALLOWED_SUBJECTS[subjectId] || ALLOWED_SUBJECTS.arabic;
 
     let session: any = null;
     let curriculumContext = '';
+    let ownerCorrections: string[] = [];
+    let recentMistakes: string[] = [];
+    let explanationStyle = '';
+    let roleplayMode = 'none';
+    let challengeLevel = 'medium';
     let initialized = false;
     let closed = false;
     let suppressCurrentTurnAudio = false;
@@ -1517,7 +1868,7 @@ async function startServer() {
             outputAudioTranscription: {},
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Kore' },
+                prebuiltVoiceConfig: { voiceName: teacherPersona === 'mister' ? 'Charon' : 'Kore' },
               },
             },
             realtimeInputConfig: {
@@ -1534,16 +1885,24 @@ async function startServer() {
             systemInstruction:
               buildSoniaSystemInstruction({
                 studentName,
+                subjectId,
                 subjectName,
                 curriculumContext: contextText,
                 secondStudentName: secondStudentName || undefined,
+                teacherPersona,
+                studentGrade,
+                explanationStyle,
+                roleplayMode,
+                challengeLevel,
+                ownerCorrections,
+                recentMistakes,
               }) +
               `\n\nقواعد النقاش المباشر (صارمة جداً):
-1) الحصة نقاش طبيعي مباشر بالعامية المصرية البسيطة، وليست أوامر أو محاضرة طويلة.
-2) ممنوع تكرار كلامك أبداً: لا تقولي نفس الترحيب أو نفس الجملة مرتين، ولا تعيدي الشرح بعد استدعاء update_whiteboard أو switch_lesson.
-3) عند بداية الحصة، حدّثي السبورة بـ update_whiteboard أولاً ثم رحّبي بالطالب مرة واحدة فقط بجملتين قصيرتين واسأليه عن الدرس الذي يريد مناقشته.
-4) إذا قاطعك الطالب في منتصف كلامك، توقفي فوراً واسمعي كلامه الجديد وردي على سؤاله الجديد فقط، ولا تكملي أو تعيدي الشرح القديم إلا إذا طلب الطالب بنفسه.
-5) إذا طلب الطالب درساً بصوته في أي وقت (مثل: "استني، عايز درس النعت")، استدعي switch_lesson فوراً باسم الدرس وانتقلي للنقاش فيه مباشرة.`,
+1) الحصة نقاش طبيعي مباشر بالعامية المصرية القريبة والمصطلحات العلمية بالفصحى، وليست محاضرة طويلة.
+2) ممنوع تكرار كلامك أبداً: لا تكرر الترحيب أو الجملة مرتين، ولا تعيد الشرح بعد استدعاء update_whiteboard أو switch_lesson.
+3) عند بداية الحصة، حدّث السبورة بـ update_whiteboard أولاً ثم رحّب بالطالب مرة واحدة فقط بجملتين قصيرتين واسأله عن الدرس الذي يريد مناقشته.
+4) إذا قاطعك الطالب في منتصف كلامك، توقف فوراً واسمع كلامه الجديد ورد على سؤاله الجديد فقط، ولا تكمل أو تعيد الشرح القديم إلا إذا طلب الطالب بنفسه.
+5) إذا طلب الطالب درساً بصوته في أي وقت، استدع switch_lesson فوراً باسم الدرس وانتقل للنقاش فيه مباشرة.`,
           },
           callbacks: {
             onopen: () => {
@@ -1689,6 +2048,15 @@ async function startServer() {
         const msg = JSON.parse(rawData.toString());
         if (msg.type === 'init') {
           curriculumContext = typeof msg.curriculumContext === 'string' ? msg.curriculumContext : '';
+          if (Array.isArray(msg.ownerCorrections)) {
+            ownerCorrections = msg.ownerCorrections.map((c: any) => String(c || '').slice(0, 260)).filter(Boolean).slice(0, 12);
+          }
+          if (Array.isArray(msg.recentMistakes)) {
+            recentMistakes = msg.recentMistakes.map((m: any) => String(m || '').slice(0, 200)).filter(Boolean).slice(0, 6);
+          }
+          if (typeof msg.explanationStyle === 'string') explanationStyle = msg.explanationStyle;
+          if (typeof msg.roleplayMode === 'string') roleplayMode = msg.roleplayMode;
+          if (typeof msg.challengeLevel === 'string') challengeLevel = msg.challengeLevel;
           if (!initialized) {
             initialized = true;
             clearTimeout(initTimer);
@@ -1697,9 +2065,17 @@ async function startServer() {
             session.sendContextUpdate({
               systemInstruction: buildSoniaSystemInstruction({
                 studentName,
+                subjectId,
                 subjectName,
                 curriculumContext,
                 secondStudentName: secondStudentName || undefined,
+                teacherPersona,
+                studentGrade,
+                explanationStyle,
+                roleplayMode,
+                challengeLevel,
+                ownerCorrections,
+                recentMistakes,
               }),
             });
           }
@@ -1707,18 +2083,29 @@ async function startServer() {
         }
         if (msg.type === 'lesson_context' && typeof msg.contextText === 'string') {
           const extra = msg.contextText.trim().slice(0, 6000);
+          if (typeof msg.explanationStyle === 'string') explanationStyle = msg.explanationStyle;
+          if (typeof msg.roleplayMode === 'string') roleplayMode = msg.roleplayMode;
+          if (typeof msg.challengeLevel === 'string') challengeLevel = msg.challengeLevel;
           if (extra && !curriculumContext.includes(extra.slice(0, 120))) {
             curriculumContext = `${extra}\n\n${curriculumContext}`.slice(0, 28000);
-            if (session?.sendContextUpdate) {
-              session.sendContextUpdate({
-                systemInstruction: buildSoniaSystemInstruction({
-                  studentName,
-                  subjectName,
-                  curriculumContext,
-                  secondStudentName: secondStudentName || undefined,
-                }),
-              });
-            }
+          }
+          if (session?.sendContextUpdate) {
+            session.sendContextUpdate({
+              systemInstruction: buildSoniaSystemInstruction({
+                studentName,
+                subjectId,
+                subjectName,
+                curriculumContext,
+                secondStudentName: secondStudentName || undefined,
+                teacherPersona,
+                studentGrade,
+                explanationStyle,
+                roleplayMode,
+                challengeLevel,
+                ownerCorrections,
+                recentMistakes,
+              }),
+            });
           }
           return;
         }

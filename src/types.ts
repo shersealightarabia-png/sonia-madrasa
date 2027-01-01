@@ -65,6 +65,11 @@ export interface StudentProfile {
   secondStudentStars?: number;
   parentEmail?: string;
   parentEmailConfirmed?: boolean;
+  teacherPersona?: TeacherPersonaId;
+  personaLocked?: boolean;
+  parentConsentAccepted?: boolean;
+  parentConsentAt?: string;
+  dailySessionMinutes?: number;
   authProvider?: 'google' | 'facebook' | 'local';
   savedInFirebase?: boolean;
 }
@@ -437,6 +442,13 @@ export interface WhiteboardState {
   trickQuestion?: string;
   sourceNote?: string;
   inCurriculum?: boolean;
+  explanationStyle?: ExplanationStyle;
+  roleplayMode?: RoleplayMode;
+  sourceFile?: string;
+  sourcePage?: string;
+  cognitiveHint?: string;
+  lessonMapPoints?: string[];
+  challengeLevel?: ChallengeLevel;
 }
 
 export interface LessonPageContext {
@@ -471,3 +483,149 @@ export interface SessionReport {
   savedInFirebase: boolean;
   createdAt: string;
 }
+
+// ===========================================================================
+// Phase 2: "سونيا تعلم" — Core Pedagogical & Safety Types
+// ===========================================================================
+
+export type TeacherPersonaId = 'sonia' | 'mister';
+
+export type ExplanationStyle =
+  | 'story'
+  | 'life_example'
+  | 'visual_talk'
+  | 'question'
+  | 'roleplay';
+
+export type RoleplayMode =
+  | 'none'
+  | 'lesson_character'
+  | 'debater'
+  | 'mistaken_student';
+
+export type ChallengeLevel = 'easy' | 'medium' | 'hard' | 'genius';
+
+export interface CognitiveScores {
+  memory: number;
+  understanding: number;
+  intelligence: number;
+}
+
+export interface MistakeNotebookEntry {
+  id: string;
+  subjectId: SubjectId;
+  lessonTitle: string;
+  questionText: string;
+  studentAnswer: string;
+  correctAnswer: string;
+  reason: string;
+  stage: 'day1' | 'day7' | 'mastered';
+  reviewCount: number;
+  nextReviewAt: string;
+  createdAt: string;
+}
+
+export interface PlacementTestResult {
+  subjectId: SubjectId;
+  level: 'foundation' | 'on_track' | 'advanced';
+  scorePercent: number;
+  memoryScore: number;
+  understandingScore: number;
+  intelligenceScore: number;
+  summary: string;
+  completedAt: string;
+}
+
+export interface LessonMasteryItem {
+  lessonKey: string;
+  subjectId: SubjectId;
+  term: 'term1' | 'term2';
+  unit: string;
+  lessonTitle: string;
+  points: string[];
+  mastered: boolean;
+  quizScorePercent: number;
+  studentSummary?: string;
+  summaryFeedback?: string;
+  updatedAt: string;
+}
+
+export interface DictationEntry {
+  id: string;
+  subjectId: SubjectId;
+  targetText: string;
+  writtenText: string;
+  accuracyPercent: number;
+  mistakes: string[];
+  feedback: string;
+  createdAt: string;
+}
+
+export interface OwnerCorrection {
+  id: string;
+  subjectId: SubjectId;
+  lessonTitle: string;
+  wrongStatement: string;
+  correctedStatement: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface SoniaUtteranceLog {
+  id: string;
+  subjectId: SubjectId;
+  lessonTitle: string;
+  studentMessage: string;
+  soniaReply: string;
+  explanationStyle?: ExplanationStyle;
+  sourceNote?: string;
+  createdAt: string;
+}
+
+export interface SafetyAlertEntry {
+  id: string;
+  studentName: string;
+  subjectId: SubjectId;
+  studentMessage: string;
+  calmResponse: string;
+  parentEmail: string;
+  parentNotified: boolean;
+  createdAt: string;
+}
+
+export interface DailyChallengeState {
+  dateKey: string;
+  subjectId: SubjectId;
+  sourceNote: string;
+  question: string;
+  options: string[];
+  correctIndex: number;
+  explanation: string;
+  completed: boolean;
+  selectedIndex?: number;
+  earnedStars: number;
+  earnedPoints: number;
+}
+
+export interface QuotaStatus {
+  dateKey: string;
+  callsUsed?: number;
+  dailyLimit?: number;
+  level: 'ok' | 'near_limit' | 'exhausted';
+  fallbackActive: boolean;
+  messageArabic?: string;
+}
+
+export interface LessonResumeState {
+  subjectId: SubjectId;
+  lessonTitle: string;
+  sourceNote: string;
+  pageLabel?: string;
+  explanationStyle: ExplanationStyle;
+  roleplayMode: RoleplayMode;
+  challengeLevel: ChallengeLevel;
+  pausedBullet?: string;
+  cursor: number;
+  savedAt: string;
+}
+

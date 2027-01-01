@@ -35,7 +35,9 @@ service cloud.firestore {
           'educationType', 'academicYear', 'favoriteSubject', 'weakSubject',
           'totalStars', 'totalPoints', 'earnedBadges', 'completedQuizzesCount',
           'completedLessonsCount', 'secondStudentName',
-          'secondStudentStars', 'parentEmail', 'parentEmailConfirmed', 'updatedAt', 'createdAt'
+          'secondStudentStars', 'parentEmail', 'parentEmailConfirmed',
+          'teacherPersona', 'personaLocked', 'parentConsentAccepted', 'parentConsentAt', 'dailySessionMinutes',
+          'updatedAt', 'createdAt'
         ])
         && data.uid is string && data.uid == request.auth.uid
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
@@ -56,6 +58,11 @@ service cloud.firestore {
         && (!('secondStudentStars' in data) || (data.secondStudentStars is int && data.secondStudentStars >= 0 && data.secondStudentStars <= 100000))
         && (!('parentEmail' in data) || (data.parentEmail is string && data.parentEmail.size() <= 160))
         && (!('parentEmailConfirmed' in data) || data.parentEmailConfirmed is bool)
+        && (!('teacherPersona' in data) || data.teacherPersona in ['sonia', 'mister'])
+        && (!('personaLocked' in data) || data.personaLocked is bool)
+        && (!('parentConsentAccepted' in data) || data.parentConsentAccepted is bool)
+        && (!('parentConsentAt' in data) || (data.parentConsentAt is string && data.parentConsentAt.size() <= 60))
+        && (!('dailySessionMinutes' in data) || (data.dailySessionMinutes is int && data.dailySessionMinutes >= 5 && data.dailySessionMinutes <= 120))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -474,7 +481,9 @@ service cloud.firestore {
           'academicYear', 'favoriteSubject', 'weakSubject', 'totalStars', 'totalPoints',
           'earnedBadges', 'completedQuizzesCount', 'completedLessonsCount',
           'secondStudentName', 'secondStudentStars',
-          'parentEmail', 'parentEmailConfirmed', 'updatedAt'
+          'parentEmail', 'parentEmailConfirmed',
+          'teacherPersona', 'personaLocked', 'parentConsentAccepted', 'parentConsentAt', 'dailySessionMinutes',
+          'updatedAt'
         ]);
       allow delete: if false;
 
@@ -562,10 +571,160 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow delete: if false;
       }
+
+      // Phase 2: Private Mistake Notebook (Day 1 -> Day 7 -> Mastered)
+      match /mistakes/{mistakeId} {
+        allow get: if isValidId(userId) && isValidId(mistakeId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isValidId(userId) && isValidId(mistakeId) && isOwner(userId)
+          && incoming().keys().hasAll([
+            'uid', 'id', 'subjectId', 'lessonTitle', 'questionText',
+            'studentAnswer', 'correctAnswer', 'reason', 'stage', 'reviewCount',
+            'nextReviewAt', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'uid', 'id', 'subjectId', 'lessonTitle', 'questionText',
+            'studentAnswer', 'correctAnswer', 'reason', 'stage', 'reviewCount',
+            'nextReviewAt', 'createdAt', 'updatedAt'
+          ])
+          && incoming().uid == request.auth.uid
+          && incoming().id is string && incoming().id.size() >= 1 && incoming().id.size() <= 128
+          && isValidSubject(incoming().subjectId)
+          && incoming().lessonTitle is string && incoming().lessonTitle.size() <= 200
+          && incoming().questionText is string && incoming().questionText.size() <= 500
+          && incoming().studentAnswer is string && incoming().studentAnswer.size() <= 400
+          && incoming().correctAnswer is string && incoming().correctAnswer.size() <= 400
+          && incoming().reason is string && incoming().reason.size() <= 400
+          && incoming().stage in ['day1', 'day7', 'mastered']
+          && incoming().reviewCount is int && incoming().reviewCount >= 0 && incoming().reviewCount <= 500
+          && incoming().nextReviewAt is string && incoming().nextReviewAt.size() <= 60
+          && incoming().createdAt is string && incoming().createdAt.size() <= 60
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(mistakeId) && isOwner(userId)
+          && incoming().uid == existing().uid
+          && incoming().id == existing().id
+          && incoming().stage in ['day1', 'day7', 'mastered']
+          && incoming().reviewCount is int && incoming().reviewCount >= 0 && incoming().reviewCount <= 500
+          && incoming().nextReviewAt is string && incoming().nextReviewAt.size() <= 60
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'studentAnswer', 'correctAnswer', 'reason', 'stage', 'reviewCount', 'nextReviewAt', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(mistakeId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Phase 2: First-time placement test per subject
+      match /placements/{subjectId} {
+        allow get: if isValidId(userId) && isValidId(subjectId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create, update: if isValidId(userId) && isValidId(subjectId) && isOwner(userId)
+          && incoming().keys().hasAll([
+            'uid', 'subjectId', 'level', 'scorePercent', 'memoryScore',
+            'understandingScore', 'intelligenceScore', 'summary', 'completedAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'uid', 'subjectId', 'level', 'scorePercent', 'memoryScore',
+            'understandingScore', 'intelligenceScore', 'summary', 'completedAt', 'updatedAt'
+          ])
+          && incoming().uid == request.auth.uid
+          && isValidSubject(incoming().subjectId) && incoming().subjectId == subjectId
+          && incoming().level in ['foundation', 'on_track', 'advanced']
+          && incoming().scorePercent is int && incoming().scorePercent >= 0 && incoming().scorePercent <= 100
+          && incoming().memoryScore is int && incoming().memoryScore >= 0 && incoming().memoryScore <= 100
+          && incoming().understandingScore is int && incoming().understandingScore >= 0 && incoming().understandingScore <= 100
+          && incoming().intelligenceScore is int && incoming().intelligenceScore >= 0 && incoming().intelligenceScore <= 100
+          && incoming().summary is string && incoming().summary.size() <= 600
+          && incoming().completedAt is string && incoming().completedAt.size() <= 60
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      // Phase 2: Lesson map & mastery checkpoints
+      match /lesson_mastery/{lessonKey} {
+        allow get: if isValidId(userId) && isValidId(lessonKey) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create, update: if isValidId(userId) && isValidId(lessonKey) && isOwner(userId)
+          && incoming().keys().hasAll([
+            'uid', 'lessonKey', 'subjectId', 'term', 'unit', 'lessonTitle',
+            'points', 'mastered', 'quizScorePercent', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'uid', 'lessonKey', 'subjectId', 'term', 'unit', 'lessonTitle',
+            'points', 'mastered', 'quizScorePercent', 'studentSummary', 'summaryFeedback', 'updatedAt'
+          ])
+          && incoming().uid == request.auth.uid
+          && incoming().lessonKey == lessonKey
+          && isValidSubject(incoming().subjectId)
+          && incoming().term in ['term1', 'term2']
+          && incoming().unit is string && incoming().unit.size() <= 160
+          && incoming().lessonTitle is string && incoming().lessonTitle.size() <= 200
+          && incoming().points is list && incoming().points.size() <= 25
+          && incoming().mastered is bool
+          && incoming().quizScorePercent is int && incoming().quizScorePercent >= 0 && incoming().quizScorePercent <= 100
+          && (!('studentSummary' in incoming()) || (incoming().studentSummary is string && incoming().studentSummary.size() <= 1500))
+          && (!('summaryFeedback' in incoming()) || (incoming().summaryFeedback is string && incoming().summaryFeedback.size() <= 1000))
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      // Phase 2: Dictation entries
+      match /dictations/{dictationId} {
+        allow get: if isValidId(userId) && isValidId(dictationId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isValidId(userId) && isValidId(dictationId) && isOwner(userId)
+          && incoming().keys().hasAll([
+            'uid', 'id', 'subjectId', 'targetText', 'writtenText',
+            'accuracyPercent', 'mistakes', 'feedback', 'createdAt'
+          ])
+          && incoming().keys().hasOnly([
+            'uid', 'id', 'subjectId', 'targetText', 'writtenText',
+            'accuracyPercent', 'mistakes', 'feedback', 'createdAt'
+          ])
+          && incoming().uid == request.auth.uid
+          && incoming().id is string && incoming().id.size() <= 128
+          && isValidSubject(incoming().subjectId)
+          && incoming().targetText is string && incoming().targetText.size() <= 800
+          && incoming().writtenText is string && incoming().writtenText.size() <= 800
+          && incoming().accuracyPercent is int && incoming().accuracyPercent >= 0 && incoming().accuracyPercent <= 100
+          && incoming().mistakes is list && incoming().mistakes.size() <= 20
+          && incoming().feedback is string && incoming().feedback.size() <= 600
+          && incoming().createdAt is string && incoming().createdAt.size() <= 60;
+        allow update, delete: if false;
+      }
+
+      // Phase 2: Child safety alerts (private to student, verified guardian email, and owner)
+      match /safety_alerts/{alertId} {
+        allow get: if isValidId(userId) && isValidId(alertId)
+          && (isOwner(userId) || isAdmin() || (isVerified() && existing().parentEmail == request.auth.token.email));
+        allow list: if isOwner(userId) || isAdmin()
+          || (isVerified() && resource.data.parentEmail == request.auth.token.email);
+        allow create: if isValidId(userId) && isValidId(alertId) && isOwner(userId)
+          && incoming().keys().hasAll([
+            'uid', 'id', 'studentName', 'subjectId', 'studentMessage',
+            'calmResponse', 'parentEmail', 'parentNotified', 'createdAt'
+          ])
+          && incoming().keys().hasOnly([
+            'uid', 'id', 'studentName', 'subjectId', 'studentMessage',
+            'calmResponse', 'parentEmail', 'parentNotified', 'createdAt'
+          ])
+          && incoming().uid == request.auth.uid
+          && incoming().id is string && incoming().id.size() <= 128
+          && incoming().studentName is string && incoming().studentName.size() <= 120
+          && isValidSubject(incoming().subjectId)
+          && incoming().studentMessage is string && incoming().studentMessage.size() <= 1000
+          && incoming().calmResponse is string && incoming().calmResponse.size() <= 1200
+          && incoming().parentEmail is string && incoming().parentEmail.size() <= 160
+          && incoming().parentNotified is bool
+          && incoming().createdAt is string && incoming().createdAt.size() <= 60;
+        allow update, delete: if false;
+      }
     }
 
-    // Allow verified parent account to read reports addressed to their email via collectionGroup
+    // Allow verified parent account to read reports & safety alerts addressed to their email via collectionGroup
     match /{path=**}/reports/{reportId} {
+      allow list: if isVerified() && resource.data.parentEmail == request.auth.token.email;
+    }
+    match /{path=**}/safety_alerts/{alertId} {
       allow list: if isVerified() && resource.data.parentEmail == request.auth.token.email;
     }
 
@@ -727,6 +886,38 @@ service cloud.firestore {
         && incoming().sessionId == existing().sessionId
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(sessionId) && isAdmin() && existing().ownerId == request.auth.uid;
+    }
+
+    // Phase 2: Permanent Owner Corrections (Signed-in read so Sonia never repeats mistakes; Owner-only write)
+    match /owner_corrections/{correctionId} {
+      allow get: if isValidId(correctionId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(correctionId) && isAdmin()
+        && incoming().keys().hasAll([
+          'id', 'subjectId', 'lessonTitle', 'wrongStatement',
+          'correctedStatement', 'ownerId', 'createdAt'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'subjectId', 'lessonTitle', 'wrongStatement',
+          'correctedStatement', 'note', 'ownerId', 'createdAt'
+        ])
+        && incoming().ownerId == request.auth.uid
+        && incoming().id is string && incoming().id.size() <= 128
+        && isValidSubject(incoming().subjectId)
+        && incoming().lessonTitle is string && incoming().lessonTitle.size() <= 200
+        && incoming().wrongStatement is string && incoming().wrongStatement.size() <= 600
+        && incoming().correctedStatement is string && incoming().correctedStatement.size() <= 800
+        && (!('note' in incoming()) || (incoming().note is string && incoming().note.size() <= 400))
+        && incoming().createdAt is string && incoming().createdAt.size() <= 60;
+      allow update: if isValidId(correctionId) && isAdmin()
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && isValidSubject(incoming().subjectId)
+        && incoming().lessonTitle is string && incoming().lessonTitle.size() <= 200
+        && incoming().wrongStatement is string && incoming().wrongStatement.size() <= 600
+        && incoming().correctedStatement is string && incoming().correctedStatement.size() <= 800
+        && (!('note' in incoming()) || (incoming().note is string && incoming().note.size() <= 400));
+      allow delete: if isValidId(correctionId) && isAdmin();
     }
   }
 }

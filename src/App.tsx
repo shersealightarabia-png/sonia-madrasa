@@ -24,7 +24,37 @@ import {
   OfficeTab,
   UploadSessionRecord,
   UploadSessionClassification,
+  MistakeNotebookEntry,
+  PlacementTestResult,
+  LessonMasteryItem,
+  DictationEntry,
+  OwnerCorrection,
+  SoniaUtteranceLog,
+  SafetyAlertEntry,
+  DailyChallengeState,
+  QuotaStatus,
 } from './types';
+import { ParentConsentGate } from './components/Phase2LearningHub';
+import {
+  appendLocalUtterance,
+  clearPhase2LocalData,
+  loadLocalDailyChallenge,
+  loadLocalDictations,
+  loadLocalLessonMastery,
+  loadLocalMistakes,
+  loadLocalOwnerCorrections,
+  loadLocalPlacements,
+  loadLocalSafetyAlerts,
+  loadLocalUtterances,
+  saveLocalDailyChallenge,
+  saveLocalDictations,
+  saveLocalLessonMastery,
+  saveLocalMistakes,
+  saveLocalOwnerCorrections,
+  saveLocalPlacements,
+  saveLocalSafetyAlerts,
+} from './lib/phase2Store';
+import { createOrUpdateMistake, getDueMistakes } from './lib/soniaTeachingEngine';
 import {
   createInitialProgress,
   getStageForGrade,
@@ -33,7 +63,7 @@ import {
 } from './data/curriculumData';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { unlockAudioPlayback } from './lib/audioUnlock';
-import { resolveBackendBaseUrl, wakeUpSoniaBackend } from './lib/koreVoiceClient';
+import { requestQuotaStatus, resolveBackendBaseUrl, wakeUpSoniaBackend } from './lib/koreVoiceClient';
 import { MicAcquireResult, requestMicStreamOnGesture } from './lib/micPermission';
 import { loadOfflineFiles, syncOfflineFiles } from './lib/offlineSearchDB';
 import {
@@ -226,6 +256,17 @@ export default function App() {
   const [answers, setAnswers] = useState<AnswerRecord[]>([]);
   const [skills, setSkills] = useState<SkillMastery[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
+
+  // Phase 2 pedagogical & safety state
+  const [mistakes, setMistakes] = useState<MistakeNotebookEntry[]>(() => loadLocalMistakes());
+  const [placements, setPlacements] = useState<PlacementTestResult[]>(() => loadLocalPlacements());
+  const [lessonMastery, setLessonMastery] = useState<LessonMasteryItem[]>(() => loadLocalLessonMastery());
+  const [dictations, setDictations] = useState<DictationEntry[]>(() => loadLocalDictations());
+  const [ownerCorrections, setOwnerCorrections] = useState<OwnerCorrection[]>(() => loadLocalOwnerCorrections());
+  const [utterances, setUtterances] = useState<SoniaUtteranceLog[]>(() => loadLocalUtterances());
+  const [safetyAlerts, setSafetyAlerts] = useState<SafetyAlertEntry[]>(() => loadLocalSafetyAlerts());
+  const [dailyChallenge, setDailyChallenge] = useState<DailyChallengeState | null>(() => loadLocalDailyChallenge());
+  const [quotaStatus, setQuotaStatus] = useState<QuotaStatus | null>(null);
 
   const [screen, setScreen] = useState<ScreenRoute>(() => (student ? 'account' : 'register'));
   const [navStack, setNavStack] = useState<ScreenRoute[]>([]);
@@ -638,6 +679,119 @@ export default function App() {
           }
         }
 
+        // Phase 2: Load private student collections & permanent owner corrections
+        try {
+          const [mkSnap, plSnap, dcSnap, saSnap, ocSnap] = await Promise.all([
+            getDocs(query(collection(db, 'users', uid, 'mistakes'), limit(150))),
+            getDocs(query(collection(db, 'users', uid, 'placements'), limit(20))),
+            getDocs(query(collection(db, 'users', uid, 'dictations'), limit(80))),
+            getDocs(query(collection(db, 'users', uid, 'safety_alerts'), limit(40))),
+            getDocs(query(collection(db, 'owner_corrections'), limit(150))),
+          ]);
+          if (!cancelled) {
+            const mkList: MistakeNotebookEntry[] = [];
+            mkSnap.forEach((d) => {
+              const x = d.data();
+              mkList.push({
+                id: x.id || d.id,
+                subjectId: (x.subjectId as SubjectId) || 'arabic',
+                lessonTitle: x.lessonTitle || '',
+                questionText: x.questionText || '',
+                studentAnswer: x.studentAnswer || '',
+                correctAnswer: x.correctAnswer || '',
+                reason: x.reason || '',
+                stage: x.stage === 'day7' || x.stage === 'mastered' ? x.stage : 'day1',
+                reviewCount: Number(x.reviewCount) || 0,
+                nextReviewAt: x.nextReviewAt || new Date().toISOString(),
+                createdAt: x.createdAt || new Date().toISOString(),
+              });
+            });
+            setMistakes(mkList);
+            saveLocalMistakes(mkList);
+
+            const plList: PlacementTestResult[] = [];
+            plSnap.forEach((d) => {
+              const x = d.data();
+              plList.push({
+                subjectId: (x.subjectId as SubjectId) || 'arabic',
+                level: x.level === 'advanced' || x.level === 'on_track' ? x.level : 'foundation',
+                scorePercent: Number(x.scorePercent) || 0,
+                memoryScore: Number(x.memoryScore) || 0,
+                understandingScore: Number(x.understandingScore) || 0,
+                intelligenceScore: Number(x.intelligenceScore) || 0,
+                summary: x.summary || '',
+                completedAt: x.completedAt || new Date().toISOString(),
+              });
+            });
+            setPlacements(plList);
+            saveLocalPlacements(plList);
+
+            const dcList: DictationEntry[] = [];
+            dcSnap.forEach((d) => {
+              const x = d.data();
+              dcList.push({
+                id: x.id || d.id,
+                subjectId: (x.subjectId as SubjectId) || 'arabic',
+                targetText: x.targetText || '',
+                writtenText: x.writtenText || '',
+                accuracyPercent: Number(x.accuracyPercent) || 0,
+                mistakes: Array.isArray(x.mistakes) ? x.mistakes.map(String) : [],
+                feedback: x.feedback || '',
+                createdAt: x.createdAt || new Date().toISOString(),
+              });
+            });
+            dcList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setDictations(dcList);
+            saveLocalDictations(dcList);
+
+            const saList: SafetyAlertEntry[] = [];
+            saSnap.forEach((d) => {
+              const x = d.data();
+              saList.push({
+                id: x.id || d.id,
+                studentName: x.studentName || '',
+                subjectId: (x.subjectId as SubjectId) || 'arabic',
+                studentMessage: x.studentMessage || '',
+                calmResponse: x.calmResponse || '',
+                parentEmail: x.parentEmail || '',
+                parentNotified: Boolean(x.parentNotified),
+                createdAt: x.createdAt || new Date().toISOString(),
+              });
+            });
+            saList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setSafetyAlerts(saList);
+            saveLocalSafetyAlerts(saList);
+
+            const ocList: OwnerCorrection[] = [];
+            ocSnap.forEach((d) => {
+              const x = d.data();
+              ocList.push({
+                id: x.id || d.id,
+                subjectId: (x.subjectId as SubjectId) || 'arabic',
+                lessonTitle: x.lessonTitle || '',
+                wrongStatement: x.wrongStatement || '',
+                correctedStatement: x.correctedStatement || '',
+                note: x.note || '',
+                createdAt: x.createdAt || new Date().toISOString(),
+              });
+            });
+            ocList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setOwnerCorrections(ocList);
+            saveLocalOwnerCorrections(ocList);
+          }
+        } catch (p2Err) {
+          console.warn('Phase 2 Firestore hydration skipped:', p2Err);
+        }
+
+        // Load quota status (non-blocking)
+        void (async () => {
+          try {
+            const idTok = await auth.currentUser?.getIdToken().catch(() => undefined);
+            const qs = await requestQuotaStatus(undefined, idTok);
+            if (!cancelled && qs) setQuotaStatus(qs as QuotaStatus);
+          } catch {}
+        })();
+
         // Load shared curriculum files (cards & text index only)
         const filesSnap = await getDocs(
           query(
@@ -1009,6 +1163,13 @@ export default function App() {
           weakSubject: merged.weakSubject,
           parentEmail: merged.parentEmail || '',
           parentEmailConfirmed: Boolean(merged.parentEmailConfirmed),
+          teacherPersona: merged.teacherPersona || 'sonia',
+          personaLocked: Boolean(merged.personaLocked),
+          parentConsentAccepted: Boolean(merged.parentConsentAccepted),
+          ...(merged.parentConsentAt ? { parentConsentAt: merged.parentConsentAt } : {}),
+          ...(typeof merged.dailySessionMinutes === 'number'
+            ? { dailySessionMinutes: Math.max(5, Math.min(120, Math.round(merged.dailySessionMinutes))) }
+            : {}),
           grade: 'الصف الثاني الإعدادي',
           educationType: 'حكومي عربي',
           updatedAt: serverTimestamp(),
@@ -1018,6 +1179,221 @@ export default function App() {
       }
     }
   };
+
+  // Phase 2 Handlers
+  const handleAddMistake = useCallback(
+    async (entry: {
+      subjectId: SubjectId;
+      lessonTitle: string;
+      questionText: string;
+      studentAnswer: string;
+      correctAnswer: string;
+      reason: string;
+    }) => {
+      setMistakes((prev) => {
+        const next = createOrUpdateMistake(prev, entry);
+        saveLocalMistakes(next);
+        const created = next[0];
+        if (firebaseUser && created) {
+          void setDoc(doc(db, 'users', firebaseUser.uid, 'mistakes', created.id), {
+            uid: firebaseUser.uid,
+            ...created,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+        return next;
+      });
+    },
+    [firebaseUser]
+  );
+
+  const handleUpdateMistake = useCallback(
+    async (updated: MistakeNotebookEntry) => {
+      setMistakes((prev) => {
+        const next = prev.map((m) => (m.id === updated.id ? updated : m));
+        saveLocalMistakes(next);
+        return next;
+      });
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'users', firebaseUser.uid, 'mistakes', updated.id), {
+            stage: updated.stage,
+            reviewCount: updated.reviewCount,
+            nextReviewAt: updated.nextReviewAt,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {}
+      }
+    },
+    [firebaseUser]
+  );
+
+  const handleSavePlacement = useCallback(
+    async (result: PlacementTestResult) => {
+      setPlacements((prev) => {
+        const next = [result, ...prev.filter((p) => p.subjectId !== result.subjectId)];
+        saveLocalPlacements(next);
+        return next;
+      });
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'users', firebaseUser.uid, 'placements', result.subjectId), {
+            uid: firebaseUser.uid,
+            ...result,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {}
+      }
+    },
+    [firebaseUser]
+  );
+
+  const handleSaveDictation = useCallback(
+    async (entry: DictationEntry) => {
+      setDictations((prev) => {
+        const next = [entry, ...prev].slice(0, 120);
+        saveLocalDictations(next);
+        return next;
+      });
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'users', firebaseUser.uid, 'dictations', entry.id), {
+            uid: firebaseUser.uid,
+            ...entry,
+          });
+        } catch {}
+      }
+    },
+    [firebaseUser]
+  );
+
+  const handleSaveDailyChallenge = useCallback((state: DailyChallengeState) => {
+    setDailyChallenge(state);
+    saveLocalDailyChallenge(state);
+  }, []);
+
+  const handleSaveLessonMastery = useCallback(
+    async (item: LessonMasteryItem) => {
+      setLessonMastery((prev) => {
+        const next = [item, ...prev.filter((x) => x.lessonKey !== item.lessonKey)].slice(0, 300);
+        saveLocalLessonMastery(next);
+        return next;
+      });
+      if (firebaseUser) {
+        const safeKey = item.lessonKey.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120) || 'lesson_1';
+        try {
+          await setDoc(doc(db, 'users', firebaseUser.uid, 'lesson_mastery', safeKey), {
+            uid: firebaseUser.uid,
+            ...item,
+            lessonKey: safeKey,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {}
+      }
+    },
+    [firebaseUser]
+  );
+
+  const handleLogUtterance = useCallback((entry: Omit<SoniaUtteranceLog, 'id' | 'createdAt'>) => {
+    const full: SoniaUtteranceLog = {
+      id: `utt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ...entry,
+      createdAt: new Date().toISOString(),
+    };
+    const next = appendLocalUtterance(full);
+    setUtterances(next);
+  }, []);
+
+  const handleTriggerSafetyAlert = useCallback(
+    async (entry: Omit<SafetyAlertEntry, 'id' | 'createdAt'>) => {
+      const full: SafetyAlertEntry = {
+        id: `sa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        ...entry,
+        createdAt: new Date().toISOString(),
+      };
+      setSafetyAlerts((prev) => {
+        const next = [full, ...prev].slice(0, 60);
+        saveLocalSafetyAlerts(next);
+        return next;
+      });
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'users', firebaseUser.uid, 'safety_alerts', full.id), {
+            uid: firebaseUser.uid,
+            ...full,
+          });
+        } catch {}
+      }
+    },
+    [firebaseUser]
+  );
+
+  const handleAddOwnerCorrection = useCallback(
+    async (input: {
+      subjectId: SubjectId;
+      lessonTitle: string;
+      wrongStatement: string;
+      correctedStatement: string;
+      note?: string;
+    }) => {
+      if (!isOwner) return;
+      const full: OwnerCorrection = {
+        id: `oc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        ...input,
+        createdAt: new Date().toISOString(),
+      };
+      setOwnerCorrections((prev) => {
+        const next = [full, ...prev].slice(0, 200);
+        saveLocalOwnerCorrections(next);
+        return next;
+      });
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'owner_corrections', full.id), {
+            ...full,
+            ownerId: firebaseUser.uid,
+          });
+        } catch {}
+      }
+    },
+    [firebaseUser, isOwner]
+  );
+
+  const handleDeleteOwnerCorrection = useCallback(
+    async (id: string) => {
+      if (!isOwner) return;
+      setOwnerCorrections((prev) => {
+        const next = prev.filter((c) => c.id !== id);
+        saveLocalOwnerCorrections(next);
+        return next;
+      });
+      if (firebaseUser) {
+        try {
+          await deleteDoc(doc(db, 'owner_corrections', id));
+        } catch {}
+      }
+    },
+    [firebaseUser, isOwner]
+  );
+
+  const handleAwardBonus = useCallback(
+    async (stars: number, points: number) => {
+      if (!student) return;
+      const nextStars = (student.totalStars || 0) + Math.max(0, stars);
+      const nextPoints = (student.totalPoints || 0) + Math.max(0, points);
+      setStudent({ ...student, totalStars: nextStars, totalPoints: nextPoints });
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'users', firebaseUser.uid), {
+            totalStars: nextStars,
+            totalPoints: nextPoints,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {}
+      }
+    },
+    [firebaseUser, student]
+  );
 
   const handleUpdateSecondStudent = async (name: string) => {
     if (!student) return;
@@ -3690,6 +4066,14 @@ export default function App() {
     } catch {}
     setFirebaseUser(null);
     setParentInboxReports([]);
+    clearPhase2LocalData();
+    setMistakes([]);
+    setPlacements([]);
+    setLessonMastery([]);
+    setDictations([]);
+    setUtterances([]);
+    setSafetyAlerts([]);
+    setDailyChallenge(null);
     setNavStack([]);
     setScreen('register');
   };
@@ -3762,6 +4146,14 @@ export default function App() {
           onInstallPWA={handleInstallClick}
           isInstalled={isInstalled}
           isOwner={isOwner}
+          ownerCorrections={ownerCorrections}
+          dueMistakes={getDueMistakes(mistakes)}
+          quotaStatus={quotaStatus}
+          onQuotaChange={setQuotaStatus}
+          onAddMistake={handleAddMistake}
+          onLogUtterance={handleLogUtterance}
+          onTriggerSafetyAlert={handleTriggerSafetyAlert}
+          onSaveLessonMastery={handleSaveLessonMastery}
         />
       ) : screen === 'downloads' ? (
         <>
@@ -3813,6 +4205,18 @@ export default function App() {
             onOpenDownloads={() => navigateTo('downloads')}
             isFirebaseUser={Boolean(firebaseUser)}
             isOwner={isOwner}
+            curriculumFiles={studentVisibleFiles}
+            mistakes={mistakes}
+            placements={placements}
+            dictations={dictations}
+            safetyAlerts={safetyAlerts}
+            dailyChallenge={dailyChallenge}
+            onUpdateMistake={handleUpdateMistake}
+            onAddMistake={handleAddMistake}
+            onSavePlacement={handleSavePlacement}
+            onSaveDictation={handleSaveDictation}
+            onSaveDailyChallenge={handleSaveDailyChallenge}
+            onAwardBonus={handleAwardBonus}
           />
           <BottomDock active="account" onSelect={handleDockSelect} isInstalled={isInstalled} />
         </>
@@ -3875,6 +4279,13 @@ export default function App() {
               setActiveLessonPage(lesson);
               navigateTo('classroom');
             }}
+            utterances={utterances}
+            ownerCorrections={ownerCorrections}
+            safetyAlerts={safetyAlerts}
+            quotaStatus={quotaStatus}
+            onAddOwnerCorrection={handleAddOwnerCorrection}
+            onDeleteOwnerCorrection={handleDeleteOwnerCorrection}
+            onAddMistake={handleAddMistake}
           />
           <BottomDock
             active={officeTab === 'exam' ? 'exam' : 'reports'}
@@ -3936,6 +4347,20 @@ export default function App() {
             </button>
           </div>
         </div>
+      )}
+
+      {/* Phase 2: Mandatory Guardian Consent Gate before student starts */}
+      {student && !student.parentConsentAccepted && screen !== 'register' && (
+        <ParentConsentGate
+          studentName={student.name}
+          parentEmail={student.parentEmail}
+          onAccept={() =>
+            handleUpdateProfile({
+              parentConsentAccepted: true,
+              parentConsentAt: new Date().toISOString(),
+            })
+          }
+        />
       )}
     </div>
   );

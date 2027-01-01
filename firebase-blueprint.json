@@ -19,6 +19,11 @@
         "completedQuizzesCount": { "type": "integer" },
         "secondStudentName": { "type": "string", "maxLength": 120 },
         "secondStudentStars": { "type": "integer" },
+        "teacherPersona": { "type": "string", "enum": ["sonia", "mister"] },
+        "personaLocked": { "type": "boolean" },
+        "parentConsentAccepted": { "type": "boolean" },
+        "parentConsentAt": { "type": "string", "maxLength": 60 },
+        "dailySessionMinutes": { "type": "integer" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -301,6 +306,115 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["sessionId", "fileName", "fileSizeBytes", "uploadedBytes", "percent", "status", "stepLabel", "ownerId", "updatedAt"]
+    },
+    "MistakeNotebookEntry": {
+      "title": "MistakeNotebookEntry",
+      "description": "Student private mistake notebook entry with Day 1 -> Day 7 -> Mastered spaced review schedule.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "lessonTitle": { "type": "string", "maxLength": 200 },
+        "questionText": { "type": "string", "maxLength": 500 },
+        "studentAnswer": { "type": "string", "maxLength": 400 },
+        "correctAnswer": { "type": "string", "maxLength": 400 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "stage": { "type": "string", "enum": ["day1", "day7", "mastered"] },
+        "reviewCount": { "type": "integer" },
+        "nextReviewAt": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "id", "subjectId", "lessonTitle", "questionText", "studentAnswer", "correctAnswer", "reason", "stage", "reviewCount", "nextReviewAt", "createdAt", "updatedAt"]
+    },
+    "PlacementTestResult": {
+      "title": "PlacementTestResult",
+      "description": "First-time placement test score and cognitive profile per subject.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "level": { "type": "string", "enum": ["foundation", "on_track", "advanced"] },
+        "scorePercent": { "type": "integer" },
+        "memoryScore": { "type": "integer" },
+        "understandingScore": { "type": "integer" },
+        "intelligenceScore": { "type": "integer" },
+        "summary": { "type": "string", "maxLength": 600 },
+        "completedAt": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "subjectId", "level", "scorePercent", "memoryScore", "understandingScore", "intelligenceScore", "summary", "completedAt", "updatedAt"]
+    },
+    "LessonMasteryItem": {
+      "title": "LessonMasteryItem",
+      "description": "Lesson map points, mastery lock, and student post-lesson summary feedback.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "lessonKey": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "term": { "type": "string", "enum": ["term1", "term2"] },
+        "unit": { "type": "string", "maxLength": 160 },
+        "lessonTitle": { "type": "string", "maxLength": 200 },
+        "points": { "type": "array" },
+        "mastered": { "type": "boolean" },
+        "quizScorePercent": { "type": "integer" },
+        "studentSummary": { "type": "string", "maxLength": 1500 },
+        "summaryFeedback": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "lessonKey", "subjectId", "term", "unit", "lessonTitle", "points", "mastered", "quizScorePercent", "updatedAt"]
+    },
+    "DictationEntry": {
+      "title": "DictationEntry",
+      "description": "Instant dictation check record with spelling accuracy and corrections.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "targetText": { "type": "string", "maxLength": 800 },
+        "writtenText": { "type": "string", "maxLength": 800 },
+        "accuracyPercent": { "type": "integer" },
+        "mistakes": { "type": "array" },
+        "feedback": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["uid", "id", "subjectId", "targetText", "writtenText", "accuracyPercent", "mistakes", "feedback", "createdAt"]
+    },
+    "SafetyAlertEntry": {
+      "title": "SafetyAlertEntry",
+      "description": "Child distress/safety alert visible only to student, verified guardian email, and owner.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "studentMessage": { "type": "string", "maxLength": 1000 },
+        "calmResponse": { "type": "string", "maxLength": 1200 },
+        "parentEmail": { "type": "string", "maxLength": 160 },
+        "parentNotified": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["uid", "id", "studentName", "subjectId", "studentMessage", "calmResponse", "parentEmail", "parentNotified", "createdAt"]
+    },
+    "OwnerCorrection": {
+      "title": "OwnerCorrection",
+      "description": "Owner-authored permanent teaching correction injected into Sonia prompts so mistakes never repeat.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "enum": ["arabic", "math", "science", "social", "english", "religion", "art", "ict"] },
+        "lessonTitle": { "type": "string", "maxLength": 200 },
+        "wrongStatement": { "type": "string", "maxLength": 600 },
+        "correctedStatement": { "type": "string", "maxLength": 800 },
+        "note": { "type": "string", "maxLength": 400 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "subjectId", "lessonTitle", "wrongStatement", "correctedStatement", "ownerId", "createdAt"]
     }
   },
   "firestore": {
@@ -355,6 +469,30 @@
     "/curriculum_upload_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/CurriculumUploadSession" },
       "description": "Owner-only temporary upload session checkpoints storing Drive resumable sessionUri and byte offset."
+    },
+    "/users/{userId}/mistakes/{mistakeId}": {
+      "schema": { "$ref": "#/entities/MistakeNotebookEntry" },
+      "description": "Private student mistake notebook entries scheduled Day 1 -> Day 7 -> Mastered."
+    },
+    "/users/{userId}/placements/{subjectId}": {
+      "schema": { "$ref": "#/entities/PlacementTestResult" },
+      "description": "Private student first-time placement test per subject."
+    },
+    "/users/{userId}/lesson_mastery/{lessonKey}": {
+      "schema": { "$ref": "#/entities/LessonMasteryItem" },
+      "description": "Private student lesson map points, mastery lock, and post-lesson summary feedback."
+    },
+    "/users/{userId}/dictations/{dictationId}": {
+      "schema": { "$ref": "#/entities/DictationEntry" },
+      "description": "Private student instant dictation checks and corrections."
+    },
+    "/users/{userId}/safety_alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/SafetyAlertEntry" },
+      "description": "Child distress alerts visible only to student, verified guardian email, and owner."
+    },
+    "/owner_corrections/{correctionId}": {
+      "schema": { "$ref": "#/entities/OwnerCorrection" },
+      "description": "Permanent teaching corrections authored by the owner (read by signed-in users, write owner-only)."
     }
   }
 }

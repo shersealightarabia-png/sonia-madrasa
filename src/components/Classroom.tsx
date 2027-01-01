@@ -21,7 +21,28 @@ import {
   WhiteboardState,
   LessonPageContext,
   SessionReport,
+  TeacherPersonaId,
+  ExplanationStyle,
+  RoleplayMode,
+  ChallengeLevel,
+  CognitiveScores,
+  OwnerCorrection,
+  MistakeNotebookEntry,
+  SoniaUtteranceLog,
+  SafetyAlertEntry,
+  LessonMasteryItem,
+  QuotaStatus,
 } from '../types';
+import { LessonControlsDrawer } from './Phase2LearningHub';
+import {
+  buildStyledLocalExplanation,
+  detectChildDistressOrRisk,
+  evaluateLocalCognitiveTurn,
+  getTeacherPersonaConfig,
+  nextDifferentExplanationStyle,
+  stepChallengeLevel,
+} from '../lib/soniaTeachingEngine';
+import { loadLessonResumeState, saveLessonResumeState } from '../lib/phase2Store';
 import { getSubjectById } from '../data/curriculumData';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
 import {
@@ -72,6 +93,21 @@ interface ClassroomProps {
   onInstallPWA: () => void;
   isInstalled: boolean;
   isOwner?: boolean;
+  ownerCorrections?: OwnerCorrection[];
+  dueMistakes?: MistakeNotebookEntry[];
+  quotaStatus?: QuotaStatus | null;
+  onQuotaChange?: (q: QuotaStatus) => void;
+  onAddMistake?: (entry: {
+    subjectId: SubjectId;
+    lessonTitle: string;
+    questionText: string;
+    studentAnswer: string;
+    correctAnswer: string;
+    reason: string;
+  }) => Promise<void> | void;
+  onLogUtterance?: (entry: Omit<SoniaUtteranceLog, 'id' | 'createdAt'>) => void;
+  onTriggerSafetyAlert?: (entry: Omit<SafetyAlertEntry, 'id' | 'createdAt'>) => Promise<void> | void;
+  onSaveLessonMastery?: (item: LessonMasteryItem) => Promise<void> | void;
 }
 
 interface ChatMessage {
@@ -182,7 +218,17 @@ export const Classroom: React.FC<ClassroomProps> = ({
   onInstallPWA,
   isInstalled,
   isOwner = false,
+  ownerCorrections = [],
+  dueMistakes = [],
+  quotaStatus = null,
+  onQuotaChange,
+  onAddMistake,
+  onLogUtterance,
+  onTriggerSafetyAlert,
+  onSaveLessonMastery,
 }) => {
+  const teacherPersona: TeacherPersonaId = student.teacherPersona || 'sonia';
+  const personaCfg = getTeacherPersonaConfig(teacherPersona, student.grade);
   const subject = getSubjectById(subjectId);
   const initialLesson = buildInitialLocalLesson({
     studentName: student.name,
@@ -232,6 +278,59 @@ export const Classroom: React.FC<ClassroomProps> = ({
   const [revealedCount, setRevealedCount] = useState(initialLesson.board.bullets.length);
   const [activeLineIndex, setActiveLineIndex] = useState(0);
   const [activeWordIndex, setActiveWordIndex] = useState(0);
+
+  // Phase 2 pedagogical state (non-intrusive; leaves voice barge-in untouched)
+  const [showLessonTools, setShowLessonTools] = useState(false);
+  const [explanationStyle, setExplanationStyle] = useState<ExplanationStyle>('life_example');
+  const [roleplayMode, setRoleplayMode] = useState<RoleplayMode>('none');
+  const [challengeLevel, setChallengeLevel] = useState<ChallengeLevel>('medium');
+  const [cognitiveScores, setCognitiveScores] = useState<CognitiveScores>({
+    memory: 50,
+    understanding: 50,
+    intelligence: 50,
+  });
+  const [cognitiveHint, setCognitiveHint] = useState('');
+  const [breakReminderShown, setBreakReminderShown] = useState(false);
+  const lastTeacherAskAtRef = useRef<number>(Date.now());
+  const savedResume = useMemo(() => loadLessonResumeState(subjectId), [subjectId]);
+  const [resumeDismissed, setResumeDismissed] = useState(false);
+
+  // Gentle 15-minute focus reminder encouraging a 3-minute break
+  useEffect(() => {
+    const minutes = student.dailySessionMinutes || 15;
+    const t = window.setTimeout(() => {
+      if (mountedRef.current) setBreakReminderShown(true);
+    }, Math.max(5, Math.min(45, minutes)) * 60 * 1000);
+    return () => window.clearTimeout(t);
+  }, [student.dailySessionMinutes, subjectId]);
+
+  // Save lightweight resume checkpoint whenever board or style changes
+  useEffect(() => {
+    saveLessonResumeState({
+      subjectId,
+      lessonTitle: board.title || subject.name,
+      sourceNote: board.sourceNote || '',
+      pageLabel: board.sourcePage,
+      explanationStyle,
+      roleplayMode,
+      challengeLevel,
+      pausedBullet: board.bullets[activeLineIndex],
+      cursor: pageCursor,
+      savedAt: new Date().toISOString(),
+    });
+  }, [
+    subjectId,
+    board.title,
+    board.sourceNote,
+    board.sourcePage,
+    board.bullets,
+    activeLineIndex,
+    explanationStyle,
+    roleplayMode,
+    challengeLevel,
+    pageCursor,
+    subject.name,
+  ]);
 
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -503,7 +602,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
         setIsSpeaking(true);
 
         void (async () => {
-          const clip = await requestKoreTts(clean, abort.signal);
+          const clip = await requestKoreTts(clean, abort.signal, undefined, teacherPersona);
           if (seq !== speakSeqRef.current || abort.signal.aborted || isBreakRef.current || voiceMutedRef.current) {
             return;
           }
@@ -545,7 +644,7 @@ export const Classroom: React.FC<ClassroomProps> = ({
       setIsSpeaking(false);
       controllerRef.current?.notifyTeacherSpeakingEnd();
     },
-    [stopKoreTtsClip]
+    [stopKoreTtsClip, teacherPersona]
   );
 
   // Start local hands-free continuous SpeechRecognition (used in 'local' and 'tts' modes)
@@ -1177,7 +1276,10 @@ export const Classroom: React.FC<ClassroomProps> = ({
         if (health.available && health.liveConfigured && !isBreakRef.current && typeof WebSocket !== 'undefined') {
           setVoiceDiagnostic('نسخة Kore رقم 2 | جاري فتح المكالمة المباشرة مع الأستاذة سونيا...');
           try {
-            const wsUrl = resolveLiveWsUrl(subjectId, student.name || 'البطل');
+            const wsUrl = resolveLiveWsUrl(subjectId, student.name || 'البطل', {
+              persona: teacherPersona,
+              grade: student.grade,
+            });
 
             const ws = new WebSocket(wsUrl);
             liveWsRef.current = ws;
@@ -1197,7 +1299,27 @@ export const Classroom: React.FC<ClassroomProps> = ({
               setVoiceDiagnostic('نسخة Kore رقم 2 | متصل بخادم الصوت الطبيعي Kore (مباشر) ✅');
               const ctxText = buildCurriculumContext(curriculumFilesRef.current, subjectId);
               try {
-                ws.send(JSON.stringify({ type: 'init', curriculumContext: ctxText }));
+                const subCorrections = ownerCorrections
+                  .filter((c) => c.subjectId === subjectId)
+                  .slice(0, 8)
+                  .map((c) => `بدلاً من «${c.wrongStatement}» قُل: «${c.correctedStatement}»`);
+                const subMistakes = dueMistakes
+                  .filter((m) => m.subjectId === subjectId)
+                  .slice(0, 5)
+                  .map((m) => `${m.lessonTitle}: ${m.reason}`);
+                ws.send(
+                  JSON.stringify({
+                    type: 'init',
+                    curriculumContext: ctxText,
+                    teacherPersona,
+                    studentGrade: student.grade,
+                    explanationStyle,
+                    roleplayMode,
+                    challengeLevel,
+                    ownerCorrections: subCorrections,
+                    recentMistakes: subMistakes,
+                  })
+                );
               } catch {}
             };
 
@@ -1509,6 +1631,44 @@ export const Classroom: React.FC<ClassroomProps> = ({
       setHighlightInput(false);
       questionsAskedRef.current.push(cleaned);
 
+      // Phase 2 safety boundary: detect child distress/risk (teacher only, NOT doctor)
+      const safety = detectChildDistressOrRisk(cleaned);
+      if (safety.triggered) {
+        setChatLog((prev) => [
+          ...prev.slice(-14),
+          { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
+          { id: `safe_${Date.now() + 1}`, sender: 'sonia', text: safety.calmResponse, via: 'text' },
+        ]);
+        speakArabic(safety.calmResponse);
+        void onTriggerSafetyAlert?.({
+          studentName: student.name,
+          subjectId,
+          studentMessage: cleaned.slice(0, 600),
+          calmResponse: safety.calmResponse,
+          parentEmail: student.parentEmail || '',
+          parentNotified: Boolean(student.parentEmail),
+        });
+        return;
+      }
+
+      // Phase 2 local cognitive measurement (memory / understanding / intelligence)
+      const responseSeconds = Math.max(1, Math.round((Date.now() - lastTeacherAskAtRef.current) / 1000));
+      const cog = evaluateLocalCognitiveTurn({
+        studentMessage: cleaned,
+        targetLine: boardRef.current.bullets[activeLineIndex] || boardRef.current.title || '',
+        responseSeconds,
+        currentScores: cognitiveScores,
+      });
+      setCognitiveScores(cog.scores);
+      setCognitiveHint(cog.hint);
+      const nextStyle = cog.shouldSwitchStyle
+        ? nextDifferentExplanationStyle(explanationStyle)
+        : explanationStyle;
+      const nextLevel = stepChallengeLevel(challengeLevel, cog.recommendedStep);
+      if (cog.shouldSwitchStyle) setExplanationStyle(nextStyle);
+      if (cog.recommendedStep !== 'keep') setChallengeLevel(nextLevel);
+      lastTeacherAskAtRef.current = Date.now();
+
       // In live Kore mode (server WS or Firebase AI Logic), stop Sonia immediately and send message straight to her!
       if (
         voiceModeRef.current === 'live' &&
@@ -1537,45 +1697,112 @@ export const Classroom: React.FC<ClassroomProps> = ({
         { id: `st_${Date.now()}`, sender: 'student', text: cleaned, via },
       ]);
 
-      // If HTTP backend (/api/sonia-chat + /api/sonia-tts) is available even if WSS dropped, reply with real Kore voice
-      if (backendTtsAvailableRef.current) {
+      const runLocalStyledFallback = (notice?: string) => {
+        const local = buildStyledLocalExplanation({
+          studentName: student.name || 'البطل',
+          subjectId,
+          style: nextStyle,
+          roleplayMode,
+          challengeLevel: nextLevel,
+          personaId: teacherPersona,
+          grade: student.grade,
+          curriculumFiles: curriculumFilesRef.current,
+          lessonTitle: boardRef.current.title,
+          ownerCorrections,
+        });
+        setChatLog((prev) => [
+          ...prev.slice(-12),
+          { id: `loc_${Date.now() + 1}`, sender: 'sonia', text: local.reply, via: 'text' },
+        ]);
+        setBoard({
+          title: boardRef.current.title || subject.name,
+          subtitle: `${subject.name} • ${personaCfg.displayName}${notice ? ` (${notice})` : ''}`,
+          bullets: local.bullets,
+          trickQuestion: local.trickQuestion,
+          sourceNote: local.sourceNote,
+          inCurriculum: local.inCurriculum,
+          explanationStyle: nextStyle,
+          roleplayMode,
+          challengeLevel: nextLevel,
+        });
+        setRevealedCount(local.bullets.length);
+        onLogUtterance?.({
+          subjectId,
+          lessonTitle: boardRef.current.title || subject.name,
+          studentMessage: cleaned,
+          soniaReply: local.reply,
+          explanationStyle: nextStyle,
+          sourceNote: local.sourceNote,
+        });
+        speakArabic(local.reply);
+      };
+
+      // If HTTP backend (/api/sonia-chat + /api/sonia-tts) is available even if WSS dropped, reply with real Kore/Charon voice
+      if (backendTtsAvailableRef.current && !isOffline) {
         const ctxText = buildCurriculumContext(curriculumFilesRef.current, subjectId);
+        const subCorrections = ownerCorrections
+          .filter((c) => c.subjectId === subjectId)
+          .slice(0, 8)
+          .map((c) => `بدلاً من «${c.wrongStatement}» قُل: «${c.correctedStatement}»`);
+        const subMistakes = dueMistakes
+          .filter((m) => m.subjectId === subjectId)
+          .slice(0, 5)
+          .map((m) => `${m.lessonTitle}: ${m.reason}`);
+
         void (async () => {
           const chatReply = await requestSoniaChat({
             message: cleaned,
             subjectId,
             studentName: student.name || 'البطل',
             curriculumContext: ctxText,
+            teacherPersona,
+            studentGrade: student.grade,
+            explanationStyle: nextStyle,
+            roleplayMode,
+            challengeLevel: nextLevel,
+            pausedPoint: boardRef.current.bullets[activeLineIndex] || '',
+            ownerCorrections: subCorrections,
+            recentMistakes: subMistakes,
           });
           if (!mountedRef.current) return;
+          if (chatReply?.quota) onQuotaChange?.(chatReply.quota);
+
+          if (chatReply?.fallbackRequired) {
+            runLocalStyledFallback('وضع المكتبة المحلية بعد نفاد الحصة');
+            return;
+          }
           if (!chatReply?.reply) {
             backendTtsAvailableRef.current = false;
-            setVoiceDiagnostic('نسخة Kore رقم 2 | انقطع خادم الصوت الطبيعي — جاري إعادة الاتصال...');
-            setChatLog((prev) => [
-              ...prev.slice(-12),
-              {
-                id: `err_${Date.now()}`,
-                sender: 'sonia',
-                text: 'انقطع الاتصال بخادم الصوت الطبيعي الآن، جاري إيقاظ الخادم وإعادة الاتصال تلقائياً...',
-                via: 'text',
-              },
-            ]);
+            runLocalStyledFallback('وضع المكتبة المحلية');
             triggerReconnectNow();
             return;
           }
+          if (typeof chatReply.memoryScore === 'number' && typeof chatReply.understandingScore === 'number' && typeof chatReply.intelligenceScore === 'number') {
+            setCognitiveScores({
+              memory: chatReply.memoryScore,
+              understanding: chatReply.understandingScore,
+              intelligence: chatReply.intelligenceScore,
+            });
+          }
+          if (chatReply.cognitiveHint) setCognitiveHint(chatReply.cognitiveHint);
+
           setChatLog((prev) => [
             ...prev.slice(-12),
             { id: `so_${Date.now() + 1}`, sender: 'sonia', text: chatReply.reply, via: 'text' },
           ]);
           setBoard({
             title: chatReply.boardTitle || boardRef.current.title,
-            subtitle: `${subject.name} • الأستاذة سونيا (صوت Kore الطبيعي)`,
+            subtitle: `${subject.name} • ${personaCfg.displayName}`,
             bullets:
               Array.isArray(chatReply.boardBullets) && chatReply.boardBullets.length > 0
                 ? chatReply.boardBullets
                 : boardRef.current.bullets,
+            trickQuestion: chatReply.boardTrickQuestion || boardRef.current.trickQuestion,
             sourceNote: chatReply.sourceNote || boardRef.current.sourceNote,
             inCurriculum: Boolean(chatReply.inCurriculum),
+            explanationStyle: nextStyle,
+            roleplayMode,
+            challengeLevel: nextLevel,
           });
           setRevealedCount(
             Array.isArray(chatReply.boardBullets) && chatReply.boardBullets.length > 0
@@ -1584,6 +1811,14 @@ export const Classroom: React.FC<ClassroomProps> = ({
           );
           setActiveLineIndex(0);
           setActiveWordIndex(0);
+          onLogUtterance?.({
+            subjectId,
+            lessonTitle: chatReply.boardTitle || boardRef.current.title || subject.name,
+            studentMessage: cleaned,
+            soniaReply: chatReply.reply,
+            explanationStyle: nextStyle,
+            sourceNote: chatReply.sourceNote || boardRef.current.sourceNote,
+          });
           speakArabic(chatReply.reply);
           if (!liveConnectedRef.current) {
             scheduleReconnect(5000);
@@ -1592,29 +1827,34 @@ export const Classroom: React.FC<ClassroomProps> = ({
         return;
       }
 
-      // Voice server is down: NEVER turn student speech into offline curriculum search.
-      // Show clear connection error and trigger automatic wake-up & reconnect immediately.
-      setVoiceDiagnostic('نسخة Kore رقم 2 | خادم الصوت الطبيعي غير متصل — جاري إعادة الاتصال الآن...');
-      setChatLog((prev) => [
-        ...prev.slice(-12),
-        {
-          id: `err_${Date.now() + 1}`,
-          sender: 'sonia',
-          text: 'تعذر الوصول لخادم الصوت الطبيعي حالياً. جاري إيقاظ الخادم وإعادة الاتصال تلقائياً...',
-          via: 'text',
-        },
-      ]);
-      triggerReconnectNow();
+      // Offline or voice server temporarily unreachable: teach strictly from uploaded library locally
+      runLocalStyledFallback(isOffline ? 'بدون إنترنت' : 'مكتبة محلية');
+      if (!isOffline) triggerReconnectNow();
     },
     [
+      activeLineIndex,
+      challengeLevel,
+      cognitiveScores,
+      dueMistakes,
+      explanationStyle,
       fallbackFromLive,
       interruptSoniaImmediately,
+      isOffline,
+      onLogUtterance,
+      onQuotaChange,
+      onTriggerSafetyAlert,
+      ownerCorrections,
+      personaCfg.displayName,
+      roleplayMode,
       scheduleReconnect,
       speakArabic,
       stopSpeech,
+      student.grade,
       student.name,
+      student.parentEmail,
       subject.name,
       subjectId,
+      teacherPersona,
       triggerReconnectNow,
     ]
   );
@@ -1852,6 +2092,16 @@ export const Classroom: React.FC<ClassroomProps> = ({
               <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
+                  onClick={() => setShowLessonTools(true)}
+                  title="أدوات الشرح والمكتبة"
+                  aria-label="أدوات الشرح"
+                  className="h-8 rounded-full border border-[#d4af37]/80 bg-[#fff8e6] text-[#0c2246] px-2 text-[9.5px] font-black flex items-center gap-1 cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#9b6e19]" />
+                  <span className="hidden sm:inline">أدوات الشرح</span>
+                </button>
+                <button
+                  type="button"
                   onClick={handleManualSaveReport}
                   title="حفظ تقرير الحصة لولي الأمر"
                   aria-label="حفظ تقرير الحصة"
@@ -1888,6 +2138,47 @@ export const Classroom: React.FC<ClassroomProps> = ({
                     عرض
                   </button>
                 )}
+              </div>
+            )}
+
+            {breakReminderShown && (
+              <div className="shrink-0 mb-1.5 rounded-xl bg-sky-50 border border-sky-300 px-2.5 py-1 text-[10px] font-bold text-sky-900 flex items-center justify-between gap-2">
+                <span>عدّت {student.dailySessionMinutes || 15} دقيقة تركيز — خد راحة 3 دقايق واشرب مية!</span>
+                <button
+                  type="button"
+                  onClick={() => setBreakReminderShown(false)}
+                  className="shrink-0 underline font-black cursor-pointer"
+                >
+                  تمام
+                </button>
+              </div>
+            )}
+
+            {!resumeDismissed && savedResume && savedResume.lessonTitle && savedResume.lessonTitle !== board.title && (
+              <div className="shrink-0 mb-1.5 rounded-xl bg-amber-50 border border-amber-300 px-2.5 py-1 text-[10px] font-bold text-amber-900 flex items-center justify-between gap-2">
+                <span className="truncate">كمّل من آخر نقطة وقفت عندها: {savedResume.lessonTitle}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExplanationStyle(savedResume.explanationStyle);
+                      setRoleplayMode(savedResume.roleplayMode);
+                      setChallengeLevel(savedResume.challengeLevel);
+                      setResumeDismissed(true);
+                      handleStudentTurn(`كمّل معايا درس ${savedResume.lessonTitle} من حيث وقفنا`, 'text');
+                    }}
+                    className="underline font-black cursor-pointer"
+                  >
+                    استكمال
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResumeDismissed(true)}
+                    className="opacity-70 cursor-pointer"
+                  >
+                    تجاهل
+                  </button>
+                </div>
               </div>
             )}
 
@@ -2063,6 +2354,67 @@ export const Classroom: React.FC<ClassroomProps> = ({
             />
           </div>
         </div>
+      )}
+      {showLessonTools && (
+        <LessonControlsDrawer
+          open={showLessonTools}
+          onClose={() => setShowLessonTools(false)}
+          subjectId={subjectId}
+          curriculumFiles={curriculumFiles}
+          teacherPersona={teacherPersona}
+          explanationStyle={explanationStyle}
+          roleplayMode={roleplayMode}
+          challengeLevel={challengeLevel}
+          cognitiveScores={cognitiveScores}
+          cognitiveHint={cognitiveHint}
+          lessonTitle={board.title}
+          lessonMapPoints={board.bullets}
+          sourceNote={board.sourceNote || ''}
+          quotaStatus={quotaStatus}
+          isOffline={isOffline}
+          onSelectLibraryLesson={(lessonTitle, sourceFileTitle, pageLabel, pageText) => {
+            const lines = splitPageIntoLines(pageText).slice(0, 6);
+            setBoard({
+              title: lessonTitle,
+              subtitle: `${subject.name} • ${personaCfg.displayName}`,
+              bullets: lines.length > 0 ? lines : [pageText.slice(0, 140)],
+              sourceNote: `من ${sourceFileTitle} — ${pageLabel}`,
+              sourceFile: sourceFileTitle,
+              sourcePage: pageLabel,
+              inCurriculum: true,
+              explanationStyle,
+              roleplayMode,
+              challengeLevel,
+            });
+            setRevealedCount(Math.max(1, lines.length));
+            setActiveLineIndex(0);
+            setActiveWordIndex(0);
+            setShowLessonTools(false);
+            handleStudentTurn(`اشرحلي درس ${lessonTitle} من ${sourceFileTitle} (${pageLabel})`, 'text');
+          }}
+          onChangeStyle={(st) => setExplanationStyle(st)}
+          onChangeRoleplay={(rm) => setRoleplayMode(rm)}
+          onChangeChallengeLevel={(lv) => setChallengeLevel(lv)}
+          onRequestExplainNow={() => {
+            handleStudentTurn(
+              `اشرحلي «${board.title}» بأسلوب جديد واختم بسؤال بالملاوعة على مستوى التحدي الحالي`,
+              'text'
+            );
+          }}
+          onSaveSummaryMastery={async (item) => {
+            await onSaveLessonMastery?.(item);
+            if (!item.mastered && onAddMistake) {
+              await onAddMistake({
+                subjectId: item.subjectId,
+                lessonTitle: item.lessonTitle,
+                questionText: `لخّص درس «${item.lessonTitle}» بكلامك`,
+                studentAnswer: (item.studentSummary || '').slice(0, 180),
+                correctAnswer: item.points.slice(0, 2).join(' — '),
+                reason: item.summaryFeedback || 'توجد نقاط ناقصة في التلخيص',
+              });
+            }
+          }}
+        />
       )}
     </div>
   );
