@@ -180,26 +180,36 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
             />
           </div>
         )}
-        {pipeline.failedItems.length > 0 && (
-          <div>
-            <button
-              type="button"
-              onClick={() => setShowFailures((v) => !v)}
-              className="text-[10px] font-bold text-amber-300 underline cursor-pointer"
-            >
-              {pipeline.failedItems.length} عنصر يحتاج متابعة (اضغطي لعرض السبب بالعربي)
-            </button>
-            {showFailures && (
-              <ul className="mt-1 space-y-0.5 text-[10px] text-amber-100 bg-white/5 rounded-lg p-2 max-h-28 overflow-y-auto">
-                {pipeline.failedItems.map((fi) => (
-                  <li key={fi.id}>
-                    • <strong>{fi.title}:</strong> {fi.reason}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
+        {pipeline.failedItems.length > 0 && (() => {
+          const grouped = new Map<string, { title: string; count: number; reason: string }>();
+          for (const fi of pipeline.failedItems) {
+            const key = fi.title.replace(/\s*\(ص\s*\d+\)/g, '').trim();
+            const cur = grouped.get(key) || { title: key, count: 0, reason: fi.reason };
+            cur.count += 1;
+            grouped.set(key, cur);
+          }
+          const summaryList = Array.from(grouped.values());
+          return (
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowFailures((v) => !v)}
+                className="text-[10px] font-bold text-amber-300 underline cursor-pointer"
+              >
+                {summaryList.length} كتاب يحتاج متابعة ({pipeline.failedItems.length} صفحة متعدية — اضغطي لعرض التفاصيل)
+              </button>
+              {showFailures && (
+                <ul className="mt-1 space-y-1 text-[10px] text-amber-100 bg-white/5 rounded-lg p-2 max-h-32 overflow-y-auto">
+                  {summaryList.map((g) => (
+                    <li key={g.title} className="leading-relaxed">
+                      • <strong>{g.title}:</strong> عدد الصفحات الناقصة ({g.count}) — {g.reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Tiny non-blocking notifications when a book becomes ready or missing file found */}

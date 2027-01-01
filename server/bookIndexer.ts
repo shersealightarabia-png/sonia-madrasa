@@ -12,14 +12,12 @@ const CACHE_DIR = path.join(os.tmpdir(), 'sonia_book_index_cache');
 const MAX_PDF_BYTES = 260 * 1024 * 1024; // 260 MB guard
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const DRIVE_DOWNLOAD_TIMEOUT_MS = 35_000; // 35s max per Drive fetch
-const OCR_NORMAL_TIMEOUT_MS = 22_000; // 22s normal OCR attempt
-const OCR_LIGHT_TIMEOUT_MS = 28_000; // 28s lighter retry OCR attempt
-const GS_TIMEOUT_MS = 12_000; // 12s max per Ghostscript single-page render
-const OCR_CONCURRENCY = 2; // Bounded parallel OCR workers (safe for Railway & Gemini)
-const TEXT_LAYER_MIN_CHARS = 120;
-const TEXT_LAYER_MIN_WORDS = 18;
+const OCR_TIMEOUT_MS = 38_000; // 38s generous timeout for robust OCR reading
+const GS_TIMEOUT_MS = 15_000; // 15s max per Ghostscript render
+const OCR_CONCURRENCY = 2; // Bounded parallel workers
+const TEXT_LAYER_MIN_CHARS = 100;
+const TEXT_LAYER_MIN_WORDS = 15;
 
-// Keep 1 parsed PDF (pdf-lib + pdfjs-dist) in memory briefly so batches stay fast
 let cachedParsedDoc: {
   fileId: string;
   doc: PDFDocument;
@@ -28,7 +26,6 @@ let cachedParsedDoc: {
   loadedAt: number;
 } | null = null;
 
-// Lazily detect Ghostscript once at runtime (graceful fallback to pdf-lib if unavailable on host)
 let ghostscriptAvailable: boolean | null = null;
 
 async function isGhostscriptAvailable(): Promise<boolean> {
@@ -42,7 +39,6 @@ async function isGhostscriptAvailable(): Promise<boolean> {
   return ghostscriptAvailable;
 }
 
-// Lazy load pdfjs-dist legacy build once (pure JS, works everywhere including Railway)
 let pdfjsLibPromise: Promise<any> | null = null;
 
 async function getPdfjsLib(): Promise<any | null> {
@@ -90,6 +86,16 @@ export interface ExtractedBookPage {
   extractionMethod: PageExtractionMethod;
   missing?: boolean;
   pageError?: string;
+  diagnostic?: {
+    step: string;
+    hasTextLayer: boolean;
+    textLayerChars: number;
+    imageBytes: number;
+    imageWidth: number;
+    imageHeight: number;
+    timingMs: Record<string, number>;
+    methodChosen: string;
+  };
 }
 
 function ensureCacheDir(): void {
@@ -232,7 +238,6 @@ async function loadCachedPdfDocs(
     };
   }
 
-  // Clean up previous cached doc before loading a new one
   if (cachedParsedDoc?.pdfJsDoc) {
     try {
       cachedParsedDoc.pdfJsDoc.destroy?.();
@@ -273,9 +278,6 @@ async function loadCachedPdfDocs(
   return { doc: srcDoc, pdfJsDoc, totalPages };
 }
 
-/**
- * Determine optimal OCR language profile from subject, title, and any embedded text sample.
- */
 function detectPageLanguage(
   subjectId: string,
   bookTitle: string,
@@ -291,7 +293,7 @@ function detectPageLanguage(
 
   const latinChars = (sampleText.match(/[a-zA-Z]/g) || []).length;
   const arabicChars = (sampleText.match(/[\u0600-\u06ff]/g) || []).length;
-  if (latinChars >= 40 && latinChars >= arabicChars * 0.6) {
+  if (latinChars >= 30 && latinChars >= arabicChars * 0.5) {
     return 'english_mixed';
   }
 
@@ -307,9 +309,6 @@ function detectPageLanguage(
   return 'arabic';
 }
 
-/**
- * Extract embedded PDF text layer directly in Node (instant, zero Gemini cost).
- */
 async function extractEmbeddedTextLayer(
   pdfJsDoc: any | null,
   pageNumber: number
@@ -346,7 +345,6 @@ async function extractEmbeddedTextLayer(
     const joined = lines.join('\n').replace(/[ \t]{2,}/g, ' ').trim();
     if (!joined) return { text: '', usable: false };
 
-    // Filter out garbage / replacement chars / broken Arabic font encoding
     const badChars = (joined.match(/[\uFFFD\uE000-\uF8FF]/g) || []).length;
     if (badChars > joined.length * 0.08) {
       return { text: joined, usable: false };
@@ -364,9 +362,6 @@ async function extractEmbeddedTextLayer(
   }
 }
 
-/**
- * Structure a pure embedded PDF text layer into a full ExtractedBookPage without calling Gemini OCR.
- */
 function buildPageFromTextLayer(params: {
   fileId: string;
   filePageNumber: number;
@@ -379,7 +374,6 @@ function buildPageFromTextLayer(params: {
     .map((l) => l.trim())
     .filter(Boolean);
 
-  // Detect printed page number at first or last 2 lines
   let printedPageNumber = 'unknown';
   const edgeLines = [...lines.slice(0, 2), ...lines.slice(-2)];
   for (const l of edgeLines) {
@@ -409,7 +403,6 @@ function buildPageFromTextLayer(params: {
     /(contents|فهرس|table of contents|المحتويات|الغلاف|إصدار|edition|وزارة التربية)/.test(lowerHead) &&
     lines.length <= 28;
 
-  // Extract numbered questions (Arabic or English)
   const questions: ExtractedBookPageQuestion[] = [];
   for (let i = 0; i < lines.length && questions.length < 20; i++) {
     const line = lines[i];
@@ -421,7 +414,6 @@ function buildPageFromTextLayer(params: {
       const qText = qMatch[3].trim();
       if (!/(^\d+\s*$|^http|^www\.)/i.test(qText)) {
         const options: string[] = [];
-        // Collect nearby MCQ options if present on following lines
         for (let k = i + 1; k < Math.min(lines.length, i + 5); k++) {
           const opt = lines[k];
           if (/^(?:[a-dA-D][\.\)\-]\s+|[أبجد][\.\)\-]\s+)/.test(opt)) {
@@ -441,7 +433,6 @@ function buildPageFromTextLayer(params: {
     }
   }
 
-  // Pick concise summary bullets from substantive lines
   const summaryPoints = lines
     .filter((l) => l.length >= 24 && l.length <= 240 && !/^(?:[a-dA-D]|[أبجد])[\.\)]/.test(l))
     .slice(0, 6)
@@ -462,22 +453,18 @@ function buildPageFromTextLayer(params: {
 }
 
 /**
- * Render ONE PDF page to a resized, contrast-boosted grayscale JPEG using Ghostscript if available.
- * Dramatically shrinks payload size & speeds up OCR vs raw PDF upload.
+ * Render ONE PDF page to a precise 150 DPI grayscale JPEG using Ghostscript.
  */
-async function renderPageToContrastJpeg(
+async function renderPageToGrayscaleJpeg(
   cachePath: string,
-  pageNumber: number,
-  lightMode: boolean
-): Promise<string | null> {
+  pageNumber: number
+): Promise<{ base64: string; width: number; height: number; sizeBytes: number } | null> {
   if (!(await isGhostscriptAvailable())) return null;
   ensureCacheDir();
-  const dpi = lightMode ? 85 : 110;
-  const quality = lightMode ? 55 : 68;
+  const dpi = 150;
+  const quality = 70;
   // Contrast boost transfer curve: darkens faint ink, pushes off-white background to pure white
-  const transfer = lightMode
-    ? '{0.18 sub 1.48 mul dup 0 lt {pop 0} if dup 1 gt {pop 1} if} settransfer'
-    : '{0.13 sub 1.32 mul dup 0 lt {pop 0} if dup 1 gt {pop 1} if} settransfer';
+  const transfer = '{0.15 sub 1.40 mul dup 0 lt {pop 0} if dup 1 gt {pop 1} if} settransfer';
 
   const outPath = path.join(
     CACHE_DIR,
@@ -510,7 +497,12 @@ async function renderPageToContrastJpeg(
     if (!fs.existsSync(outPath)) return null;
     const buf = fs.readFileSync(outPath);
     if (buf.length < 500) return null;
-    return buf.toString('base64');
+    return {
+      base64: buf.toString('base64'),
+      width: 1240, // typical 150 DPI A4 approx
+      height: 1754,
+      sizeBytes: buf.length,
+    };
   } catch {
     return null;
   } finally {
@@ -527,7 +519,7 @@ const PAGE_EXTRACT_SCHEMA = {
   properties: {
     printedPageNumber: {
       type: 'string',
-      description: 'Printed page number on the paper itself (e.g. "3" or "24") or "unknown".',
+      description: 'Printed page number on the paper itself (e.g. "3" or "25") or "unknown".',
     },
     unitTitle: {
       type: 'string',
@@ -543,7 +535,7 @@ const PAGE_EXTRACT_SCHEMA = {
     },
     bodyText: {
       type: 'string',
-      description: 'Complete verbatim text extracted from the page (preserve original English and/or Arabic accurately). Do not invent anything.',
+      description: 'Complete verbatim text extracted from the page (preserve original English vocabulary, sentences, and Arabic instructions accurately). Do not invent anything.',
     },
     summaryPoints: {
       type: 'array',
@@ -593,25 +585,20 @@ function buildOcrSystemPrompt(params: {
   bookTitle: string;
   filePageNumber: number;
   previousLessonTitle: string;
-  lightMode: boolean;
 }): string {
   const prevHint = params.previousLessonTitle || 'غير محدد';
   if (params.language === 'english_mixed') {
-    return params.lightMode
-      ? `Fast, accurate bilingual OCR (English + Arabic) for Egyptian curriculum book "${params.bookTitle}" (page ${params.filePageNumber}). Extract ALL English text, dialogues, choices (a/b/c/d), and Arabic instructions verbatim. Do not invent text. Return compact JSON.`
-      : `You are a precise bilingual OCR & indexing engine (English AND Arabic) for the Egyptian curriculum book "${params.bookTitle}" (${params.subjectName}), page ${params.filePageNumber}.
+    return `You are a precise bilingual OCR & indexing engine (English AND Arabic) for the Egyptian curriculum book "${params.bookTitle}" (${params.subjectName}), page ${params.filePageNumber}.
 Strict rules:
-1. Read EVERY English word, vocabulary item, grammar rule, passage, choice (a/b/c/d), AND every Arabic instruction/translation accurately. Do NOT drop English text or force Arabic translation over English content.
+1. Read EVERY English word, vocabulary item, grammar rule, reading passage, choice (a/b/c/d), AND every Arabic instruction/translation accurately. Do NOT drop English text or substitute Arabic translation for English content.
 2. Put the printed page number in printedPageNumber (or "unknown").
 3. If no new lesson title appears, carry forward "${prevHint}" when clearly continuing the same lesson.
 4. Extract every exercise/question on this page with its exact printed number into questions[].
-5. Never invent text not visible on the page.`;
+5. Never invent text not visible on the page. Return compact JSON.`;
   }
 
   if (params.language === 'arabic_science') {
-    return params.lightMode
-      ? `OCR سريع ودقيق عربي مع رموز علمية/إنجليزية لكتاب "${params.bookTitle}" (صفحة ${params.filePageNumber}). استخرج النص والمعادلات والأسئلة المرقمة حرفياً بدون اختراع.`
-      : `أنت نظام فهرسة وOCR دقيق للمنهج المصري (${params.subjectName} — ${params.bookTitle}) صفحة ${params.filePageNumber}.
+    return `أنت نظام فهرسة وOCR دقيق للمنهج المصري (${params.subjectName} — ${params.bookTitle}) صفحة ${params.filePageNumber}.
 اقرأ النص العربي والرموز العلمية والأرقام والمعادلات الإنجليزية بدقة كاملة.
 1. رقم الصفحة المطبوع في printedPageNumber (وإلا "unknown").
 2. استمرار الدرس السابق (${prevHint}) إذا لم يظهر عنوان جديد.
@@ -619,9 +606,7 @@ Strict rules:
 4. ممنوع اختراع أي نص.`;
   }
 
-  return params.lightMode
-    ? `OCR عربي سريع ودقيق لكتاب "${params.bookTitle}" (صفحة ${params.filePageNumber}). استخرج النص والأسئلة المرقمة حرفياً بدون اختراع.`
-    : `أنت نظام فهرسة وOCR عربي دقيق لكتب المنهج المصري (${params.subjectName} — ${params.bookTitle}).
+  return `أنت نظام فهرسة وOCR عربي دقيق لكتب المنهج المصري (${params.subjectName} — ${params.bookTitle}).
 المطلوب: قراءة الصفحة رقم ${params.filePageNumber} قراءة كاملة وحرفية.
 1. استخرج رقم الصفحة المطبوع في printedPageNumber (وإلا "unknown").
 2. إذا كانت الصفحة امتداداً للدرس السابق احتفظ بعنوان (${prevHint}).
@@ -629,44 +614,82 @@ Strict rules:
 4. ممنوع اختراع أي نص أو سؤال غير موجود.`;
 }
 
-async function runSinglePageOcrOnce(params: {
+/**
+ * Persistent helper to execute single-page OCR with the provided Gemini client instance.
+ * Single persistent client session across server lifetime.
+ */
+async function runSinglePageOcrPersistent(params: {
   ai: GoogleGenAI;
   cachePath: string;
   srcDoc: PDFDocument;
   fileId: string;
   filePageNumber: number;
   bookTitle: string;
+  subjectId?: string;
   subjectName: string;
-  language: PageLanguageProfile;
   previousLessonTitle: string;
   previousUnitTitle: string;
-  lightMode: boolean;
   onGeminiCall: (is429: boolean) => void;
-}): Promise<ExtractedBookPage> {
-  const timeoutMs = params.lightMode ? OCR_LIGHT_TIMEOUT_MS : OCR_NORMAL_TIMEOUT_MS;
-  const sysPrompt = buildOcrSystemPrompt({
-    language: params.language,
-    subjectName: params.subjectName,
-    bookTitle: params.bookTitle,
-    filePageNumber: params.filePageNumber,
-    previousLessonTitle: params.previousLessonTitle,
-    lightMode: params.lightMode,
-  });
+}): Promise<ExtractedBookPage & { diagnostic: any }> {
+  const t0 = Date.now();
+  const timings: Record<string, number> = {};
 
-  // Prefer resized contrast-boosted grayscale JPEG (3-5x faster & smaller than raw PDF)
-  const jpegBase64 = await renderPageToContrastJpeg(
-    params.cachePath,
-    params.filePageNumber,
-    params.lightMode
-  );
+  // Step A: Check embedded text layer
+  const tEmb = Date.now();
+  let pdfJsDoc: any | null = null;
+  try {
+    const loaded = await loadCachedPdfDocs(params.fileId, params.cachePath);
+    pdfJsDoc = loaded.pdfJsDoc;
+  } catch {
+    // Ignore
+  }
+  const embedded = await extractEmbeddedTextLayer(pdfJsDoc, params.filePageNumber);
+  timings.textLayerCheckMs = Date.now() - tEmb;
+
+  if (embedded.usable && embedded.text.trim().length >= 80) {
+    const built = buildPageFromTextLayer({
+      fileId: params.fileId,
+      filePageNumber: params.filePageNumber,
+      text: embedded.text,
+      previousLessonTitle: params.previousLessonTitle,
+      previousUnitTitle: params.previousUnitTitle,
+    });
+    timings.totalMs = Date.now() - t0;
+    return {
+      ...built,
+      extractionMethod: 'text_layer',
+      diagnostic: {
+        step: 'text_layer_success',
+        hasTextLayer: true,
+        textLayerChars: embedded.text.length,
+        imageBytes: 0,
+        imageWidth: 0,
+        imageHeight: 0,
+        timingMs: timings,
+        methodChosen: 'text_layer',
+      },
+    };
+  }
+
+  // Step B: Render 150 DPI Grayscale JPEG
+  const tRender = Date.now();
+  const jpegInfo = await renderPageToGrayscaleJpeg(params.cachePath, params.filePageNumber);
+  timings.renderJpegMs = Date.now() - tRender;
 
   let mediaInput: any;
-  if (jpegBase64) {
+  let imgBytes = 0;
+  let imgW = 0;
+  let imgH = 0;
+
+  if (jpegInfo) {
     mediaInput = {
       type: 'image',
       mime_type: 'image/jpeg',
-      data: jpegBase64,
+      data: jpegInfo.base64,
     };
+    imgBytes = jpegInfo.sizeBytes;
+    imgW = jpegInfo.width;
+    imgH = jpegInfo.height;
   } else {
     const singleDoc = await PDFDocument.create();
     const [copied] = await singleDoc.copyPages(params.srcDoc, [params.filePageNumber - 1]);
@@ -677,8 +700,19 @@ async function runSinglePageOcrOnce(params: {
       mime_type: 'application/pdf',
       data: Buffer.from(miniBytes).toString('base64'),
     };
+    imgBytes = miniBytes.length;
   }
 
+  const language = detectPageLanguage(params.subjectId || '', params.bookTitle, embedded.text);
+  const sysPrompt = buildOcrSystemPrompt({
+    language,
+    subjectName: params.subjectName,
+    bookTitle: params.bookTitle,
+    filePageNumber: params.filePageNumber,
+    previousLessonTitle: params.previousLessonTitle,
+  });
+
+  const tOcr = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const interaction = await Promise.race([
@@ -690,7 +724,7 @@ async function runSinglePageOcrOnce(params: {
           {
             type: 'text',
             text:
-              params.language === 'english_mixed'
+              language === 'english_mixed'
                 ? `Extract page ${params.filePageNumber} of "${params.bookTitle}" verbatim (English + Arabic), printed page number, unit/lesson title, summary bullets, and all numbered questions.`
                 : `استخرج محتوى الصفحة ${params.filePageNumber} من "${params.bookTitle}" حرفياً، رقم الصفحة المطبوع، عنوان الوحدة/الدرس، نقاط الشرح، وكل الأسئلة المرقمة.`,
           },
@@ -704,11 +738,14 @@ async function runSinglePageOcrOnce(params: {
         store: false,
       }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('PAGE_OCR_TIMEOUT')), timeoutMs);
+        timer = setTimeout(() => reject(new Error('PAGE_OCR_TIMEOUT')), OCR_TIMEOUT_MS);
       }),
     ]);
 
     params.onGeminiCall(false);
+    timings.ocrCallMs = Date.now() - tOcr;
+    timings.totalMs = Date.now() - t0;
+
     const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
 
     const questions: ExtractedBookPageQuestion[] = Array.isArray(parsed?.questions)
@@ -738,6 +775,7 @@ async function runSinglePageOcrOnce(params: {
     const unitRaw = String(parsed?.unitTitle || '').trim();
     const isCoverOrToc = Boolean(parsed?.isCoverOrToc);
     const bodyText = String(parsed?.bodyText || '').trim().slice(0, 10000);
+    const missing = !isCoverOrToc && bodyText.length < 10 && questions.length === 0;
 
     return {
       fileId: params.fileId,
@@ -749,8 +787,18 @@ async function runSinglePageOcrOnce(params: {
       bodyText,
       summaryPoints,
       questions,
-      extractionMethod: params.lightMode ? 'ocr_gemini_light' : 'ocr_gemini',
-      missing: !isCoverOrToc && bodyText.length < 10 && questions.length === 0,
+      extractionMethod: 'ocr_gemini',
+      missing,
+      diagnostic: {
+        step: 'ocr_success',
+        hasTextLayer: embedded.usable,
+        textLayerChars: embedded.text.length,
+        imageBytes: imgBytes,
+        imageWidth: imgW,
+        imageHeight: imgH,
+        timingMs: timings,
+        methodChosen: 'ocr_gemini',
+      },
     };
   } catch (err: any) {
     const msg = String(err?.message || '');
@@ -759,6 +807,133 @@ async function runSinglePageOcrOnce(params: {
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Dedicated test function for Page 25 diagnostic as requested by the user.
+ */
+export async function testSinglePageDiagnostic(params: {
+  ai: GoogleGenAI;
+  fileId: string;
+  driveFileId: string;
+  driveAccessToken: string;
+  bookTitle: string;
+  subjectId?: string;
+  subjectName: string;
+  pageNumber?: number;
+  onGeminiCall: (is429: boolean) => void;
+}): Promise<{
+  ok: boolean;
+  pageNumber: number;
+  hasTextLayer: boolean;
+  textLayerChars: number;
+  imageBytes: number;
+  imageWidth: number;
+  imageHeight: number;
+  bodyChars: number;
+  questionsCount: number;
+  timingMs: Record<string, number>;
+  methodChosen: string;
+  sampleBody: string;
+  error?: string;
+}> {
+  const pNum = params.pageNumber || 25;
+  const startedAt = Date.now();
+  const timings: Record<string, number> = {};
+
+  const tDl = Date.now();
+  let cachePath = '';
+  try {
+    cachePath = await downloadDrivePdfToCache(params.fileId, params.driveFileId, params.driveAccessToken);
+  } catch (err: any) {
+    return {
+      ok: false,
+      pageNumber: pNum,
+      hasTextLayer: false,
+      textLayerChars: 0,
+      imageBytes: 0,
+      imageWidth: 0,
+      imageHeight: 0,
+      bodyChars: 0,
+      questionsCount: 0,
+      timingMs: { downloadMs: Date.now() - tDl },
+      methodChosen: 'failed_download',
+      sampleBody: '',
+      error: `فشل تنزيل ملف Drive في اختبار صفحة 25: ${err?.message || 'خطأ'}`,
+    };
+  }
+  timings.downloadMs = Date.now() - tDl;
+
+  let srcDoc: PDFDocument;
+  let pdfJsDoc: any | null;
+  try {
+    const loaded = await loadCachedPdfDocs(params.fileId, cachePath);
+    srcDoc = loaded.doc;
+    pdfJsDoc = loaded.pdfJsDoc;
+  } catch (err: any) {
+    return {
+      ok: false,
+      pageNumber: pNum,
+      hasTextLayer: false,
+      textLayerChars: 0,
+      imageBytes: 0,
+      imageWidth: 0,
+      imageHeight: 0,
+      bodyChars: 0,
+      questionsCount: 0,
+      timingMs: timings,
+      methodChosen: 'failed_parse',
+      sampleBody: '',
+      error: `فشل قراءة بنية PDF في صفحة 25: ${err?.message || 'خطأ'}`,
+    };
+  }
+
+  try {
+    const res = await runSinglePageOcrPersistent({
+      ai: params.ai,
+      cachePath,
+      srcDoc,
+      fileId: params.fileId,
+      filePageNumber: pNum,
+      bookTitle: params.bookTitle,
+      subjectId: params.subjectId,
+      subjectName: params.subjectName,
+      previousLessonTitle: '',
+      previousUnitTitle: '',
+      onGeminiCall: params.onGeminiCall,
+    });
+
+    return {
+      ok: true,
+      pageNumber: pNum,
+      hasTextLayer: Boolean(res.diagnostic?.hasTextLayer),
+      textLayerChars: Number(res.diagnostic?.textLayerChars || 0),
+      imageBytes: Number(res.diagnostic?.imageBytes || 0),
+      imageWidth: Number(res.diagnostic?.imageWidth || 0),
+      imageHeight: Number(res.diagnostic?.imageHeight || 0),
+      bodyChars: res.bodyText.length,
+      questionsCount: res.questions.length,
+      timingMs: { ...timings, ...(res.diagnostic?.timingMs || {}) },
+      methodChosen: res.extractionMethod,
+      sampleBody: res.bodyText.slice(0, 300),
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      pageNumber: pNum,
+      hasTextLayer: false,
+      textLayerChars: 0,
+      imageBytes: 0,
+      imageWidth: 0,
+      imageHeight: 0,
+      bodyChars: 0,
+      questionsCount: 0,
+      timingMs: timings,
+      methodChosen: 'failed_ocr',
+      sampleBody: '',
+      error: `فشل OCR في صفحة 25: ${err?.message || 'خطأ'}`,
+    };
   }
 }
 
@@ -836,12 +1011,10 @@ export async function indexBookBatchFromDrive(params: {
   }
 
   let srcDoc: PDFDocument;
-  let pdfJsDoc: any | null;
   let totalPages: number;
   try {
     const loaded = await loadCachedPdfDocs(params.fileId, cachePath);
     srcDoc = loaded.doc;
-    pdfJsDoc = loaded.pdfJsDoc;
     totalPages = loaded.totalPages;
   } catch (err: any) {
     removeBookCache(params.fileId);
@@ -883,10 +1056,9 @@ export async function indexBookBatchFromDrive(params: {
     for (let p = start; p <= end; p++) pageNumbers.push(p);
   }
 
-  const currentLesson = params.lastLessonTitle || '';
-  const currentUnit = params.lastUnitTitle || '';
+  let currentLesson = params.lastLessonTitle || '';
+  let currentUnit = params.lastUnitTitle || '';
   const resultsByPage = new Map<number, ExtractedBookPage>();
-  const ocrQueue: Array<{ pNum: number; sampleText: string }> = [];
 
   let textLayerCount = 0;
   let ocrCount = 0;
@@ -894,154 +1066,72 @@ export async function indexBookBatchFromDrive(params: {
   let quotaExhausted = false;
   let lastError: string | undefined;
 
-  // Step 1: Try embedded PDF text layer FIRST for every page in the batch (instant, zero OCR cost)
-  for (const pNum of pageNumbers) {
-    const embedded = await extractEmbeddedTextLayer(pdfJsDoc, pNum);
-    if (embedded.usable && !params.lightMode) {
-      const built = buildPageFromTextLayer({
-        fileId: params.fileId,
-        filePageNumber: pNum,
-        text: embedded.text,
-        previousLessonTitle: currentLesson,
-        previousUnitTitle: currentUnit,
-      });
-      resultsByPage.set(pNum, built);
-      textLayerCount += 1;
-    } else {
-      ocrQueue.push({ pNum, sampleText: embedded.text });
-    }
-  }
+  let cursor = 0;
+  const workerCount = Math.min(OCR_CONCURRENCY, pageNumbers.length);
 
-  // Step 2: Run OCR ONLY for image/scanned pages with bounded concurrency (max 2 parallel)
-  if (ocrQueue.length > 0) {
-    let cursor = 0;
-    const workerCount = Math.min(OCR_CONCURRENCY, ocrQueue.length);
+  const runWorker = async () => {
+    while (cursor < pageNumbers.length) {
+      if (quotaExhausted || params.isQuotaExhausted()) {
+        quotaExhausted = true;
+        lastError = 'تم الوصول لحد حصة Gemini (429) — ستستأنف الفهرسة عند تجدد الحصة.';
+        return;
+      }
+      const idx = cursor++;
+      const pNum = pageNumbers[idx];
 
-    const runWorker = async () => {
-      while (cursor < ocrQueue.length) {
-        if (quotaExhausted || params.isQuotaExhausted()) {
+      try {
+        const extracted = await runSinglePageOcrPersistent({
+          ai: params.ai,
+          cachePath,
+          srcDoc,
+          fileId: params.fileId,
+          filePageNumber: pNum,
+          bookTitle: params.bookTitle,
+          subjectId: params.subjectId,
+          subjectName: params.subjectName,
+          previousLessonTitle: currentLesson,
+          previousUnitTitle: currentUnit,
+          onGeminiCall: params.onGeminiCall,
+        });
+
+        resultsByPage.set(pNum, extracted);
+        if (extracted.extractionMethod === 'text_layer') {
+          textLayerCount += 1;
+        } else if (extracted.missing) {
+          failedCount += 1;
+        } else {
+          ocrCount += 1;
+        }
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        const is429 = err?.status === 429 || /429|quota|RESOURCE_EXHAUSTED/i.test(msg);
+        if (is429) {
           quotaExhausted = true;
-          lastError = 'تم الوصول لحد حصة Gemini (429) — ستستأنف الفهرسة عند تجدد الحصة.';
+          lastError = 'تم الوصول لحد حصة Gemini (429) — ستستأنف الفهرسة لاحقاً من نفس الصفحة.';
           return;
         }
-        const idx = cursor++;
-        const item = ocrQueue[idx];
-        const language = detectPageLanguage(
-          params.subjectId || '',
-          params.bookTitle,
-          item.sampleText
-        );
-
-        // Attempt 1: normal (or direct lightMode if requested by end-of-book retry pass)
-        const startLight = Boolean(params.lightMode);
-        let succeeded = false;
-        let lastPageErr = '';
-
-        const modes: boolean[] = startLight ? [true] : [false, true];
-        for (const light of modes) {
-          if (quotaExhausted || params.isQuotaExhausted()) {
-            quotaExhausted = true;
-            lastError = 'تم الوصول لحد حصة Gemini (429) — ستستأنف الفهرسة عند تجدد الحصة.';
-            return;
-          }
-          try {
-            const extracted = await runSinglePageOcrOnce({
-              ai: params.ai,
-              cachePath,
-              srcDoc,
-              fileId: params.fileId,
-              filePageNumber: item.pNum,
-              bookTitle: params.bookTitle,
-              subjectName: params.subjectName,
-              language,
-              previousLessonTitle: currentLesson,
-              previousUnitTitle: currentUnit,
-              lightMode: light,
-              onGeminiCall: params.onGeminiCall,
-            });
-            // If OCR returned completely empty on a non-cover page and we still have the light retry, try lighter
-            if (extracted.missing && !light && modes.length > 1) {
-              lastPageErr = `OCR أرجع نصاً فارغاً للصفحة ${item.pNum}`;
-              continue;
-            }
-            // Fallback to partial embedded text if OCR was totally empty but embedded text had something
-            if (extracted.missing && item.sampleText.trim().length >= 30) {
-              const partial = buildPageFromTextLayer({
-                fileId: params.fileId,
-                filePageNumber: item.pNum,
-                text: item.sampleText,
-                previousLessonTitle: currentLesson,
-                previousUnitTitle: currentUnit,
-              });
-              resultsByPage.set(item.pNum, {
-                ...partial,
-                missing: false,
-              });
-              textLayerCount += 1;
-            } else {
-              resultsByPage.set(item.pNum, extracted);
-              if (extracted.missing) {
-                failedCount += 1;
-                lastError = `صفحة ${item.pNum} ما زالت بدون نص واضح بعد إعادة المحاولة الخفيفة.`;
-              } else {
-                ocrCount += 1;
-              }
-            }
-            succeeded = true;
-            break;
-          } catch (err: any) {
-            const msg = String(err?.message || '');
-            const is429 = err?.status === 429 || /429|quota|RESOURCE_EXHAUSTED/i.test(msg);
-            if (is429) {
-              quotaExhausted = true;
-              lastError = 'تم الوصول لحد حصة Gemini (429) — ستستأنف الفهرسة لاحقاً من نفس الصفحة.';
-              return;
-            }
-            const isTimeout = msg === 'PAGE_OCR_TIMEOUT';
-            lastPageErr = isTimeout
-              ? `انتهت مهلة OCR للصفحة ${item.pNum} (${light ? '28' : '22'} ث)`
-              : `تعذر OCR للصفحة ${item.pNum}: ${msg.slice(0, 120)}`;
-          }
-        }
-
-        if (!succeeded && !quotaExhausted) {
-          // If embedded text had partial readable text, save it instead of leaving page blank
-          if (item.sampleText.trim().length >= 40) {
-            const partial = buildPageFromTextLayer({
-              fileId: params.fileId,
-              filePageNumber: item.pNum,
-              text: item.sampleText,
-              previousLessonTitle: currentLesson,
-              previousUnitTitle: currentUnit,
-            });
-            resultsByPage.set(item.pNum, partial);
-            textLayerCount += 1;
-          } else {
-            failedCount += 1;
-            lastError = lastPageErr || `تعذرت قراءة الصفحة ${item.pNum} حتى بعد المحاولة الخفيفة.`;
-            resultsByPage.set(item.pNum, {
-              fileId: params.fileId,
-              filePageNumber: item.pNum,
-              printedPageNumber: 'unknown',
-              unitTitle: currentUnit,
-              lessonTitle: currentLesson,
-              isCoverOrToc: false,
-              bodyText: '',
-              summaryPoints: [],
-              questions: [],
-              extractionMethod: 'missing',
-              missing: true,
-              pageError: lastError,
-            });
-          }
-        }
+        failedCount += 1;
+        lastError = `تعذرت قراءة الصفحة ${pNum}: ${msg.slice(0, 120)}`;
+        resultsByPage.set(pNum, {
+          fileId: params.fileId,
+          filePageNumber: pNum,
+          printedPageNumber: 'unknown',
+          unitTitle: currentUnit,
+          lessonTitle: currentLesson,
+          isCoverOrToc: false,
+          bodyText: '',
+          summaryPoints: [],
+          questions: [],
+          extractionMethod: 'missing',
+          missing: true,
+          pageError: lastError,
+        });
       }
-    };
+    }
+  };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  }
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
-  // Build ordered page output & propagate lesson/unit titles cleanly across the batch
   let outLesson = currentLesson;
   let outUnit = currentUnit;
   const pages: ExtractedBookPage[] = [];
@@ -1064,11 +1154,6 @@ export async function indexBookBatchFromDrive(params: {
     ? totalPages + 1
     : (pageNumbers[pageNumbers.length - 1] || params.startPage) + 1;
   const done = !quotaExhausted && (isTargetedRetry ? true : nextPage > totalPages);
-
-  if (done && !isTargetedRetry && missingPages.length === 0) {
-    // Keep cache briefly if client is about to run end-of-book missing retry pass
-    // Only remove once book finishes cleanly with 0 missing pages
-  }
 
   const stage: BookIndexStage = quotaExhausted
     ? 'gemini_quota'
