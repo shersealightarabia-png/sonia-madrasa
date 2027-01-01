@@ -5,6 +5,11 @@ import {
   EducationStage,
 } from '../types';
 import { clearDriveAccessToken } from './firebase';
+import {
+  FileHandleLostError,
+  isFileHandleLostError,
+  safeReadBlobSlice,
+} from './pdfFirstPages';
 
 export const SCHOOL_DRIVE_EMAIL = 'soniaalmodaresa@gmail.com';
 export const LIBRARY_ROOT_FOLDER_NAME = 'مكتبة سونيا';
@@ -13,6 +18,8 @@ export const LIBRARY_BACKUP_FOLDER_NAME = 'نسخ احتياطي';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
+const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB required by Google Drive)
+const MAX_CHUNK_RETRIES = 4;
 
 export class DriveAuthExpiredError extends Error {
   readonly code = 'DRIVE_TOKEN_EXPIRED';
@@ -20,6 +27,21 @@ export class DriveAuthExpiredError extends Error {
     super(message);
     this.name = 'DriveAuthExpiredError';
   }
+}
+
+export function isSchoolDriveReady(
+  quota: DriveQuotaInfo | null | undefined,
+  connecting: boolean,
+  token: string | null | undefined
+): boolean {
+  return Boolean(
+    !connecting &&
+      token &&
+      quota &&
+      quota.isSchoolAccount &&
+      quota.email === SCHOOL_DRIVE_EMAIL &&
+      quota.limitBytes > 0
+  );
 }
 
 // Per-session folder ID cache: key = `${parentId || 'root'}::${folderName}`
@@ -208,12 +230,27 @@ export async function ensureOrganizedLibraryFolder(
   };
 }
 
+function parseCommittedByteEnd(rangeHeader: string | null): number | null {
+  if (!rangeHeader) return null;
+  const match = /bytes=\d+-(\d+)/i.exec(rangeHeader);
+  if (!match) return null;
+  const end = Number(match[1]);
+  return Number.isFinite(end) ? end + 1 : null;
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 export async function uploadFileToDriveFolder(
   token: string,
   fileBlob: Blob,
   fileName: string,
   folderId: string,
-  description?: string
+  description?: string,
+  onProgress?: (percent: number, uploadedBytes: number, totalBytes: number) => void
 ): Promise<{
   driveFileId: string;
   driveFolderId: string;
@@ -221,46 +258,161 @@ export async function uploadFileToDriveFolder(
   downloadUrl: string;
   sizeBytes: number;
 }> {
+  const totalBytes = fileBlob.size;
+  if (!totalBytes || totalBytes <= 0) {
+    throw new Error(`الملف «${fileName}» فارغ (0 بايت) — اختاري ملفاً صالحاً للرفع.`);
+  }
+
+  const mimeType = fileBlob.type || (/\.pdf$/i.test(fileName) ? 'application/pdf' : 'application/octet-stream');
   const metadata = {
     name: fileName,
     parents: [folderId],
     ...(description ? { description: description.slice(0, 500) } : {}),
   };
 
-  const boundary = `sonia_drive_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const metaPart =
-    `--${boundary}\r\n` +
-    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${JSON.stringify(metadata)}\r\n`;
-  const fileHeader =
-    `--${boundary}\r\n` +
-    `Content-Type: ${fileBlob.type || 'application/octet-stream'}\r\n\r\n`;
-  const closing = `\r\n--${boundary}--`;
-
-  const bodyBlob = new Blob([metaPart, fileHeader, fileBlob, closing], {
-    type: `multipart/related; boundary=${boundary}`,
-  });
-
-  const resp = await fetch(
-    `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,size,webViewLink,webContentLink,parents`,
+  // Step 1: Initiate Google Drive Resumable Upload session
+  const initResp = await fetch(
+    `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id,name,size,webViewLink,webContentLink,parents`,
     {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType,
+        'X-Upload-Content-Length': String(totalBytes),
       },
-      body: bodyBlob,
+      body: JSON.stringify(metadata),
     }
   );
-  if (!resp.ok) {
-    await handleDriveHttpError(resp, `فشل رفع الملف "${fileName}" إلى Google Drive`);
+  if (!initResp.ok) {
+    await handleDriveHttpError(initResp, `فشل بدء جلسة رفع "${fileName}" إلى Google Drive`);
   }
 
-  const uploaded = (await resp.json()) as {
+  const sessionUri = initResp.headers.get('Location') || initResp.headers.get('location');
+  if (!sessionUri) {
+    throw new Error(`لم يُرجع Google Drive رابط جلسة الرفع القابل للاستئناف للملف "${fileName}".`);
+  }
+
+  // Step 2: Stream chunks in 8 MiB slices with per-chunk retry (never loads whole file into RAM)
+  let offset = 0;
+  let uploaded: {
     id: string;
     size?: string;
     webViewLink?: string;
     webContentLink?: string;
-  };
+  } | null = null;
+
+  onProgress?.(0, 0, totalBytes);
+
+  while (offset < totalBytes) {
+    const end = Math.min(offset + RESUMABLE_CHUNK_BYTES, totalBytes);
+    const chunkBuf = await safeReadBlobSlice(fileBlob, offset, end, fileName);
+
+    let chunkAttempt = 0;
+    let chunkCommitted = false;
+
+    while (!chunkCommitted) {
+      chunkAttempt += 1;
+      try {
+        const chunkResp = await fetch(sessionUri, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': mimeType,
+            'Content-Range': `bytes ${offset}-${end - 1}/${totalBytes}`,
+          },
+          body: chunkBuf,
+        });
+
+        if (chunkResp.status === 200 || chunkResp.status === 201) {
+          uploaded = (await chunkResp.json()) as {
+            id: string;
+            size?: string;
+            webViewLink?: string;
+            webContentLink?: string;
+          };
+          offset = totalBytes;
+          chunkCommitted = true;
+          onProgress?.(100, totalBytes, totalBytes);
+          break;
+        }
+
+        if (chunkResp.status === 308) {
+          const confirmedNext = parseCommittedByteEnd(chunkResp.headers.get('Range'));
+          offset = confirmedNext !== null && confirmedNext > offset ? confirmedNext : end;
+          chunkCommitted = true;
+          const pct = Math.min(99, Math.round((offset / totalBytes) * 100));
+          onProgress?.(pct, offset, totalBytes);
+          break;
+        }
+
+        if (chunkResp.status === 401) {
+          clearDriveAccessToken();
+          clearDriveFolderCache();
+          throw new DriveAuthExpiredError();
+        }
+
+        // Permanent quota/permission errors should fail immediately without spinning retries
+        if (chunkResp.status === 403 || chunkResp.status === 507 || chunkResp.status === 400) {
+          await handleDriveHttpError(chunkResp, `فشل رفع جزء الملف "${fileName}"`);
+        }
+
+        const retryable = chunkResp.status === 429 || chunkResp.status >= 500;
+        if (!retryable || chunkAttempt >= MAX_CHUNK_RETRIES) {
+          await handleDriveHttpError(
+            chunkResp,
+            `فشل رفع جزء الملف "${fileName}" (${formatBytesArabic(offset)} / ${formatBytesArabic(totalBytes)})`
+          );
+        }
+      } catch (err) {
+        if (err instanceof FileHandleLostError || isFileHandleLostError(err)) {
+          throw new FileHandleLostError(fileName);
+        }
+        if (err instanceof DriveAuthExpiredError) {
+          throw err;
+        }
+        if (chunkAttempt >= MAX_CHUNK_RETRIES) {
+          throw err;
+        }
+
+        // Probe committed offset before retrying ONLY this failed chunk
+        try {
+          const probeResp = await fetch(sessionUri, {
+            method: 'PUT',
+            headers: {
+              'Content-Range': `bytes */${totalBytes}`,
+            },
+          });
+          if (probeResp.status === 200 || probeResp.status === 201) {
+            uploaded = (await probeResp.json()) as {
+              id: string;
+              size?: string;
+              webViewLink?: string;
+              webContentLink?: string;
+            };
+            offset = totalBytes;
+            chunkCommitted = true;
+            onProgress?.(100, totalBytes, totalBytes);
+            break;
+          }
+          if (probeResp.status === 308) {
+            const committedNext = parseCommittedByteEnd(probeResp.headers.get('Range'));
+            if (committedNext !== null && committedNext >= end) {
+              offset = committedNext;
+              chunkCommitted = true;
+              const pct = Math.min(99, Math.round((offset / totalBytes) * 100));
+              onProgress?.(pct, offset, totalBytes);
+              break;
+            }
+          }
+        } catch {
+          // Probe failed too; fall through to backoff & retry chunk
+        }
+      }
+
+      await waitMs(800 * Math.pow(2, chunkAttempt - 1));
+    }
+  }
+
   if (!uploaded?.id) {
     throw new Error(`لم يُرجع Google Drive معرفاً للملف "${fileName}".`);
   }

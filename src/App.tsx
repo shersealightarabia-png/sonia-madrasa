@@ -11,6 +11,7 @@ import {
   PendingReviewLibraryItem,
   DriveQuotaInfo,
   AddCurriculumFileResult,
+  IngestStageProgress,
   LibraryBackupPayload,
   LessonPageContext,
   QuizAttempt,
@@ -94,7 +95,13 @@ import {
   saveBackupFileToDrive,
   formatBytesArabic,
 } from './lib/googleDriveClient';
-import { computeFileSha256, extractFirstPagesText } from './lib/pdfFirstPages';
+import {
+  computeFileSha256,
+  extractFirstPagesText,
+  FileHandleLostError,
+  isFileHandleLostError,
+  verifyFileReadable,
+} from './lib/pdfFirstPages';
 import { classifyCurriculumFile } from './lib/curriculumClassifier';
 
 const STORAGE_KEYS = {
@@ -190,6 +197,7 @@ export default function App() {
   const [activeLessonPage, setActiveLessonPage] = useState<LessonPageContext | null>(null);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const micAcquirePromiseRef = React.useRef<Promise<MicAcquireResult> | null>(null);
+  const knownFileHashesRef = React.useRef<Map<string, string>>(new Map());
 
   // Trigger getUserMedia + audio unlock + Render pre-wake inside click gesture entering Classroom
   const prepareMicForClassroom = useCallback(() => {
@@ -228,7 +236,15 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.files, JSON.stringify(curriculumFiles));
     void syncOfflineFiles(curriculumFiles);
-  }, [curriculumFiles]);
+    const map = new Map<string, string>();
+    for (const f of curriculumFiles) {
+      if (f.fileHash) map.set(f.fileHash, f.title);
+    }
+    for (const p of pendingReviews) {
+      if (p.fileHash) map.set(p.fileHash, p.title);
+    }
+    knownFileHashesRef.current = map;
+  }, [curriculumFiles, pendingReviews]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.quizzes, JSON.stringify(quizzes));
@@ -882,6 +898,7 @@ export default function App() {
       autoClassify?: boolean;
       overrideGrade?: EducationGrade;
       overrideStage?: EducationStage;
+      onProgress?: (info: IngestStageProgress) => void;
     }
   ): Promise<AddCurriculumFileResult> => {
     if (!isOwner || !firebaseUser) {
@@ -892,23 +909,79 @@ export default function App() {
     let fileHash = data.fileHash || '';
     let fileSizeBytes = rawFile ? rawFile.size : Number(data.fileSizeBytes || 0);
     let extractedText = data.contentText || '';
+    let activeDriveToken: string | null = null;
 
     if (rawFile) {
-      if (!fileHash) {
-        fileHash = await computeFileSha256(rawFile);
-      }
-      const existingApprovedDup = curriculumFiles.find((f) => f.fileHash && f.fileHash === fileHash);
-      const existingPendingDup = pendingReviews.find((p) => p.fileHash && p.fileHash === fileHash);
-      if (existingApprovedDup || existingPendingDup) {
-        const dupTitle = existingApprovedDup?.title || existingPendingDup?.title || rawFile.name;
-        throw new Error(`DUPLICATE_FILE::ملف مكرر بنفس البصمة (${dupTitle}) — تم رفض التكرار فوراً.`);
+      if (driveConnecting) {
+        throw new Error('جاري استكمال ربط Google Drive لحساب المدرسة — انتظر ظهور المساحة المتاحة أولاً.');
       }
 
-      const firstPages = await extractFirstPagesText(rawFile, rawFile.name);
-      if (firstPages.text && firstPages.text.trim().length > 0) {
-        extractedText = extractedText.trim()
-          ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
-          : firstPages.text;
+      activeDriveToken = getDriveAccessToken();
+      if (!activeDriveToken) {
+        throw new Error(
+          `يرجى ربط Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً وتأكيد ظهور المساحة المتاحة قبل بدء الرفع.`
+        );
+      }
+
+      // Settle & verify school Drive quota BEFORE hashing/reading chunks
+      let verifiedQuota = driveQuota;
+      if (!verifiedQuota || !verifiedQuota.isSchoolAccount || verifiedQuota.email !== SCHOOL_DRIVE_EMAIL || verifiedQuota.limitBytes <= 0) {
+        verifiedQuota = await getDriveAccountAndQuota(activeDriveToken);
+        setDriveQuota(verifiedQuota);
+      }
+      if (verifiedQuota.freeBytes < rawFile.size) {
+        throw new Error(
+          `المساحة المتاحة في Google Drive (${formatBytesArabic(verifiedQuota.freeBytes)}) غير كافية لحجم الملف (${formatBytesArabic(rawFile.size)}).`
+        );
+      }
+
+      // Confirm live File handle is readable before starting slice work
+      await verifyFileReadable(rawFile);
+
+      try {
+        if (!fileHash) {
+          ingestOptions?.onProgress?.({
+            stage: 'hashing',
+            percent: 0,
+            stageLabel: `بيحسب البصمة 0% (${formatBytesArabic(rawFile.size)})`,
+          });
+          fileHash = await computeFileSha256(rawFile, {
+            fileName: rawFile.name,
+            onProgress: (pct) => {
+              ingestOptions?.onProgress?.({
+                stage: 'hashing',
+                percent: pct,
+                stageLabel: `بيحسب البصمة ${pct}%`,
+              });
+            },
+          });
+        }
+
+        const existingRefTitle = knownFileHashesRef.current.get(fileHash);
+        const existingApprovedDup = curriculumFiles.find((f) => f.fileHash && f.fileHash === fileHash);
+        const existingPendingDup = pendingReviews.find((p) => p.fileHash && p.fileHash === fileHash);
+        if (existingRefTitle || existingApprovedDup || existingPendingDup) {
+          const dupTitle =
+            existingApprovedDup?.title || existingPendingDup?.title || existingRefTitle || rawFile.name;
+          throw new Error(`DUPLICATE_FILE::ملف مكرر بنفس البصمة (${dupTitle}) — تم رفض التكرار فوراً.`);
+        }
+
+        ingestOptions?.onProgress?.({
+          stage: 'classifying',
+          percent: 100,
+          stageLabel: 'بيقرأ أول صفحات ويصنف...',
+        });
+        const firstPages = await extractFirstPagesText(rawFile, rawFile.name);
+        if (firstPages.text && firstPages.text.trim().length > 0) {
+          extractedText = extractedText.trim()
+            ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
+            : firstPages.text;
+        }
+      } catch (err) {
+        if (isFileHandleLostError(err)) {
+          throw new FileHandleLostError(rawFile.name);
+        }
+        throw err;
       }
     }
 
@@ -973,20 +1046,18 @@ export default function App() {
     let storageUploaded = false;
 
     if (rawFile) {
-      const token = getDriveAccessToken();
+      const token = activeDriveToken || getDriveAccessToken();
       if (!token) {
         throw new Error(
           `يرجى ربط Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً ليتم حفظ الملف في Drive مباشرة.`
         );
       }
 
-      const quota = await getDriveAccountAndQuota(token);
-      setDriveQuota(quota);
-      if (quota.freeBytes < rawFile.size) {
-        throw new Error(
-          `المساحة المتاحة في Google Drive (${formatBytesArabic(quota.freeBytes)}) غير كافية لحجم الملف (${formatBytesArabic(rawFile.size)}).`
-        );
-      }
+      ingestOptions?.onProgress?.({
+        stage: 'uploading',
+        percent: 0,
+        stageLabel: 'بيجهز مجلد Drive...',
+      });
 
       const folder = await ensureOrganizedLibraryFolder(token, {
         stage: resolvedStage,
@@ -996,21 +1067,35 @@ export default function App() {
         fileType: resolvedFileType,
         needsReview: resolvedNeedsReview,
       });
+
       const uploaded = await uploadFileToDriveFolder(
         token,
         rawFile,
         data.fileName || rawFile.name,
         folder.folderId,
-        `${cleanTitle} | ${resolvedGrade} | ${resolvedSubjectName} | ${resolvedYear}`
+        `${cleanTitle} | ${resolvedGrade} | ${resolvedSubjectName} | ${resolvedYear}`,
+        (pct, sentBytes, totalBytes) => {
+          ingestOptions?.onProgress?.({
+            stage: 'uploading',
+            percent: pct,
+            stageLabel: `بيترفع ${pct}% (${formatBytesArabic(sentBytes)} / ${formatBytesArabic(totalBytes)})`,
+          });
+        }
       );
+
       driveFileId = uploaded.driveFileId;
       driveFolderId = uploaded.driveFolderId;
       driveFolderPath = folder.folderPath;
       downloadUrl = uploaded.webViewLink || uploaded.downloadUrl;
       fileSizeBytes = uploaded.sizeBytes || rawFile.size;
       storageUploaded = true;
-      void refreshDriveQuota();
     }
+
+    ingestOptions?.onProgress?.({
+      stage: 'saving_card',
+      percent: 100,
+      stageLabel: 'بيحفظ البطاقة في Firestore...',
+    });
 
     if (resolvedNeedsReview && driveFileId) {
       const reviewPath = `curriculum_pending_review/${fileId}`;
@@ -1043,8 +1128,24 @@ export default function App() {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, reviewPath);
+      } catch (err: any) {
+        // Prevent orphan Drive file if Firestore card write fails, and NEVER mark completed
+        if (driveFileId && activeDriveToken) {
+          await deleteDriveFile(activeDriveToken, driveFileId).catch(() => {});
+        }
+        try {
+          handleFirestoreError(err, OperationType.CREATE, reviewPath);
+        } catch (wrappedErr: any) {
+          const reason = err?.message || wrappedErr?.message || 'فشل الكتابة في Firestore';
+          throw new Error(`فشل حفظ بطاقة المراجعة في Firestore (${reason}) — لم يُعتمد الملف كمكتمل.`);
+        }
+      }
+
+      if (fileHash) {
+        knownFileHashesRef.current.set(fileHash, cleanTitle);
+      }
+      if (rawFile) {
+        void refreshDriveQuota();
       }
 
       const pendingItem: PendingReviewLibraryItem = {
@@ -1127,8 +1228,23 @@ export default function App() {
         ownerId: firebaseUser.uid,
         createdAt: serverTimestamp(),
       });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, cardPath);
+    } catch (err: any) {
+      if (driveFileId && activeDriveToken) {
+        await deleteDriveFile(activeDriveToken, driveFileId).catch(() => {});
+      }
+      try {
+        handleFirestoreError(err, OperationType.CREATE, cardPath);
+      } catch (wrappedErr: any) {
+        const reason = err?.message || wrappedErr?.message || 'فشل الكتابة في Firestore';
+        throw new Error(`فشل حفظ البطاقة في Firestore (${reason}) — لم يُعتمد الملف كمكتمل.`);
+      }
+    }
+
+    if (fileHash) {
+      knownFileHashesRef.current.set(fileHash, cleanTitle);
+    }
+    if (rawFile) {
+      void refreshDriveQuota();
     }
 
     const record: CurriculumFileRecord = {

@@ -1,23 +1,232 @@
 /**
- * Client-side SHA-256 fingerprint, PDF header verification, and first-pages text extraction.
- * Works safely on binary PDFs (including compressed FlateDecode streams & Arabic Presentation Forms),
- * plain TXT/MD files, and handles scanned/image PDFs without crashing.
+ * Memory-safe, slice-based SHA-256 fingerprint, PDF header verification, and first-pages text extraction.
+ * Designed for large mobile PDFs (up to 200+ MB): NEVER reads the full file into memory at once.
+ * Detects Android/Chrome temporary File handle expiration cleanly and throws an Arabic error naming the file.
  */
 
-export async function computeFileSha256(input: Blob | ArrayBuffer | Uint8Array): Promise<string> {
-  const buffer =
-    input instanceof Uint8Array
-      ? input.slice().buffer
-      : input instanceof ArrayBuffer
-      ? input
-      : await input.arrayBuffer();
-  const digest = await crypto.subtle.digest('SHA-256', buffer);
-  const hashArray = Array.from(new Uint8Array(digest));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+const SHA256_SLICE_BYTES = 4 * 1024 * 1024; // 4 MiB chunks for streaming SHA-256
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+class Sha256Stream {
+  private h0 = 0x6a09e667;
+  private h1 = 0xbb67ae85;
+  private h2 = 0x3c6ef372;
+  private h3 = 0xa54ff53a;
+  private h4 = 0x510e527f;
+  private h5 = 0x9b05688c;
+  private h6 = 0x1f83d9ab;
+  private h7 = 0x5be0cd19;
+  private block = new Uint8Array(64);
+  private blockLen = 0;
+  private totalBytes = 0;
+  private w = new Uint32Array(64);
+
+  update(chunk: Uint8Array): void {
+    const len = chunk.length;
+    this.totalBytes += len;
+    let offset = 0;
+
+    while (offset < len) {
+      const space = 64 - this.blockLen;
+      const take = Math.min(space, len - offset);
+      this.block.set(chunk.subarray(offset, offset + take), this.blockLen);
+      this.blockLen += take;
+      offset += take;
+      if (this.blockLen === 64) {
+        this.compress(this.block);
+        this.blockLen = 0;
+      }
+    }
+  }
+
+  private compress(blk: Uint8Array): void {
+    const w = this.w;
+    for (let i = 0; i < 16; i++) {
+      const j = i * 4;
+      w[i] = ((blk[j] << 24) | (blk[j + 1] << 16) | (blk[j + 2] << 8) | blk[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = this.h0;
+    let b = this.h1;
+    let c = this.h2;
+    let d = this.h3;
+    let e = this.h4;
+    let f = this.h5;
+    let g = this.h6;
+    let h = this.h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    this.h0 = (this.h0 + a) >>> 0;
+    this.h1 = (this.h1 + b) >>> 0;
+    this.h2 = (this.h2 + c) >>> 0;
+    this.h3 = (this.h3 + d) >>> 0;
+    this.h4 = (this.h4 + e) >>> 0;
+    this.h5 = (this.h5 + f) >>> 0;
+    this.h6 = (this.h6 + g) >>> 0;
+    this.h7 = (this.h7 + h) >>> 0;
+  }
+
+  digestHex(): string {
+    const bitLen = this.totalBytes * 8;
+    const padBuf = new Uint8Array([0x80]);
+    this.update(padBuf);
+    // Revert totalBytes addition from padding helper
+    this.totalBytes -= 1;
+
+    const zeroPadLen = this.blockLen <= 56 ? 56 - this.blockLen : 120 - this.blockLen;
+    if (zeroPadLen > 0) {
+      const zeros = new Uint8Array(zeroPadLen);
+      this.block.set(zeros.subarray(0, Math.min(zeros.length, 64 - this.blockLen)), this.blockLen);
+      if (this.blockLen + zeros.length >= 64) {
+        this.compress(this.block);
+        this.blockLen = (this.blockLen + zeros.length) - 64;
+        if (this.blockLen > 0) {
+          this.block.fill(0, 0, this.blockLen);
+        }
+      } else {
+        this.blockLen += zeroPadLen;
+      }
+    }
+
+    const highBits = Math.floor(bitLen / 0x100000000);
+    const lowBits = bitLen >>> 0;
+    const dv = new DataView(this.block.buffer, 56, 8);
+    dv.setUint32(0, highBits, false);
+    dv.setUint32(4, lowBits, false);
+    this.compress(this.block);
+
+    return [this.h0, this.h1, this.h2, this.h3, this.h4, this.h5, this.h6, this.h7]
+      .map((v) => v.toString(16).padStart(8, '0'))
+      .join('');
+  }
 }
 
-export async function verifyPdfMagicBytes(blob: Blob): Promise<boolean> {
-  const head = new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
+export class FileHandleLostError extends Error {
+  readonly code = 'FILE_HANDLE_LOST';
+  readonly fileName: string;
+
+  constructor(fileName: string) {
+    super(`اختار الملف ده تاني (${fileName}) — المتصفح فقد صلاحية قراءة الملف من الهاتف قبل اكتمال العملية.`);
+    this.name = 'FileHandleLostError';
+    this.fileName = fileName;
+  }
+}
+
+export function isFileHandleLostError(err: unknown): boolean {
+  if (err instanceof FileHandleLostError) return true;
+  const anyErr = err as { name?: string; code?: string; message?: string } | null;
+  if (!anyErr) return false;
+  if (anyErr.code === 'FILE_HANDLE_LOST') return true;
+  const name = String(anyErr.name || '');
+  const msg = String(anyErr.message || '');
+  return (
+    name === 'NotFoundError' ||
+    name === 'NotReadableError' ||
+    /could not be found|not found|not readable|requested file/i.test(msg)
+  );
+}
+
+/**
+ * Reads a bounded slice of a File/Blob safely and translates Chrome/Android handle expiration into Arabic.
+ */
+export async function safeReadBlobSlice(
+  blob: Blob,
+  start: number,
+  end: number,
+  fileName?: string
+): Promise<ArrayBuffer> {
+  const safeStart = Math.max(0, Math.min(start, blob.size));
+  const safeEnd = Math.max(safeStart, Math.min(end, blob.size));
+  try {
+    return await blob.slice(safeStart, safeEnd).arrayBuffer();
+  } catch (err) {
+    if (isFileHandleLostError(err)) {
+      throw new FileHandleLostError(fileName || (blob as File).name || 'الملف');
+    }
+    throw err;
+  }
+}
+
+export async function verifyFileReadable(file: File): Promise<void> {
+  if (file.size === 0) {
+    throw new Error(`الملف «${file.name}» فارغ (0 بايت) — تأكد من الملف واختره مجدداً.`);
+  }
+  await safeReadBlobSlice(file, 0, Math.min(64, file.size), file.name);
+}
+
+export async function computeFileSha256(
+  input: Blob | ArrayBuffer | Uint8Array,
+  opts?: { fileName?: string; onProgress?: (percent: number) => void }
+): Promise<string> {
+  if (input instanceof Uint8Array) {
+    const stream = new Sha256Stream();
+    stream.update(input);
+    opts?.onProgress?.(100);
+    return stream.digestHex();
+  }
+  if (input instanceof ArrayBuffer) {
+    const stream = new Sha256Stream();
+    stream.update(new Uint8Array(input));
+    opts?.onProgress?.(100);
+    return stream.digestHex();
+  }
+
+  const blob = input;
+  const total = blob.size;
+  const fileName = opts?.fileName || (blob as File).name || 'الملف';
+  if (total === 0) {
+    opts?.onProgress?.(100);
+    return new Sha256Stream().digestHex();
+  }
+
+  const stream = new Sha256Stream();
+  let offset = 0;
+  while (offset < total) {
+    const nextEnd = Math.min(offset + SHA256_SLICE_BYTES, total);
+    const sliceBuf = await safeReadBlobSlice(blob, offset, nextEnd, fileName);
+    stream.update(new Uint8Array(sliceBuf));
+    offset = nextEnd;
+    opts?.onProgress?.(Math.min(100, Math.round((offset / total) * 100)));
+  }
+
+  return stream.digestHex();
+}
+
+export async function verifyPdfMagicBytes(blob: Blob, fileName?: string): Promise<boolean> {
+  const headBuf = await safeReadBlobSlice(blob, 0, Math.min(1024, blob.size), fileName);
+  const head = new Uint8Array(headBuf);
   const text = new TextDecoder('latin1').decode(head);
   return text.includes('%PDF-');
 }
@@ -90,7 +299,6 @@ function decodeHexUtf16OrAscii(hex: string): string {
 function extractReadableTokensFromPdfStreamText(rawStream: string): string {
   const chunks: string[] = [];
 
-  // 1. Hex-encoded UTF-16BE / CID strings <...> inside BT..ET or standalone
   const hexMatches = rawStream.matchAll(/<([0-9a-fA-F\s]{6,800})>/g);
   for (const m of hexMatches) {
     const decoded = decodeHexUtf16OrAscii(m[1]);
@@ -99,7 +307,6 @@ function extractReadableTokensFromPdfStreamText(rawStream: string): string {
     }
   }
 
-  // 2. Literal PDF strings (...) Tj / TJ
   const litMatches = rawStream.matchAll(/\(([^()\\]{2,300}(?:\\.[^()\\]{0,200})*)\)\s*(?:Tj|'|")?/g);
   for (const m of litMatches) {
     const unescaped = m[1]
@@ -147,21 +354,18 @@ export async function extractFirstPagesText(
     /\.(txt|md|csv|json)$/i.test(lowerName);
 
   if (isPlainText) {
-    try {
-      const raw = await blob.slice(0, 240000).text();
-      return { text: raw.trim().slice(0, 180000), isScannedLikely: false };
-    } catch {
-      return { text: '', isScannedLikely: false };
-    }
+    const ab = await safeReadBlobSlice(blob, 0, Math.min(240000, blob.size), fileName);
+    const raw = new TextDecoder('utf-8', { fatal: false }).decode(ab);
+    return { text: raw.trim().slice(0, 180000), isScannedLikely: false };
   }
 
-  // Inspect first 700 KB of PDF (covers metadata + first few pages)
-  const sliceBytes = new Uint8Array(await blob.slice(0, 720 * 1024).arrayBuffer());
+  // Inspect ONLY the first 720 KB slice of the PDF (covers metadata + initial pages without loading 200MB+)
+  const ab = await safeReadBlobSlice(blob, 0, Math.min(720 * 1024, blob.size), fileName);
+  const sliceBytes = new Uint8Array(ab);
   const latinStr = new TextDecoder('latin1').decode(sliceBytes);
 
   const collectedParts: string[] = [];
 
-  // Extract PDF /Title /Subject /Keywords /Author UTF-16BE or ASCII metadata if present
   const infoRegex = /\/(?:Title|Subject|Keywords|Author)\s*(?:\(([^)]{2,300})\)|<([0-9a-fA-F\s]{6,400})>)/g;
   let infoMatch: RegExpExecArray | null;
   while ((infoMatch = infoRegex.exec(latinStr)) !== null) {
@@ -173,7 +377,6 @@ export async function extractFirstPagesText(
     }
   }
 
-  // Decompress up to 16 FlateDecode streams from first pages
   let searchPos = 0;
   let streamsInspected = 0;
   while (streamsInspected < 18 && collectedParts.join(' ').length < 25000) {
@@ -195,7 +398,6 @@ export async function extractFirstPagesText(
     const len = dataEnd - dataStart;
     if (len < 16 || len > 180_000) continue;
 
-    // Look back slightly to see if this stream is an /Image XObject (skip image blobs)
     const headerContext = latinStr.slice(Math.max(0, streamMarker - 220), streamMarker);
     if (/\/Subtype\s*\/Image\b/.test(headerContext)) continue;
 
@@ -217,7 +419,6 @@ export async function extractFirstPagesText(
     }
   }
 
-  // Fallback UTF-8 plain run scan on raw slice (catches embedded XML XMP metadata)
   try {
     const utf8Slice = new TextDecoder('utf-8', { fatal: false }).decode(sliceBytes);
     const arabicRuns = utf8Slice.match(/[\u0600-\u06FF\uFE70-\uFEFC][\u0600-\u06FF\uFE70-\uFEFC\s٠-٩0-9،؛؟.\-]{6,180}/g);

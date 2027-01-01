@@ -45,6 +45,8 @@ import {
   UploadBatchReport,
   UploadBatchFailureItem,
   AddCurriculumFileResult,
+  BatchFileProgressItem,
+  IngestStageProgress,
   LessonPageContext,
   QuizAttempt,
   QuizQuestion,
@@ -77,7 +79,9 @@ import {
   formatDurationArabic,
 } from '../lib/reportUtils';
 import { resolveBackendBaseUrl } from '../lib/koreVoiceClient';
-import { formatBytesArabic } from '../lib/googleDriveClient';
+import { getDriveAccessToken } from '../lib/firebase';
+import { formatBytesArabic, isSchoolDriveReady } from '../lib/googleDriveClient';
+import { isFileHandleLostError, safeReadBlobSlice, verifyFileReadable } from '../lib/pdfFirstPages';
 import {
   buildAdaptiveQuestions,
   computePointsForOutcome,
@@ -131,6 +135,7 @@ interface TeacherOfficeProps {
       autoClassify?: boolean;
       overrideGrade?: EducationGrade;
       overrideStage?: EducationStage;
+      onProgress?: (info: IngestStageProgress) => void;
     }
   ) => Promise<AddCurriculumFileResult | void>;
   onDeleteCurriculumFile: (file: CurriculumFileRecord) => Promise<void>;
@@ -228,6 +233,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const [libAutoClassify, setLibAutoClassify] = useState(true);
   const [libSaving, setLibSaving] = useState(false);
   const [libUploadProgress, setLibUploadProgress] = useState('');
+  const [libProgressList, setLibProgressList] = useState<BatchFileProgressItem[]>([]);
   const [libBatchReport, setLibBatchReport] = useState<UploadBatchReport | null>(null);
   const [libMessage, setLibMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [gradeFilter, setGradeFilter] = useState<string>('الكل');
@@ -318,6 +324,8 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const term1Count = curriculumFiles.filter((f) => f.term === 'term1').length;
   const term2Count = curriculumFiles.filter((f) => f.term === 'term2').length;
 
+  const libDriveReady = isSchoolDriveReady(driveQuota, driveConnecting, getDriveAccessToken());
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files || []);
     e.target.value = '';
@@ -325,6 +333,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
 
     setLibFiles(picked);
     setLibBatchReport(null);
+    setLibProgressList([]);
     setLibMessage(null);
 
     if (picked.length === 1) {
@@ -334,8 +343,8 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
       }
       if (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name)) {
         try {
-          const text = await file.text();
-          setLibText(text.slice(0, 150000));
+          const ab = await safeReadBlobSlice(file, 0, Math.min(150000, file.size), file.name);
+          setLibText(new TextDecoder('utf-8', { fatal: false }).decode(ab));
         } catch {}
       }
     }
@@ -345,6 +354,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
 
   const handleSaveFile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (libSaving) return;
     setLibMessage(null);
     setLibBatchReport(null);
 
@@ -356,10 +366,13 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
       return;
     }
 
-    if (libFiles.length > 0 && !driveQuota) {
+    const currentToken = getDriveAccessToken();
+    if (libFiles.length > 0 && (!isSchoolDriveReady(driveQuota, driveConnecting, currentToken) || !driveQuota)) {
       setLibMessage({
         type: 'err',
-        text: 'اربط Google Drive لحساب المدرسة (soniaalmodaresa@gmail.com) أولاً ليتم حفظ الملفات في Drive.',
+        text: driveConnecting
+          ? 'جاري استكمال ربط Google Drive لحساب المدرسة — انتظر ظهور المساحة المتاحة أولاً.'
+          : 'اربط Google Drive لحساب المدرسة (soniaalmodaresa@gmail.com) وتأكد من ظهور المساحة المتاحة أولاً قبل الرفع.',
       });
       return;
     }
@@ -417,7 +430,25 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
         return;
       }
 
-      // Single or Multi-file upload through Drive + SHA-256 + Classifier
+      // Snapshot the live File objects so state changes never alter indices during sequential upload
+      const filesSnapshot = [...libFiles];
+      const initialRows: BatchFileProgressItem[] = filesSnapshot.map((f, idx) => ({
+        key: `${f.name}_${f.size}_${f.lastModified}_${idx}`,
+        fileName: f.name,
+        fileSizeBytes: f.size,
+        fileSizeLabel: formatBytesArabic(f.size),
+        stage: 'queued',
+        stageLabel: 'في الانتظار',
+        percent: 0,
+      }));
+      const updateLibRow = (idx: number, patch: Partial<BatchFileProgressItem>) => {
+        setLibProgressList((prev) =>
+          prev.map((row, rIdx) => (rIdx === idx ? { ...row, ...patch } : row))
+        );
+      };
+      setLibProgressList(initialRows);
+
+      // Single or Multi-file upload 1-by-1 through Drive + SHA-256 + Classifier
       let uploadedCount = 0;
       let autoClassifiedCount = 0;
       let needsReviewCount = 0;
@@ -426,24 +457,25 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
       const failures: UploadBatchFailureItem[] = [];
       const stillFailed: File[] = [];
 
-      for (let i = 0; i < libFiles.length; i++) {
-        const file = libFiles[i];
-        setLibUploadProgress(`جاري رفع وفحص (${i + 1}/${libFiles.length}): ${file.name}`);
-
-        const useTitle =
-          libFiles.length === 1 && libTitle.trim()
-            ? libTitle.trim()
-            : file.name.replace(/\.[^.]+$/, '');
-        let extractedTxt = libFiles.length === 1 ? libText.trim() : '';
-        if (!extractedTxt && (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name))) {
-          try {
-            extractedTxt = (await file.text()).slice(0, 180000);
-          } catch {}
-        }
-
-        const shouldAuto = libFiles.length > 1 ? true : libAutoClassify;
+      for (let i = 0; i < filesSnapshot.length; i++) {
+        const file = filesSnapshot[i];
+        setLibUploadProgress(`ملف (${i + 1}/${filesSnapshot.length}): ${file.name}`);
 
         try {
+          await verifyFileReadable(file);
+
+          const useTitle =
+            filesSnapshot.length === 1 && libTitle.trim()
+              ? libTitle.trim()
+              : file.name.replace(/\.[^.]+$/, '');
+          let extractedTxt = filesSnapshot.length === 1 ? libText.trim() : '';
+          if (!extractedTxt && (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name))) {
+            const ab = await safeReadBlobSlice(file, 0, Math.min(180000, file.size), file.name);
+            extractedTxt = new TextDecoder('utf-8', { fatal: false }).decode(ab);
+          }
+
+          const shouldAuto = filesSnapshot.length > 1 ? true : libAutoClassify;
+
           const res = await onAddCurriculumFile(
             {
               title: useTitle,
@@ -468,24 +500,58 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
               autoClassify: shouldAuto,
               overrideStage: shouldAuto ? undefined : getStageForGrade(libGrade),
               overrideGrade: shouldAuto ? undefined : libGrade,
+              onProgress: (info) => {
+                setLibUploadProgress(`(${i + 1}/${filesSnapshot.length}) ${file.name} — ${info.stageLabel}`);
+                updateLibRow(i, {
+                  stage: info.stage,
+                  percent: info.percent,
+                  stageLabel: info.stageLabel,
+                });
+              },
             }
           );
 
           uploadedCount += 1;
           if (res?.needsReview) {
             needsReviewCount += 1;
+            updateLibRow(i, {
+              stage: 'needs_review',
+              percent: 100,
+              stageLabel: 'محتاج تأكيد 🟡',
+              reason: res.reviewReason || 'محفوظ في مجلد محتاج تأكيد',
+            });
           } else {
             autoClassifiedCount += 1;
+            updateLibRow(i, {
+              stage: 'done',
+              percent: 100,
+              stageLabel: `خلص ✅ (${res?.detectedGrade || ''} · Drive + البطاقة)`,
+            });
           }
         } catch (err: any) {
-          const msg = String(err?.message || 'حدث خطأ أثناء الرفع');
+          const msg = isFileHandleLostError(err)
+            ? `اختار الملف ده تاني (${file.name}) — المتصفح فقد صلاحية قراءة الملف من الهاتف قبل اكتمال العملية.`
+            : String(err?.message || 'حدث خطأ أثناء الرفع');
           if (msg.startsWith('DUPLICATE_FILE::')) {
+            const dupMsg = msg.replace('DUPLICATE_FILE::', '');
             duplicateCount += 1;
-            failures.push({ fileName: file.name, reason: msg.replace('DUPLICATE_FILE::', '') });
+            failures.push({ fileName: file.name, reason: dupMsg });
+            updateLibRow(i, {
+              stage: 'duplicate',
+              percent: 100,
+              stageLabel: 'مكرر ⏭️',
+              reason: dupMsg,
+            });
           } else {
             failedCount += 1;
             stillFailed.push(file);
             failures.push({ fileName: file.name, reason: msg });
+            updateLibRow(i, {
+              stage: 'failed',
+              percent: 0,
+              stageLabel: 'فشل ❌',
+              reason: msg,
+            });
             if (err?.code === 'DRIVE_TOKEN_EXPIRED' || msg.includes('انتهت صلاحية')) {
               void onRefreshDriveQuota();
             }
@@ -502,7 +568,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
         setLibText('');
       }
       setLibBatchReport({
-        totalSelected: libFiles.length,
+        totalSelected: filesSnapshot.length,
         uploadedCount,
         autoClassifiedCount,
         needsReviewCount,
@@ -1481,17 +1547,88 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-[#0d254c] focus:outline-none focus:ring-2 focus:ring-[#057a55]"
               />
 
+              {libFiles.length > 0 && !libDriveReady && (
+                <p className="text-[11px] font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-xl px-2.5 py-2">
+                  {driveConnecting
+                    ? 'جاري استكمال ربط Google Drive — انتظر ظهور حالة الاتصال والمساحة المتاحة أولاً.'
+                    : 'اربط Google Drive لحساب المدرسة (soniaalmodaresa@gmail.com) وانتظر ظهور المساحة المتاحة قبل بدء الرفع.'}
+                </p>
+              )}
+
               <button
                 type="submit"
-                disabled={libSaving || (libFiles.length > 0 && !driveQuota)}
+                disabled={libSaving || (libFiles.length > 0 && (!libDriveReady || (driveQuota ? totalLibFilesBytes > driveQuota.freeBytes : true)))}
                 className="w-full rounded-2xl bg-[#057a55] hover:bg-[#046c4e] text-white py-3 text-sm font-black shadow cursor-pointer disabled:opacity-60"
               >
                 {libSaving
                   ? libUploadProgress || 'جاري الرفع والفرز...'
+                  : libFiles.length > 0 && !libDriveReady
+                  ? driveConnecting
+                    ? 'جاري ربط Google Drive...'
+                    : 'اربط Google Drive للمدرسة أولاً'
                   : libFiles.length > 1
-                  ? `رفع وفرز ${libFiles.length} ملفات في Google Drive`
+                  ? `رفع وفرز 1×1 (${libFiles.length} ملفات) في Google Drive`
                   : 'حفظ في Google Drive والمكتبة'}
               </button>
+
+              {libProgressList.length > 0 && (
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-black text-[#0d254c]">
+                    <span>حالة الرفع ملف بملف ({libProgressList.length})</span>
+                    {!libSaving && (
+                      <button
+                        type="button"
+                        onClick={() => setLibProgressList([])}
+                        className="text-[10px] font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
+                      >
+                        إخفاء السجل
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-0.5">
+                    {libProgressList.map((row) => {
+                      const isActive =
+                        row.stage === 'hashing' ||
+                        row.stage === 'classifying' ||
+                        row.stage === 'uploading' ||
+                        row.stage === 'saving_card';
+                      const cls =
+                        row.stage === 'done'
+                          ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                          : row.stage === 'needs_review'
+                          ? 'bg-amber-100 text-amber-950 border-amber-300'
+                          : row.stage === 'duplicate'
+                          ? 'bg-slate-200 text-slate-800 border-slate-300'
+                          : row.stage === 'failed'
+                          ? 'bg-rose-100 text-rose-900 border-rose-300'
+                          : isActive
+                          ? 'bg-sky-100 text-sky-950 border-sky-300'
+                          : 'bg-white text-slate-600 border-slate-200';
+                      return (
+                        <div key={row.key} className={`rounded-xl border px-2.5 py-2 text-[10.5px] space-y-1 ${cls}`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-black truncate">{row.fileName}</span>
+                            <span className="shrink-0 text-[9.5px] font-bold">{row.fileSizeLabel}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold">{row.stageLabel}</span>
+                            {isActive && <span className="font-black">{row.percent}%</span>}
+                          </div>
+                          {isActive && (
+                            <div className="h-1.5 w-full rounded-full bg-white/80 overflow-hidden">
+                              <div
+                                className="h-full bg-[#057a55] transition-all"
+                                style={{ width: `${Math.max(4, Math.min(100, row.percent))}%` }}
+                              />
+                            </div>
+                          )}
+                          {row.reason && <p className="text-[9.5px] font-semibold break-words">{row.reason}</p>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {libBatchReport && (
                 <div className="rounded-2xl border border-[#d4af37]/60 bg-[#fdfaf0] p-3 space-y-2 text-[11px]">

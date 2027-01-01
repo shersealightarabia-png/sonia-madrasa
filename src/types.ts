@@ -174,6 +174,34 @@ export interface UploadBatchFailureItem {
   reason: string;
 }
 
+export type FileUploadStage =
+  | 'queued'
+  | 'hashing'
+  | 'classifying'
+  | 'uploading'
+  | 'saving_card'
+  | 'done'
+  | 'needs_review'
+  | 'duplicate'
+  | 'failed';
+
+export interface BatchFileProgressItem {
+  key: string;
+  fileName: string;
+  fileSizeBytes: number;
+  fileSizeLabel: string;
+  stage: FileUploadStage;
+  stageLabel: string;
+  percent: number;
+  reason?: string;
+}
+
+export interface IngestStageProgress {
+  stage: 'hashing' | 'classifying' | 'uploading' | 'saving_card';
+  percent: number;
+  stageLabel: string;
+}
+
 export interface UploadBatchReport {
   totalSelected: number;
   uploadedCount: number;
