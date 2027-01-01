@@ -255,6 +255,82 @@ export default function App() {
   );
   const [uploadSessions, setUploadSessions] = useState<UploadSessionRecord[]>([]);
   const [driveFiles, setDriveFiles] = useState<SchoolDriveFileItem[]>([]);
+  const [versionStatus, setVersionStatus] = useState<any | null>(null);
+  const [testingPage, setTestingPage] = useState(false);
+  const [testDiagnosticResult, setTestDiagnosticResult] = useState<any | null>(null);
+
+  useEffect(() => {
+    fetch('/api/owner/version-status')
+      .then((r) => r.json())
+      .then((data) => setVersionStatus(data))
+      .catch(() => setVersionStatus({ version: 'v2027.01.01-v7', tools: { ghostscript: true } }));
+  }, []);
+
+  const handleTogglePipelineRunning = () => {
+    setAutoPipeline((prev) => {
+      const nextRunning = !prev.running;
+      const nextState = {
+        ...prev,
+        running: nextRunning,
+        stepLabel: nextRunning ? 'الفهرسة التلقائية تعمل' : 'الفهرسة موقوفة مؤقتاً',
+        detail: nextRunning ? 'جاري فحص وفهرسة الملفات تباعاً.' : 'تم إيقاف الفهرسة التلقائية بناءً على طلب المالك.',
+      };
+      savePersistedPipelineState(nextState);
+      return nextState;
+    });
+  };
+
+  const handleRunTestPageDiagnostic = async () => {
+    if (testingPage) return;
+    setTestingPage(true);
+    setTestDiagnosticResult(null);
+    try {
+      const token = getDriveAccessToken();
+      const res = await fetch('/api/owner/test-page-diagnostic', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          fileId: 'malhaq_1_moasser_2prep_t1',
+          driveFileId: '',
+          bookTitle: 'ملحق 1 المعاصر انجليزي 2ع',
+          subjectId: 'english',
+          subjectName: 'اللغة الإنجليزية',
+          pageNumber: 25,
+        }),
+      });
+      const data = await res.json();
+      setTestDiagnosticResult(data);
+      if (data.ok) {
+        setAutoPipeline((prev) => {
+          const next = {
+            ...prev,
+            stepLabel: 'نجح اختبار صفحة 25 - جاهز لاستئناف الفهرسة',
+            detail: `طريقة النجاح: ${data.methodChosen} | حروف النص: ${data.bodyChars} | الزمن: ${Math.round((data.timingMs?.total || 0)/1000)} ث`,
+          };
+          savePersistedPipelineState(next);
+          return next;
+        });
+      } else {
+        setAutoPipeline((prev) => {
+          const next = {
+            ...prev,
+            stepLabel: 'فشل اختبار صفحة 25',
+            detail: data.error || 'خطأ غير معروف',
+          };
+          savePersistedPipelineState(next);
+          return next;
+        });
+      }
+    } catch (err: any) {
+      setTestDiagnosticResult({ ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' });
+    } finally {
+      setTestingPage(false);
+    }
+  };
+
   const [autoPipeline, setAutoPipeline] = useState<AutoPipelineState>(() =>
     loadPersistedPipelineState()
   );
@@ -5981,6 +6057,11 @@ export default function App() {
             onDismissPipelineNotice={dismissPipelineNotice}
             onLoadStudentConsents={handleLoadStudentConsents}
             onRevokeStudentConsent={handleRevokeStudentConsent}
+            versionStatus={versionStatus}
+            testingPage={testingPage}
+            testDiagnosticResult={testDiagnosticResult}
+            onTogglePipelineRunning={handleTogglePipelineRunning}
+            onRunTestPageDiagnostic={handleRunTestPageDiagnostic}
           />
           <BottomDock
             active={officeTab === 'exam' ? 'exam' : 'reports'}

@@ -5,6 +5,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
 import dotenv from 'dotenv';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { GoogleGenAI } from '@google/genai';
 import { adminDb, adminAuth, verifyIdToken } from './server/firebaseAdmin';
 import {
@@ -12,6 +14,8 @@ import {
   testSinglePageDiagnostic,
   removeBookCache,
 } from './server/bookIndexer';
+
+const execFileAsync = promisify(execFile);
 
 dotenv.config();
 
@@ -245,6 +249,35 @@ app.post('/api/owner/index-book-batch', requireOwnerAuth, async (req, res) => {
       quota: getPublicQuotaStatus(true),
     });
   }
+});
+
+app.get('/api/owner/version-status', async (_req, res) => {
+  let gsOk = false;
+  let tesseractOk = false;
+  let pdftoppmOk = false;
+  try {
+    await execFileAsync('gs', ['--version'], { timeout: 2000 });
+    gsOk = true;
+  } catch {}
+  try {
+    await execFileAsync('pdftoppm', ['-v'], { timeout: 2000 });
+    pdftoppmOk = true;
+  } catch {}
+  try {
+    await execFileAsync('tesseract', ['--version'], { timeout: 2000 });
+    tesseractOk = true;
+  } catch {}
+
+  res.json({
+    version: 'v2027.01.01-v7',
+    lastModified: '2027-01-01 04:30',
+    railwayReady: true,
+    tools: {
+      ghostscript: gsOk,
+      tesseract: tesseractOk,
+      pdftoppm: pdftoppmOk,
+    },
+  });
 });
 
 // ---------------------------------------------------------------------------

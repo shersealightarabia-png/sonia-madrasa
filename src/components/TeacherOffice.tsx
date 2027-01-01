@@ -214,6 +214,11 @@ interface TeacherOfficeProps {
   onDismissPipelineNotice?: (id: string) => void;
   onLoadStudentConsents?: () => Promise<StudentConsentRow[]>;
   onRevokeStudentConsent?: (uid: string) => Promise<{ ok: boolean; error?: string }>;
+  versionStatus?: any;
+  testingPage?: boolean;
+  testDiagnosticResult?: any;
+  onTogglePipelineRunning?: () => void;
+  onRunTestPageDiagnostic?: () => Promise<void>;
 }
 
 const OFFICE_TABS: { id: OfficeTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -290,6 +295,11 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   onDismissPipelineNotice,
   onLoadStudentConsents,
   onRevokeStudentConsent,
+  versionStatus,
+  testingPage,
+  testDiagnosticResult,
+  onTogglePipelineRunning,
+  onRunTestPageDiagnostic,
 }) => {
   const visibleTabs = isOwner
     ? OFFICE_TABS
@@ -1277,6 +1287,11 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 driveConnected={isSchoolDriveReady(driveQuota, driveConnecting, getDriveAccessToken())}
                 driveConnecting={driveConnecting}
                 indexingBooks={indexingBooks}
+                versionStatus={versionStatus}
+                testingPage={Boolean(testingPage)}
+                testDiagnosticResult={testDiagnosticResult}
+                onTogglePipelineRunning={onTogglePipelineRunning || (() => {})}
+                onRunTestPageDiagnostic={onRunTestPageDiagnostic || (async () => {})}
                 onConnectSchoolDrive={onConnectSchoolDrive}
                 onRunAutoPipelineNow={onRunAutoPipelineNow || (() => {})}
                 onDismissNotice={onDismissPipelineNotice || (() => {})}

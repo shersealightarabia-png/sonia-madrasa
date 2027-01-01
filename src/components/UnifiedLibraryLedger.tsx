@@ -30,6 +30,11 @@ interface UnifiedLibraryLedgerProps {
   driveConnected: boolean;
   driveConnecting: boolean;
   indexingBooks: Record<string, string>;
+  versionStatus: any;
+  testingPage: boolean;
+  testDiagnosticResult: any;
+  onTogglePipelineRunning: () => void;
+  onRunTestPageDiagnostic: () => Promise<void>;
   onConnectSchoolDrive: () => Promise<unknown>;
   onRunAutoPipelineNow: () => void;
   onDismissNotice: (id: string) => void;
@@ -55,6 +60,11 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
   driveConnected,
   driveConnecting,
   indexingBooks,
+  versionStatus,
+  testingPage,
+  testDiagnosticResult,
+  onTogglePipelineRunning,
+  onRunTestPageDiagnostic,
   onConnectSchoolDrive,
   onRunAutoPipelineNow,
   onDismissNotice,
@@ -95,8 +105,63 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
 
   return (
     <div className="space-y-2.5">
-      {/* 1. Single simple status line for the autonomous pipeline */}
-      <div className="rounded-2xl border border-[#d4af37]/70 bg-[#0d2546] text-white px-3 py-2.5 space-y-1.5">
+      {/* Version Stamp Banner */}
+      <div className="rounded-2xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-[11px] font-bold text-emerald-950 flex flex-wrap items-center justify-between gap-2 shadow-xs">
+        <div className="flex items-center gap-1.5">
+          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+          <span>ختم النسخة: {versionStatus?.version || 'v2027.01.01-v7'} (تاريخ التعديل: {versionStatus?.lastModified || '04:30'})</span>
+        </div>
+        <div className="flex items-center gap-2 text-[10px]">
+          <span className="bg-emerald-200/60 px-2 py-0.5 rounded font-black">
+            Ghostscript: {versionStatus?.tools?.ghostscript ? 'متوفر ✓' : 'غير متوفر'}
+          </span>
+          <span className="bg-emerald-200/60 px-2 py-0.5 rounded font-black">
+            Tesseract: {versionStatus?.tools?.tesseract ? 'متوفر ✓' : 'غير متوفر'}
+          </span>
+        </div>
+      </div>
+
+      {/* Test Page Read Card */}
+      <div className="rounded-2xl border border-[#d4af37] bg-[#fef9c3] p-3 space-y-2 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-[12px] font-black text-[#0d254c]">اختبار قراءة صفحة 25 (ملحق المعاصر)</p>
+            <p className="text-[10px] text-slate-700 font-semibold">اختبار مباشر لطبقة النصوص و OCR قبل استئناف الفهرسة العامة.</p>
+          </div>
+          <button
+            type="button"
+            disabled={testingPage}
+            onClick={() => void onRunTestPageDiagnostic()}
+            className="rounded-xl bg-[#0d254c] text-[#fbf0be] px-3 py-1.5 text-[11px] font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-xs"
+          >
+            {testingPage ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-[#f5b82e]" />}
+            <span>{testingPage ? 'جاري الاختبار...' : 'تشغيل اختبار صفحة 25'}</span>
+          </button>
+        </div>
+
+        {testDiagnosticResult && (
+          <div className={`rounded-xl border p-2.5 text-[10.5px] space-y-1 ${testDiagnosticResult.ok ? 'bg-emerald-50 border-emerald-300 text-emerald-950' : 'bg-rose-50 border-rose-300 text-rose-950'}`}>
+            <div className="flex items-center justify-between font-black">
+              <span>{testDiagnosticResult.ok ? 'نجح اختبار صفحة 25 بنجاح!' : 'فشل اختبار صفحة 25:'}</span>
+              <span>الطريقة: {testDiagnosticResult.methodChosen || 'غير معروف'}</span>
+            </div>
+            {testDiagnosticResult.ok ? (
+              <div className="space-y-1 text-slate-800 font-semibold">
+                <p>• حروف طبقة النص المدمج: {testDiagnosticResult.textLayerChars} | حروف المحتوى المستخرج: {testDiagnosticResult.bodyChars}</p>
+                <p>• الزمن المستغرق: {Math.round((testDiagnosticResult.timingMs?.total || 0) / 1000)} ثانية</p>
+                <p className="text-slate-900 bg-white/80 p-1.5 rounded border border-emerald-200 font-mono text-[10px]">
+                  <strong>عينة النص:</strong> {testDiagnosticResult.sampleBody || 'لا توجد عينة'}
+                </p>
+              </div>
+            ) : (
+              <p className="text-rose-900 font-bold">{testDiagnosticResult.error || 'خطأ غير معروف في الخادم'}</p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 1. Single simple status line for the autonomous pipeline with Pause/Resume */}
+      <div className="rounded-2xl border border-[#d4af37]/70 bg-[#0d2546] text-white px-3 py-2.5 space-y-1.5 shadow-xs">
         <div className="flex items-center justify-between gap-2 text-[11px]">
           <div className="flex items-center gap-1.5 min-w-0 font-black text-[#fbf0be]">
             {pipeline.running ? (
@@ -105,12 +170,19 @@ export const UnifiedLibraryLedger: React.FC<UnifiedLibraryLedgerProps> = ({
               <Sparkles className="w-3.5 h-3.5 text-[#f5b82e] shrink-0" />
             )}
             <span className="truncate">
-              {pipeline.stepIndex > 0
-                ? `درجة ${pipeline.stepIndex}/${pipeline.totalSteps}: ${pipeline.stepLabel}`
-                : pipeline.stepLabel}
+              {pipeline.running ? 'الفهرسة التلقائية تعمل' : 'الفهرسة موقوفة مؤقتاً (بانتظار نجاح الاختبار)'}
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onTogglePipelineRunning}
+              className={`rounded-lg px-2.5 py-1 text-[10px] font-black cursor-pointer flex items-center gap-1 ${
+                pipeline.running ? 'bg-amber-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
+              }`}
+            >
+              <span>{pipeline.running ? 'إيقاف الفهرسة مؤقتاً' : 'استئناف الفهرسة'}</span>
+            </button>
             {!driveConnected && (
               <button
                 type="button"
