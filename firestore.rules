@@ -22,7 +22,7 @@ service cloud.firestore {
     }
     function isValidLibraryFileType(t) {
       return t in [
-        'كتاب الوزارة', 'كتاب خارجي', 'مذكرات', 'ملخصات',
+        'كتاب الوزارة', 'كتاب خارجي', 'ملحق كتاب خارجي', 'مذكرات', 'ملخصات',
         'بنك أسئلة', 'امتحانات بالإجابات', 'مراجعات نهائية',
         'مذكرة شرح', 'مراجعة نهائية', 'نموذج امتحان'
       ];
@@ -255,14 +255,15 @@ service cloud.firestore {
           'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'unit', 'lesson',
           'fileType', 'series', 'year', 'confidence', 'fileHash', 'fileSizeBytes', 'fileSize',
           'fileName', 'driveFileId', 'driveFolderId', 'driveFolderPath', 'downloadUrl',
-          'scopeTag', 'reviewReason', 'contentText', 'ownerId', 'createdAt', 'updatedAt'
+          'scopeTag', 'reviewReason', 'pageOneSummary', 'missingFields', 'sourceAgreement',
+          'contentText', 'ownerId', 'createdAt', 'updatedAt'
         ])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
         && data.stage in ['المرحلة الابتدائية', 'المرحلة الإعدادية', 'المرحلة الثانوية']
         && data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 60
         && isValidSubject(data.subjectId)
         && (!('subjectName' in data) || (data.subjectName is string && data.subjectName.size() <= 80))
-        && data.term in ['term1', 'term2']
+        && data.term in ['term1', 'term2', 'unknown']
         && (!('unit' in data) || (data.unit is string && data.unit.size() <= 120))
         && (!('lesson' in data) || (data.lesson is string && data.lesson.size() <= 160))
         && isValidLibraryFileType(data.fileType)
@@ -279,6 +280,9 @@ service cloud.firestore {
         && (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 1000))
         && (!('scopeTag' in data) || data.scopeTag in ['عام', 'مشترك عام وأزهر', 'أزهري صرف', 'غير متوافق'])
         && (!('reviewReason' in data) || (data.reviewReason is string && data.reviewReason.size() <= 400))
+        && (!('pageOneSummary' in data) || (data.pageOneSummary is string && data.pageOneSummary.size() <= 1000))
+        && (!('missingFields' in data) || (data.missingFields is list && data.missingFields.size() <= 10))
+        && (!('sourceAgreement' in data) || data.sourceAgreement in ['high', 'conflict', 'incomplete'])
         && (!('contentText' in data) || (data.contentText is string && data.contentText.size() <= 200000))
         && data.ownerId is string && data.ownerId == request.auth.uid
         && data.createdAt is timestamp
@@ -430,7 +434,7 @@ service cloud.firestore {
         && (!('grade' in data) || (data.grade is string && data.grade.size() <= 60))
         && (!('subjectId' in data) || isValidSubject(data.subjectId))
         && (!('subjectName' in data) || (data.subjectName is string && data.subjectName.size() <= 80))
-        && (!('term' in data) || data.term in ['term1', 'term2'])
+        && (!('term' in data) || data.term in ['term1', 'term2', 'unknown'])
         && (!('fileType' in data) || isValidLibraryFileType(data.fileType))
         && (!('series' in data) || (data.series is string && data.series.size() <= 80))
         && (!('year' in data) || (data.year is string && data.year.size() <= 40))
@@ -703,7 +707,8 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'stage', 'grade', 'subjectId', 'subjectName', 'term', 'unit', 'lesson',
           'fileType', 'series', 'year', 'confidence', 'driveFolderId', 'driveFolderPath',
-          'scopeTag', 'reviewReason', 'updatedAt'
+          'scopeTag', 'reviewReason', 'pageOneSummary', 'missingFields', 'sourceAgreement',
+          'contentText', 'updatedAt'
         ]);
       allow delete: if isValidId(reviewId) && isAdmin();
     }

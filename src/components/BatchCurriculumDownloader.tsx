@@ -28,6 +28,7 @@ import {
   EducationGrade,
   EducationStage,
   IngestStageProgress,
+  PendingReviewLibraryItem,
   SubjectId,
   UploadSessionRecord,
 } from '../types';
@@ -61,7 +62,7 @@ import {
 } from '../lib/firebase';
 import { resolveBackendBaseUrl, wakeUpSoniaBackend } from '../lib/koreVoiceClient';
 import { formatBytesArabic, isSchoolDriveReady } from '../lib/googleDriveClient';
-import { UploadSessionListCard } from './UploadQueuePanel';
+import { ReclassifyPendingResult, UploadSessionListCard } from './UploadQueuePanel';
 
 export type { AddCurriculumFileResult } from '../types';
 
@@ -243,6 +244,15 @@ interface BatchCurriculumDownloaderProps {
     file: File
   ) => Promise<{ ok: boolean; error?: string }>;
   onClearFinishedUploadSessions?: () => void;
+  pendingReviews?: PendingReviewLibraryItem[];
+  onApprovePendingReview?: (
+    item: PendingReviewLibraryItem,
+    edits?: Partial<PendingReviewLibraryItem>
+  ) => Promise<void>;
+  onDeletePendingReview?: (item: PendingReviewLibraryItem) => Promise<void>;
+  onReclassifyPendingFromDrive?: (
+    item: PendingReviewLibraryItem
+  ) => Promise<ReclassifyPendingResult>;
 }
 
 function loadSavedState(): PersistedBatchState {
@@ -325,6 +335,10 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
   onCancelUploadSession = () => {},
   onReselectUploadSessionFile = async () => ({ ok: false }),
   onClearFinishedUploadSessions = () => {},
+  pendingReviews = [],
+  onApprovePendingReview,
+  onDeletePendingReview,
+  onReclassifyPendingFromDrive,
 }) => {
   const [batchState, setBatchState] = useState<PersistedBatchState>(() => loadSavedState());
   const [showMissingSection, setShowMissingSection] = useState(true);
@@ -1538,6 +1552,10 @@ export const BatchCurriculumDownloader: React.FC<BatchCurriculumDownloaderProps>
           onCancel={onCancelUploadSession}
           onReselectFile={onReselectUploadSessionFile}
           onClearFinished={onClearFinishedUploadSessions}
+          pendingReviews={pendingReviews}
+          onApprovePendingReview={onApprovePendingReview}
+          onDeletePendingReview={onDeletePendingReview}
+          onReclassifyPendingFromDrive={onReclassifyPendingFromDrive}
           title="ملفات الرفع المباشر إلى Google Drive"
         />
       </div>

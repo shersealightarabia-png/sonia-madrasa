@@ -71,7 +71,11 @@ import {
 } from '../data/curriculumData';
 import { BatchCurriculumDownloader } from './BatchCurriculumDownloader';
 import { OfflineSubjectSearch } from './OfflineSubjectSearch';
-import { UploadSessionListCard } from './UploadQueuePanel';
+import {
+  PendingReviewCardEditor,
+  ReclassifyPendingResult,
+  UploadSessionListCard,
+} from './UploadQueuePanel';
 import {
   buildParentMailtoUrl,
   buildReportPlainText,
@@ -108,6 +112,9 @@ interface TeacherOfficeProps {
     edits?: Partial<PendingReviewLibraryItem>
   ) => Promise<void>;
   onDeletePendingReview?: (item: PendingReviewLibraryItem) => Promise<void>;
+  onReclassifyPendingFromDrive?: (
+    item: PendingReviewLibraryItem
+  ) => Promise<ReclassifyPendingResult>;
   onExportLibraryBackup?: (
     saveToDrive?: boolean
   ) => Promise<{ payload: LibraryBackupPayload; driveWebViewLink?: string }>;
@@ -191,6 +198,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   onDisconnectSchoolDrive = () => {},
   onApprovePendingReview = async () => {},
   onDeletePendingReview = async () => {},
+  onReclassifyPendingFromDrive,
   onExportLibraryBackup,
   onRestoreLibraryBackup,
   quizzes,
@@ -259,19 +267,7 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
   const [libMessage, setLibMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [gradeFilter, setGradeFilter] = useState<string>('الكل');
 
-  // Pending Review (محتاج تأكيد) inline edits & action lock
-  const [reviewEdits, setReviewEdits] = useState<
-    Record<
-      string,
-      {
-        grade?: EducationGrade;
-        subjectId?: SubjectId;
-        term?: 'term1' | 'term2';
-        fileType?: CurriculumFileType;
-      }
-    >
-  >({});
-  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
+  // Pending Review (محتاج تأكيد) message banner (editor state lives inside PendingReviewCardEditor)
   const [reviewActionMsg, setReviewActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Confirmation modal before Drive + Firestore deletion
@@ -1127,6 +1123,10 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
               onCancelUploadSession={onCancelUploadSession}
               onReselectUploadSessionFile={onReselectUploadSessionFile}
               onClearFinishedUploadSessions={onClearFinishedUploadSessions}
+              pendingReviews={pendingReviews}
+              onApprovePendingReview={onApprovePendingReview}
+              onDeletePendingReview={onDeletePendingReview}
+              onReclassifyPendingFromDrive={onReclassifyPendingFromDrive}
               onManualUploadSlot={(slot: CurriculumPlanSlot) => {
                 setLibGrade('الصف الثاني الإعدادي');
                 setLibSubject(slot.subjectId);
@@ -1215,6 +1215,10 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
               onCancelUploadSession={onCancelUploadSession}
               onReselectUploadSessionFile={onReselectUploadSessionFile}
               onClearFinishedUploadSessions={onClearFinishedUploadSessions}
+              pendingReviews={pendingReviews}
+              onApprovePendingReview={onApprovePendingReview}
+              onDeletePendingReview={onDeletePendingReview}
+              onReclassifyPendingFromDrive={onReclassifyPendingFromDrive}
               onManualUploadSlot={(slot: CurriculumPlanSlot) => {
                 setLibGrade('الصف الثاني الإعدادي');
                 setLibSubject(slot.subjectId);
@@ -1460,6 +1464,10 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 onCancel={onCancelUploadSession}
                 onReselectFile={onReselectUploadSessionFile}
                 onClearFinished={onClearFinishedUploadSessions}
+                pendingReviews={pendingReviews}
+                onApprovePendingReview={onApprovePendingReview}
+                onDeletePendingReview={onDeletePendingReview}
+                onReclassifyPendingFromDrive={onReclassifyPendingFromDrive}
                 title="حالة الرفع وحفظ البطاقات لحظة بلحظة"
               />
             </form>
@@ -1492,150 +1500,25 @@ export const TeacherOffice: React.FC<TeacherOfficeProps> = ({
                 )}
 
                 <div className="space-y-2.5">
-                  {pendingReviews.map((item) => {
-                    const ed = reviewEdits[item.id] || {};
-                    const activeGrade = ed.grade || item.grade;
-                    const activeSubject = ed.subjectId || item.subjectId;
-                    const activeTerm = ed.term || item.term;
-                    const activeType = ed.fileType || normalizeCanonicalFileType(item.fileType);
-                    return (
-                      <div key={item.id} className="rounded-2xl border border-amber-300 bg-white p-3 space-y-2">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="text-xs font-black text-[#0d254c] truncate">{item.title}</p>
-                            <p className="text-[10.5px] font-bold text-amber-900">{item.reviewReason}</p>
-                            <p className="text-[10px] font-semibold text-slate-600">
-                              الثقة: {item.confidence}% · النطاق: {item.scopeTag} · {item.fileSize} · {item.year}
-                            </p>
-                          </div>
-                          {item.downloadUrl && item.downloadUrl !== '#' && (
-                            <a
-                              href={item.downloadUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="shrink-0 rounded-lg border border-sky-300 bg-sky-50 text-sky-800 px-2 py-1 text-[10px] font-black"
-                            >
-                              معاينة Drive
-                            </a>
-                          )}
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
-                          <select
-                            value={activeGrade}
-                            onChange={(e) =>
-                              setReviewEdits((prev) => ({
-                                ...prev,
-                                [item.id]: { ...prev[item.id], grade: e.target.value as EducationGrade },
-                              }))
-                            }
-                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
-                          >
-                            {ALL_EGYPTIAN_GRADES.map((g) => (
-                              <option key={g.grade} value={g.grade}>
-                                {g.grade}
-                              </option>
-                            ))}
-                          </select>
-
-                          <select
-                            value={activeSubject}
-                            onChange={(e) =>
-                              setReviewEdits((prev) => ({
-                                ...prev,
-                                [item.id]: { ...prev[item.id], subjectId: e.target.value as SubjectId },
-                              }))
-                            }
-                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
-                          >
-                            {GOVERNMENT_SUBJECTS.map((s) => (
-                              <option key={s.id} value={s.id}>
-                                {s.name}
-                              </option>
-                            ))}
-                          </select>
-
-                          <select
-                            value={activeTerm}
-                            onChange={(e) =>
-                              setReviewEdits((prev) => ({
-                                ...prev,
-                                [item.id]: { ...prev[item.id], term: e.target.value as 'term1' | 'term2' },
-                              }))
-                            }
-                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
-                          >
-                            <option value="term1">الترم الأول</option>
-                            <option value="term2">الترم الثاني</option>
-                          </select>
-
-                          <select
-                            value={activeType}
-                            onChange={(e) =>
-                              setReviewEdits((prev) => ({
-                                ...prev,
-                                [item.id]: { ...prev[item.id], fileType: e.target.value as CurriculumFileType },
-                              }))
-                            }
-                            className="rounded-lg border border-slate-300 px-2 py-1.5 font-bold text-[#0d254c]"
-                          >
-                            {LIBRARY_FILE_TYPES.map((t) => (
-                              <option key={t} value={t}>
-                                {t}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div className="flex items-center gap-2 pt-1 border-t border-slate-100">
-                          <button
-                            type="button"
-                            disabled={reviewBusyId === item.id || !driveQuota}
-                            onClick={async () => {
-                              setReviewBusyId(item.id);
-                              setReviewActionMsg(null);
-                              try {
-                                await onApprovePendingReview(item, {
-                                  grade: activeGrade,
-                                  stage: getStageForGrade(activeGrade),
-                                  subjectId: activeSubject,
-                                  subjectName: getSubjectById(activeSubject).name,
-                                  term: activeTerm,
-                                  fileType: activeType,
-                                  scopeTag: 'عام',
-                                });
-                                setReviewActionMsg({
-                                  type: 'ok',
-                                  text: `تم نقل «${item.title}» إلى مجلد ${activeGrade} في Google Drive واعتماده للطلبة ✓`,
-                                });
-                              } catch (err: any) {
-                                setReviewActionMsg({
-                                  type: 'err',
-                                  text: err?.message || 'تعذر نقل واعتماد الملف.',
-                                });
-                              } finally {
-                                setReviewBusyId(null);
-                              }
-                            }}
-                            className="flex-1 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white py-2 px-3 text-[11px] font-black flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>اعتماد ونقل لمكانه في Drive</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={reviewBusyId === item.id}
-                            onClick={() => setDeleteConfirmTarget({ kind: 'pending', item })}
-                            className="rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 py-2 px-3 text-[11px] font-black flex items-center gap-1 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>حذف</span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {pendingReviews.map((item) => (
+                    <PendingReviewCardEditor
+                      key={item.id}
+                      item={item}
+                      onApprove={async (targetItem, edits) => {
+                        setReviewActionMsg(null);
+                        await onApprovePendingReview(targetItem, edits);
+                        setReviewActionMsg({
+                          type: 'ok',
+                          text: `تم نقل «${targetItem.title}» إلى مجلد ${edits?.grade || targetItem.grade} في Google Drive واعتماده للطلبة ✓`,
+                        });
+                      }}
+                      onDelete={onDeletePendingReview}
+                      onReclassifyFromDrive={onReclassifyPendingFromDrive}
+                      onRequestDeleteConfirm={(targetItem) =>
+                        setDeleteConfirmTarget({ kind: 'pending', item: targetItem })
+                      }
+                    />
+                  ))}
                 </div>
               </div>
             )}

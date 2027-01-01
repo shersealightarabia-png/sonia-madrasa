@@ -91,7 +91,7 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 const apiKey = process.env.GEMINI_API_KEY;
 
@@ -1214,6 +1214,194 @@ app.post('/api/owner/engine/ack-synced', requireOwnerAuth, (req, res) => {
 app.post('/api/owner/import-url', requireOwnerAuth, handleOwnerDirectUrlImport);
 app.post('/api/owner/curriculum-fetch', requireOwnerAuth, handleOwnerCurriculumFetch);
 app.post('/api/curriculum-auto-fetch', requireOwnerAuth, handleOwnerCurriculumFetch);
+
+// Owner-only server-side first-page & cover Arabic OCR classification (never blocks mobile thread)
+const CLASSIFY_SERVER_TIMEOUT_MS = 13_000;
+app.post('/api/owner/classify-first-page', requireOwnerAuth, async (req, res) => {
+  if (!ai) {
+    return res.status(503).json({
+      ok: false,
+      reasonArabic:
+        'مفتاح قراءة الصور والنصوص (GEMINI_API_KEY) غير مفعّل على الخادم — تم الاعتماد على اسم الملف مؤقتاً.',
+    });
+  }
+
+  const fileName = String(req.body?.fileName || '').slice(0, 220);
+  const firstPageText = String(req.body?.firstPageText || '').slice(0, 12000);
+  const coverImageBase64 = String(req.body?.coverImageBase64 || '');
+  const coverMimeType = String(req.body?.coverMimeType || 'image/jpeg');
+  const pdfSnippetBase64 = String(req.body?.pdfSnippetBase64 || '');
+
+  if (coverImageBase64.length > 4_800_000 || pdfSnippetBase64.length > 5_200_000) {
+    return res.status(413).json({
+      ok: false,
+      reasonArabic: 'حجم مقتطف أول صفحة كبير جداً للإرسال للخادم — تم الاعتماد على اسم الملف.',
+    });
+  }
+
+  const hasCoverImg =
+    coverImageBase64.length > 100 &&
+    /^image\/(jpeg|jpg|png|webp)$/i.test(coverMimeType);
+  const hasPdfDoc = pdfSnippetBase64.length > 200;
+  const hasText = firstPageText.trim().length > 15;
+
+  if (!hasCoverImg && !hasPdfDoc && !hasText) {
+    return res.status(200).json({
+      ok: true,
+      hasVisualRead: false,
+      fromCover: null,
+      fromFirstPage: null,
+      pageOneSummary: 'لم تتوفر صورة غلاف أو نص قابل للقراءة داخل أول شريحة من الملف.',
+    });
+  }
+
+  const allowedGrades = [
+    'الصف الأول الابتدائي', 'الصف الثاني الابتدائي', 'الصف الثالث الابتدائي',
+    'الصف الرابع الابتدائي', 'الصف الخامس الابتدائي', 'الصف السادس الابتدائي',
+    'الصف الأول الإعدادي', 'الصف الثاني الإعدادي', 'الصف الثالث الإعدادي',
+    'الصف الأول الثانوي', 'الصف الثاني الثانوي', 'الصف الثالث الثانوي',
+  ];
+
+  const sourceExtractSchema = {
+    type: 'object',
+    properties: {
+      stage: {
+        type: 'string',
+        description: 'المرحلة الابتدائية | المرحلة الإعدادية | المرحلة الثانوية | unknown',
+      },
+      grade: {
+        type: 'string',
+        description: `أحد الصفوف المصرية الـ 12 حرفياً (${allowedGrades.join('، ')}) أو "unknown" إذا لم يُكتب بوضوح`,
+      },
+      subjectId: {
+        type: 'string',
+        description: 'arabic | math | science | social | english | religion | art | ict | unknown',
+      },
+      term: {
+        type: 'string',
+        description: 'term1 | term2 | unknown (ممنوع التخمين إذا لم يُكتب الفصل/الترم صراحة)',
+      },
+      fileType: {
+        type: 'string',
+        description: 'كتاب الوزارة | كتاب خارجي | ملحق كتاب خارجي | مذكرات | ملخصات | بنك أسئلة | امتحانات بالإجابات | مراجعات نهائية | unknown',
+      },
+      series: {
+        type: 'string',
+        description: 'اسم السلسلة مثل: سلاح التلميذ | الامتحان | المعاصر | الأضواء | قطر الندى | الشاطر | الأستاذ | المتفوق | الإنقاذ | بكار | كتاب الوزارة | مذكرات المدرسين | unknown',
+      },
+      year: {
+        type: 'string',
+        description: 'السنة الدراسية مثل 2026/2027 أو 2025/2026 أو unknown',
+      },
+      rawReadText: {
+        type: 'string',
+        description: 'ملخص حرفي لما قرأته فعلاً من الغلاف أو الصفحة الأولى (حتى 250 حرف)',
+      },
+    },
+    required: ['stage', 'grade', 'subjectId', 'term', 'fileType', 'series', 'year', 'rawReadText'],
+  };
+
+  const schema = {
+    type: 'object',
+    properties: {
+      fromCover: sourceExtractSchema,
+      fromFirstPage: sourceExtractSchema,
+      scopeTag: {
+        type: 'string',
+        description: 'عام | مشترك عام وأزهر | أزهري صرف | غير متوافق',
+      },
+    },
+    required: ['fromCover', 'fromFirstPage', 'scopeTag'],
+  };
+
+  const inputBlocks: Array<any> = [];
+  if (hasPdfDoc) {
+    inputBlocks.push({
+      type: 'document',
+      mime_type: 'application/pdf',
+      data: pdfSnippetBase64,
+    });
+  }
+  if (hasCoverImg) {
+    inputBlocks.push({
+      type: 'image',
+      mime_type: coverMimeType === 'image/jpg' ? 'image/jpeg' : coverMimeType,
+      data: coverImageBase64,
+    });
+  }
+  inputBlocks.push({
+    type: 'text',
+    text: `اقرأ الغلاف والصفحة الأولى (مع OCR عربي دقيق إن كانت الصورة ممسوحة ضوئياً).
+اسم الملف (للمساعدة فقط عند غموض الخط، لا تعتمد عليه بدلاً مما هو مكتوب على الغلاف/الصفحة): ${fileName}
+${hasText ? `مقتطف نصي من بداية PDF:\n${firstPageText.slice(0, 6000)}` : 'لا يوجد نص مستخرج — اعتمد على قراءة الصورة/ملف PDF المرفق.'}`,
+  });
+
+  const systemInstruction = `أنت نظام OCR عربي متخصص في قراءة أغلفة وصفحات أولى للكتب المدرسية المصرية (التعليم الحكومي العربي).
+قواعد صارمة لا تخالفها أبداً:
+1. ممنوع التخمين! إذا لم ترَ الترم (الأول/الثاني/ت1/ت2/الفصل الدراسي الأول/الثاني/نصف العام/آخر العام) مكتوباً صراحةً، أرجع term: "unknown".
+2. سلاسل: سلاح التلميذ، المعاصر، الامتحان، الأضواء، قطر الندى، الشاطر، الأستاذ، المتفوق، الإنقاذ، بكار هي دائماً fileType: "كتاب خارجي"، وإذا كُتب "ملحق" أو "كراسة تدريبات/امتحانات مرفقة" لأي سلسلة فهي fileType: "ملحق كتاب خارجي".
+3. اكتب في rawReadText نصاً حرفياً مما قرأته فعلاً على الغلاف (fromCover) وعلى الصفحة الأولى/الداخلية (fromFirstPage) حتى يطمئن المالك لما قرأته.
+4. إن كان المرفق صورة غلاف فقط بدون صفحة داخلية، املأ fromCover بما قرأته واجعل fromFirstPage قيماً "unknown" مع rawReadText يوضح ذلك.
+5. لا تُضف أي حقل خارج الـ JSON المطلوب.`;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: inputBlocks,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        },
+        store: false,
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('CLASSIFY_SERVER_TIMEOUT'));
+        }, CLASSIFY_SERVER_TIMEOUT_MS);
+      }),
+    ]);
+
+    const rawJson = interaction.output_text?.trim() || '{}';
+    const parsed = JSON.parse(rawJson);
+    const cover = parsed?.fromCover || null;
+    const firstPage = parsed?.fromFirstPage || null;
+    const scopeTag = ['عام', 'مشترك عام وأزهر', 'أزهري صرف', 'غير متوافق'].includes(parsed?.scopeTag)
+      ? parsed.scopeTag
+      : 'عام';
+
+    const summaryParts: string[] = [];
+    if (cover?.rawReadText && cover.rawReadText !== 'unknown') {
+      summaryParts.push(`الغلاف: ${String(cover.rawReadText).slice(0, 260)}`);
+    }
+    if (firstPage?.rawReadText && firstPage.rawReadText !== 'unknown' && firstPage.rawReadText !== cover?.rawReadText) {
+      summaryParts.push(`أول صفحة: ${String(firstPage.rawReadText).slice(0, 260)}`);
+    }
+
+    return res.json({
+      ok: true,
+      hasVisualRead: Boolean(hasCoverImg || hasPdfDoc),
+      fromCover: cover,
+      fromFirstPage: firstPage,
+      scopeTag,
+      pageOneSummary: summaryParts.join(' | ') || 'تم الفحص على الخادم ولم يظهر نص واضح على الغلاف أو الصفحة الأولى.',
+    });
+  } catch (err: any) {
+    const isTimeout = err?.message === 'CLASSIFY_SERVER_TIMEOUT';
+    return res.status(isTimeout ? 504 : 500).json({
+      ok: false,
+      reasonArabic: isTimeout
+        ? 'انتهت مهلة قراءة الغلاف وأول صفحة على الخادم (13 ثانية) — تم إكمال التصنيف من اسم الملف.'
+        : `تعذرت قراءة الغلاف وأول صفحة على الخادم (${String(err?.message || 'error').slice(0, 140)}) — تم إكمال التصنيف من اسم الملف.`,
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+});
 
 async function startServer() {
   const server = http.createServer(app);

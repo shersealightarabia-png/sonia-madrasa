@@ -231,14 +231,14 @@ export async function ensureOrganizedLibraryFolder(
     stage: EducationStage;
     grade: EducationGrade;
     subjectName: string;
-    term: 'term1' | 'term2';
+    term: 'term1' | 'term2' | 'unknown';
     fileType: CurriculumFileType;
     needsReview?: boolean;
   }
 ): Promise<{ folderId: string; folderPath: string }> {
   const rootId = await findOrCreateDriveFolder(token, LIBRARY_ROOT_FOLDER_NAME);
 
-  if (opts.needsReview) {
+  if (opts.needsReview || opts.term === 'unknown') {
     const reviewId = await findOrCreateDriveFolder(token, LIBRARY_REVIEW_FOLDER_NAME, rootId);
     return {
       folderId: reviewId,
@@ -765,4 +765,33 @@ export async function saveBackupFileToDrive(
     'نسخة احتياطية لفهرس وبطاقات مكتبة سونيا'
   );
   return { driveFileId: res.driveFileId, webViewLink: res.webViewLink };
+}
+
+/**
+ * Downloads only the first `maxBytes` slice (default 3 MiB) of a Drive PDF using HTTP Range
+ * so the server can read page 1 / cover image without pulling a 100+ MB book into memory.
+ */
+export async function downloadDriveFileHeadSlice(
+  token: string,
+  driveFileId: string,
+  maxBytes = 3 * 1024 * 1024
+): Promise<Blob> {
+  if (!driveFileId) {
+    throw new Error('معرّف ملف Google Drive مفقود.');
+  }
+  const safeEnd = Math.max(65536, Math.min(maxBytes, 4 * 1024 * 1024)) - 1;
+  const resp = await fetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(driveFileId)}?alt=media`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Range: `bytes=0-${safeEnd}`,
+    },
+  });
+  if (resp.status === 401) {
+    clearDriveFolderCache();
+    throw new DriveAuthExpiredError();
+  }
+  if (!resp.ok && resp.status !== 206) {
+    await handleDriveHttpError(resp, 'تعذر قراءة أول صفحات الملف من Google Drive');
+  }
+  return await resp.blob();
 }

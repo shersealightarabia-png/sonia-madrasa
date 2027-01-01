@@ -607,3 +607,253 @@ export async function extractFirstPagesText(
     if (onRaceAbort) opts?.signal?.removeEventListener('abort', onRaceAbort);
   }
 }
+
+export interface CoverAndHeadSlice {
+  firstPageText: string;
+  coverImageBase64?: string;
+  coverMimeType?: 'image/jpeg';
+  pdfSnippetBase64?: string;
+  isScannedLikely: boolean;
+  fallbackNotice?: string;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Finds the first embedded JPEG stream (FF D8 FF ... FF D9) inside the PDF head slice
+ * so Railway Gemini Vision can OCR Arabic scanned covers without hanging the mobile browser.
+ */
+function findFirstEmbeddedJpeg(bytes: Uint8Array): Uint8Array | null {
+  const MIN_JPEG_BYTES = 8 * 1024;
+  const MAX_JPEG_BYTES = 2_200_000;
+  let searchIdx = 0;
+
+  while (searchIdx + 3 < bytes.length) {
+    // Look for JPEG SOI marker FF D8 FF
+    let soi = -1;
+    for (let i = searchIdx; i + 2 < bytes.length; i++) {
+      if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
+        soi = i;
+        break;
+      }
+    }
+    if (soi === -1) return null;
+
+    // Look for JPEG EOI marker FF D9 after minimum cover size
+    let eoi = -1;
+    const limit = Math.min(bytes.length - 1, soi + MAX_JPEG_BYTES);
+    for (let i = soi + MIN_JPEG_BYTES; i < limit; i++) {
+      if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) {
+        eoi = i + 2;
+        break;
+      }
+    }
+    if (eoi !== -1) {
+      return bytes.subarray(soi, eoi);
+    }
+
+    searchIdx = soi + 3;
+  }
+  return null;
+}
+
+/**
+ * Safely reads a bounded head slice (max 3 MB in 512 KB chunks) from a File/Blob
+ * to extract first-page text, embedded cover JPEG, or a full PDF snippet (when <= 3.5 MB).
+ * Hard-capped with Promise.race so mobile devices never hang.
+ */
+export async function extractCoverImageAndHeadSlice(
+  blob: Blob,
+  fileName: string,
+  opts?: { timeoutMs?: number; maxHeadBytes?: number; signal?: AbortSignal }
+): Promise<CoverAndHeadSlice> {
+  throwIfAborted(opts?.signal);
+  const timeoutMs = opts?.timeoutMs ?? 8_000;
+  const maxHeadBytes = Math.min(opts?.maxHeadBytes ?? 3 * 1024 * 1024, blob.size);
+  const isSmallPdf =
+    blob.size > 0 &&
+    blob.size <= 3.5 * 1024 * 1024 &&
+    (/\.pdf$/i.test(fileName) || blob.type === 'application/pdf');
+
+  let raceTimer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  const runWork = async (): Promise<CoverAndHeadSlice> => {
+    const firstPages = await extractFirstPagesText(blob, fileName, {
+      timeoutMs: Math.min(timeoutMs, 5_000),
+      signal: opts?.signal,
+    });
+
+    // If plain text file, return text directly without binary JPEG scanning
+    if ((blob.type || '').startsWith('text/') || /\.(txt|md|csv|json)$/i.test(fileName)) {
+      return {
+        firstPageText: firstPages.text,
+        isScannedLikely: false,
+        fallbackNotice: firstPages.fallbackNotice,
+      };
+    }
+
+    // Small PDF (<=3.5 MB): send raw PDF bytes so Railway Gemini Vision reads cover & page 1 natively
+    if (isSmallPdf) {
+      const fullBuf = await safeReadBlobSlice(blob, 0, blob.size, fileName);
+      throwIfAborted(opts?.signal);
+      const pdfBytes = new Uint8Array(fullBuf);
+      const header = new TextDecoder('latin1').decode(pdfBytes.subarray(0, Math.min(1024, pdfBytes.length)));
+      if (header.includes('%PDF-')) {
+        return {
+          firstPageText: firstPages.text,
+          pdfSnippetBase64: uint8ToBase64(pdfBytes),
+          isScannedLikely: firstPages.isScannedLikely,
+          fallbackNotice: firstPages.fallbackNotice,
+        };
+      }
+    }
+
+    // Larger PDF: read bounded head in 512 KB slices to locate embedded cover JPEG
+    const chunkBytes = 512 * 1024;
+    const targetBytes = Math.max(0, Math.min(maxHeadBytes, blob.size));
+    const headBuf = new Uint8Array(targetBytes);
+    let offset = 0;
+    while (offset < targetBytes) {
+      throwIfAborted(opts?.signal);
+      const end = Math.min(offset + chunkBytes, targetBytes);
+      const part = await safeReadBlobSlice(blob, offset, end, fileName);
+      headBuf.set(new Uint8Array(part), offset);
+      offset = end;
+      await new Promise<void>((r) => setTimeout(r, 0));
+    }
+
+    const jpeg = findFirstEmbeddedJpeg(headBuf);
+    return {
+      firstPageText: firstPages.text,
+      ...(jpeg
+        ? {
+            coverImageBase64: uint8ToBase64(jpeg),
+            coverMimeType: 'image/jpeg' as const,
+          }
+        : {}),
+      isScannedLikely: firstPages.isScannedLikely || !jpeg,
+      fallbackNotice: firstPages.fallbackNotice,
+    };
+  };
+
+  try {
+    return await Promise.race([
+      runWork(),
+      new Promise<CoverAndHeadSlice>((resolve, reject) => {
+        if (opts?.signal) {
+          onAbort = () => reject(new UploadCancelledError());
+          opts.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        raceTimer = setTimeout(() => {
+          resolve({
+            firstPageText: '',
+            isScannedLikely: true,
+            fallbackNotice: 'انتهت مهلة تجهيز صورة الغلاف محلياً — تم إكمال التصنيف من اسم الملف.',
+          });
+        }, timeoutMs);
+      }),
+    ]);
+  } catch (err: any) {
+    if (isFileHandleLostError(err) || isUploadCancelledError(err)) {
+      throw err;
+    }
+    return {
+      firstPageText: '',
+      isScannedLikely: true,
+      fallbackNotice: `تعذر تجهيز غلاف الملف محلياً (${err?.message || 'slice_error'}) — تم التصنيف من اسم الملف.`,
+    };
+  } finally {
+    if (raceTimer !== undefined) clearTimeout(raceTimer);
+    if (onAbort) opts?.signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function callServerClassifyFirstPage(params: {
+  backendBaseUrl: string;
+  idToken: string;
+  fileName: string;
+  firstPageText?: string;
+  coverImageBase64?: string;
+  coverMimeType?: string;
+  pdfSnippetBase64?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  hasVisualRead?: boolean;
+  fromCover?: Record<string, any> | null;
+  fromFirstPage?: Record<string, any> | null;
+  scopeTag?: 'عام' | 'مشترك عام وأزهر' | 'أزهري صرف' | 'غير متوافق';
+  pageOneSummary?: string;
+  reasonArabic?: string;
+}> {
+  const controller = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 14_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onParentAbort = () => controller.abort();
+  params.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  try {
+    const resp = await fetch(`${params.backendBaseUrl}/api/owner/classify-first-page`, {
+      method: 'POST',
+      mode: 'cors',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+      },
+      body: JSON.stringify({
+        fileName: params.fileName,
+        firstPageText: params.firstPageText || '',
+        coverImageBase64: params.coverImageBase64 || '',
+        coverMimeType: params.coverMimeType || 'image/jpeg',
+        pdfSnippetBase64: params.pdfSnippetBase64 || '',
+      }),
+      signal: controller.signal,
+    });
+
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      return {
+        ok: false,
+        reasonArabic: `استجابة غير متوقعة من الخادم (HTTP ${resp.status}) — تم إكمال التصنيف من اسم الملف.`,
+      };
+    }
+
+    const data = await resp.json();
+    if (!resp.ok || !data?.ok) {
+      return {
+        ok: false,
+        reasonArabic: String(
+          data?.reasonArabic || `تعذر فحص الغلاف وأول صفحة على الخادم (HTTP ${resp.status}).`
+        ),
+      };
+    }
+
+    return data;
+  } catch (err: any) {
+    if (params.signal?.aborted) {
+      throw new UploadCancelledError();
+    }
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      reasonArabic: isAbort
+        ? 'انتهت مهلة فحص الغلاف على الخادم (14 ثانية) — تم إكمال التصنيف من اسم الملف.'
+        : `تعذر الاتصال بخادم فحص الغلاف (${err?.message || 'network_error'}) — تم إكمال التصنيف من اسم الملف.`,
+    };
+  } finally {
+    clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+

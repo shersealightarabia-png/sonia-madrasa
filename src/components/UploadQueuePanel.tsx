@@ -13,11 +13,49 @@ import {
   Trash2,
   Clock,
   BookOpen,
+  Check,
+  ScanText,
+  ExternalLink,
 } from 'lucide-react';
-import { ResumableUploadStatus, UploadSessionRecord } from '../types';
+import {
+  CurriculumFileType,
+  EducationGrade,
+  EducationStage,
+  PendingReviewLibraryItem,
+  ResumableUploadStatus,
+  SubjectId,
+  UploadSessionRecord,
+} from '../types';
+import {
+  ALL_EGYPTIAN_GRADES,
+  GOVERNMENT_SUBJECTS,
+  LIBRARY_FILE_TYPES,
+  MARKET_SERIES,
+  getStageForGrade,
+  getSubjectById,
+  normalizeCanonicalFileType,
+} from '../data/curriculumData';
 import { formatBytesArabic } from '../lib/googleDriveClient';
 
-interface UploadControlsProps {
+export interface ReclassifyPendingResult {
+  ok: boolean;
+  autoApproved?: boolean;
+  messageArabic: string;
+}
+
+export interface PendingReviewHandlers {
+  pendingReviews?: PendingReviewLibraryItem[];
+  onApprovePendingReview?: (
+    item: PendingReviewLibraryItem,
+    edits?: Partial<PendingReviewLibraryItem>
+  ) => Promise<void>;
+  onDeletePendingReview?: (item: PendingReviewLibraryItem) => Promise<void>;
+  onReclassifyPendingFromDrive?: (
+    item: PendingReviewLibraryItem
+  ) => Promise<ReclassifyPendingResult>;
+}
+
+interface UploadControlsProps extends PendingReviewHandlers {
   sessions: UploadSessionRecord[];
   onPause: (sessionId: string) => void;
   onResume: (sessionId: string) => void;
@@ -26,6 +64,440 @@ interface UploadControlsProps {
   onClearFinished: () => void;
   onOpenLibrary?: () => void;
 }
+
+const EDUCATION_STAGES: EducationStage[] = [
+  'المرحلة الابتدائية',
+  'المرحلة الإعدادية',
+  'المرحلة الثانوية',
+];
+
+function termLabelArabic(term: 'term1' | 'term2' | 'unknown'): string {
+  if (term === 'term1') return 'ترم 1';
+  if (term === 'term2') return 'ترم 2';
+  return 'ترم غير محدد';
+}
+
+export const PendingReviewCardEditor: React.FC<{
+  item: PendingReviewLibraryItem;
+  defaultExpanded?: boolean;
+  onApprove?: (
+    item: PendingReviewLibraryItem,
+    edits?: Partial<PendingReviewLibraryItem>
+  ) => Promise<void>;
+  onDelete?: (item: PendingReviewLibraryItem) => Promise<void>;
+  onReclassifyFromDrive?: (
+    item: PendingReviewLibraryItem
+  ) => Promise<ReclassifyPendingResult>;
+  onRequestDeleteConfirm?: (item: PendingReviewLibraryItem) => void;
+}> = ({
+  item,
+  defaultExpanded = false,
+  onApprove,
+  onDelete,
+  onReclassifyFromDrive,
+  onRequestDeleteConfirm,
+}) => {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [stage, setStage] = useState<EducationStage>(item.stage || getStageForGrade(item.grade));
+  const [grade, setGrade] = useState<EducationGrade>(item.grade);
+  const [subjectId, setSubjectId] = useState<SubjectId>(item.subjectId);
+  const [term, setTerm] = useState<'term1' | 'term2' | 'unknown'>(item.term || 'unknown');
+  const [fileType, setFileType] = useState<CurriculumFileType>(
+    normalizeCanonicalFileType(item.fileType)
+  );
+  const [series, setSeries] = useState<string>(item.series || 'مذكرات المدرسين');
+  const [year, setYear] = useState<string>(item.year || '2026/2027');
+
+  const [busyAction, setBusyAction] = useState<'approve' | 'rescan' | 'delete' | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    setStage(item.stage || getStageForGrade(item.grade));
+    setGrade(item.grade);
+    setSubjectId(item.subjectId);
+    setTerm(item.term || 'unknown');
+    setFileType(normalizeCanonicalFileType(item.fileType));
+    setSeries(item.series || 'مذكرات المدرسين');
+    setYear(item.year || '2026/2027');
+  }, [
+    item.id,
+    item.stage,
+    item.grade,
+    item.subjectId,
+    item.term,
+    item.fileType,
+    item.series,
+    item.year,
+  ]);
+
+  const seriesOptions: readonly string[] = (
+    MARKET_SERIES as readonly string[]
+  ).includes(series)
+    ? MARKET_SERIES
+    : [series, ...MARKET_SERIES];
+
+  const handleConfirmApprove = async () => {
+    if (!onApprove) return;
+    if (term === 'unknown') {
+      setStatusMsg({
+        type: 'err',
+        text: 'اختاري الترم (الأول أو الثاني) أولاً قبل التأكيد — ممنوع التخمين.',
+      });
+      return;
+    }
+    setBusyAction('approve');
+    setStatusMsg(null);
+    try {
+      await onApprove(item, {
+        stage,
+        grade,
+        subjectId,
+        subjectName: getSubjectById(subjectId).name,
+        term,
+        fileType,
+        series: series.trim() || 'مذكرات المدرسين',
+        year: year.trim() || '2026/2027',
+        scopeTag: item.scopeTag === 'غير متوافق' ? 'عام' : item.scopeTag,
+      });
+      setStatusMsg({
+        type: 'ok',
+        text: `تم التأكيد ونقل «${item.title}» لمجلد ${grade} في Drive ✓`,
+      });
+    } catch (err: any) {
+      setStatusMsg({
+        type: 'err',
+        text: err?.message || 'تعذر تأكيد ونقل الملف — تأكدي من اتصال Google Drive.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRescanClick = async () => {
+    if (!onReclassifyFromDrive) return;
+    setBusyAction('rescan');
+    setStatusMsg(null);
+    try {
+      const res = await onReclassifyFromDrive(item);
+      setStatusMsg({
+        type: res.ok ? 'ok' : 'err',
+        text: res.messageArabic,
+      });
+    } catch (err: any) {
+      setStatusMsg({
+        type: 'err',
+        text: err?.message || 'تعذر إعادة فحص أول صفحة من Drive.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteClick = async () => {
+    if (onRequestDeleteConfirm) {
+      onRequestDeleteConfirm(item);
+      return;
+    }
+    if (!onDelete) return;
+    if (!confirmingDelete) {
+      setConfirmingDelete(true);
+      return;
+    }
+    setBusyAction('delete');
+    setStatusMsg(null);
+    try {
+      await onDelete(item);
+    } catch (err: any) {
+      setStatusMsg({
+        type: 'err',
+        text: err?.message || 'تعذر حذف الملف.',
+      });
+      setConfirmingDelete(false);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const missingList =
+    Array.isArray(item.missingFields) && item.missingFields.length > 0
+      ? item.missingFields
+      : item.term === 'unknown'
+      ? ['الترم (الأول/الثاني)']
+      : [];
+
+  return (
+    <div className="rounded-2xl border-2 border-amber-400 bg-amber-50/90 text-[#0c2246] overflow-hidden shadow-xs">
+      {/* Clickable collapsed header */}
+      <button
+        type="button"
+        onClick={() => {
+          setExpanded((v) => !v);
+          setConfirmingDelete(false);
+        }}
+        className="w-full text-right px-3 py-2.5 flex items-start justify-between gap-2 hover:bg-amber-100/70 transition cursor-pointer"
+      >
+        <div className="min-w-0 space-y-0.5 flex-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="shrink-0 rounded-md bg-amber-200 border border-amber-400 px-1.5 py-0.5 text-[9px] font-black text-amber-950">
+              محتاج تأكيد 🟡
+            </span>
+            <p className="text-[11.5px] font-black text-[#0c2246] truncate">
+              {item.title || item.fileName}
+            </p>
+          </div>
+          <p className="text-[10px] font-bold text-slate-700 leading-snug">
+            {item.series} · {normalizeCanonicalFileType(item.fileType)} ·{' '}
+            {getSubjectById(item.subjectId).name} · {item.grade} ·{' '}
+            <span className={item.term === 'unknown' ? 'text-rose-700 font-black' : ''}>
+              {termLabelArabic(item.term)}
+            </span>
+            {item.fileSize ? ` · ${item.fileSize}` : ''}
+          </p>
+          <p className="text-[9.5px] font-bold text-amber-950 leading-snug break-words">
+            {item.reviewReason}
+          </p>
+        </div>
+
+        <span className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-white border border-amber-400 px-2 py-1 text-[9.5px] font-black text-amber-950 mt-0.5">
+          <span>{expanded ? 'إغلاق' : 'اضغط للتأكيد'}</span>
+          {expanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+        </span>
+      </button>
+
+      {/* Expandable Inline Editor */}
+      {expanded && (
+        <div className="border-t border-amber-300 bg-white p-3 space-y-2.5 text-[10.5px]">
+          {/* Literal read summary from Cover / Page 1 */}
+          <div className="rounded-xl border border-sky-200 bg-sky-50/80 p-2.5 space-y-1">
+            <p className="text-[10px] font-black text-sky-950">
+              اللي اتقرأ من أول صفحة والغلاف:
+            </p>
+            <p className="text-[10px] font-semibold text-slate-800 leading-relaxed break-words">
+              {item.pageOneSummary ||
+                'لم يُستخرج نص أو صورة غلاف بعد — يمكنك الضغط على «إعادة فحص أول صفحة من Drive» بالأسفل.'}
+            </p>
+            {missingList.length > 0 && (
+              <p className="text-[10px] font-black text-rose-800 pt-0.5">
+                الناقص للتأكيد: {missingList.join('، ')}
+              </p>
+            )}
+            <div className="flex items-center justify-between gap-2 pt-0.5 text-[9.5px] font-bold text-slate-600">
+              <span>
+                الثقة: {item.confidence}% · النطاق: {item.scopeTag}
+                {item.sourceAgreement === 'conflict'
+                  ? ' · تعارض بين المصادر'
+                  : item.sourceAgreement === 'incomplete'
+                  ? ' · بيانات ناقصة'
+                  : ''}
+              </span>
+              {item.downloadUrl && item.downloadUrl !== '#' && (
+                <a
+                  href={item.downloadUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-0.5 text-sky-800 underline font-black shrink-0"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>معاينة Drive</span>
+                </a>
+              )}
+            </div>
+          </div>
+
+          {/* Editable fields */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="space-y-0.5">
+              <span className="text-[9.5px] font-black text-slate-600">المرحلة</span>
+              <select
+                value={stage}
+                onChange={(e) => setStage(e.target.value as EducationStage)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-bold text-[#0c2246]"
+              >
+                {EDUCATION_STAGES.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-0.5">
+              <span className="text-[9.5px] font-black text-slate-600">الصف</span>
+              <select
+                value={grade}
+                onChange={(e) => {
+                  const g = e.target.value as EducationGrade;
+                  setGrade(g);
+                  setStage(getStageForGrade(g));
+                }}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-bold text-[#0c2246]"
+              >
+                {ALL_EGYPTIAN_GRADES.map((g) => (
+                  <option key={g.grade} value={g.grade}>
+                    {g.grade}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-0.5">
+              <span className="text-[9.5px] font-black text-slate-600">المادة</span>
+              <select
+                value={subjectId}
+                onChange={(e) => setSubjectId(e.target.value as SubjectId)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-bold text-[#0c2246]"
+              >
+                {GOVERNMENT_SUBJECTS.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-0.5">
+              <span className="text-[9.5px] font-black text-slate-600">الترم</span>
+              <select
+                value={term}
+                onChange={(e) => setTerm(e.target.value as 'term1' | 'term2' | 'unknown')}
+                className={`w-full rounded-lg border px-2 py-1.5 font-bold ${
+                  term === 'unknown'
+                    ? 'border-rose-400 bg-rose-50 text-rose-900'
+                    : 'border-slate-300 bg-white text-[#0c2246]'
+                }`}
+              >
+                <option value="unknown">غير محدد (اختر الترم)</option>
+                <option value="term1">الترم الأول</option>
+                <option value="term2">الترم الثاني</option>
+              </select>
+            </label>
+
+            <label className="space-y-0.5">
+              <span className="text-[9.5px] font-black text-slate-600">نوع الملف</span>
+              <select
+                value={fileType}
+                onChange={(e) => setFileType(e.target.value as CurriculumFileType)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-bold text-[#0c2246]"
+              >
+                {LIBRARY_FILE_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-0.5">
+              <span className="text-[9.5px] font-black text-slate-600">السلسلة</span>
+              <select
+                value={series}
+                onChange={(e) => setSeries(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-bold text-[#0c2246]"
+              >
+                {seriesOptions.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="col-span-2 space-y-0.5">
+              <span className="text-[9.5px] font-black text-slate-600">السنة الدراسية</span>
+              <input
+                type="text"
+                value={year}
+                onChange={(e) => setYear(e.target.value)}
+                placeholder="2026/2027"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-bold text-[#0c2246]"
+              />
+            </label>
+          </div>
+
+          {term === 'unknown' && (
+            <p className="text-[10px] font-black text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
+              اختاري الترم (الأول أو الثاني) أولاً، أو اضغطي «إعادة فحص أول صفحة من Drive» ليقرأه الخادم تلقائياً.
+            </p>
+          )}
+
+          {statusMsg && (
+            <div
+              className={`rounded-xl px-2.5 py-1.5 text-[10px] font-bold border break-words ${
+                statusMsg.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                  : 'bg-rose-50 border-rose-300 text-rose-900'
+              }`}
+            >
+              {statusMsg.text}
+            </div>
+          )}
+
+          {/* Action Buttons */}
+          <div className="space-y-1.5 pt-0.5">
+            {onReclassifyFromDrive && item.driveFileId && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleRescanClick()}
+                className="w-full rounded-xl border border-sky-400 bg-sky-50 hover:bg-sky-100 text-sky-950 py-2 px-3 text-[10.5px] font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                {busyAction === 'rescan' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ScanText className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {busyAction === 'rescan'
+                    ? 'جاري فحص الغلاف وأول صفحة على الخادم...'
+                    : 'إعادة فحص أول صفحة من Drive (الخادم)'}
+                </span>
+              </button>
+            )}
+
+            <div className="flex items-center gap-1.5">
+              {onApprove && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null || term === 'unknown'}
+                  onClick={() => void handleConfirmApprove()}
+                  className="flex-1 rounded-xl bg-[#057a55] hover:bg-[#046c4e] text-white py-2 px-2.5 text-[10.5px] font-black flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  {busyAction === 'approve' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>تأكيد وحفظ ونقل لمكانه في Drive</span>
+                </button>
+              )}
+
+              {(onDelete || onRequestDeleteConfirm) && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleDeleteClick()}
+                  className={`shrink-0 rounded-xl border py-2 px-2.5 text-[10.5px] font-black flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                    confirmingDelete
+                      ? 'bg-rose-700 border-rose-800 text-white'
+                      : 'border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800'
+                  }`}
+                >
+                  {busyAction === 'delete' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{confirmingDelete ? 'تأكيد الحذف؟' : 'رفض وحذف'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 function getStepBadgeInfo(status: ResumableUploadStatus): {
   badge: string;
@@ -105,6 +577,26 @@ function formatStepTimeTag(row: UploadSessionRecord, nowMs: number): string {
   }
 }
 
+function findMatchingPendingReview(
+  row: UploadSessionRecord,
+  pendingReviews: PendingReviewLibraryItem[]
+): PendingReviewLibraryItem | undefined {
+  if (pendingReviews.length === 0) return undefined;
+  if (row.linkedReviewId) {
+    const byId = pendingReviews.find((p) => p.id === row.linkedReviewId);
+    if (byId) return byId;
+  }
+  if (row.fileHash) {
+    const byHash = pendingReviews.find((p) => p.fileHash && p.fileHash === row.fileHash);
+    if (byHash) return byHash;
+  }
+  if (row.fileName) {
+    const byName = pendingReviews.find((p) => p.fileName && p.fileName === row.fileName);
+    if (byName) return byName;
+  }
+  return undefined;
+}
+
 export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: string }> = ({
   sessions,
   onPause,
@@ -112,6 +604,11 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
   onCancel,
   onReselectFile,
   onClearFinished,
+  pendingReviews = [],
+  onApprovePendingReview,
+  onDeletePendingReview,
+  onReclassifyPendingFromDrive,
+  onOpenLibrary,
   title = 'متابعة الرفع وحفظ الجلسات لحظة بلحظة',
 }) => {
   const reselectInputRef = useRef<HTMLInputElement | null>(null);
@@ -206,15 +703,30 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
         </div>
       )}
 
-      <div className="space-y-2 max-h-[320px] overflow-y-auto pr-0.5">
+      <div className="space-y-2 max-h-[380px] overflow-y-auto pr-0.5">
         {sessions.map((row) => {
+          // Every yellow needs_review card is directly clickable & editable!
+          if (row.status === 'needs_review') {
+            const matchedPending = findMatchingPendingReview(row, pendingReviews);
+            if (matchedPending && (onApprovePendingReview || onDeletePendingReview || onReclassifyPendingFromDrive)) {
+              return (
+                <PendingReviewCardEditor
+                  key={row.sessionId}
+                  item={matchedPending}
+                  onApprove={onApprovePendingReview}
+                  onDelete={onDeletePendingReview}
+                  onReclassifyFromDrive={onReclassifyPendingFromDrive}
+                />
+              );
+            }
+          }
+
           const info = getStepBadgeInfo(row.status);
           const isRunning =
             row.status === 'hashing' ||
             row.status === 'classifying' ||
             row.status === 'uploading' ||
             row.status === 'saving_card';
-          // Percentage & progress bar ONLY shown for actual byte upload / paused / awaiting reselect
           const showByteProgress =
             row.status === 'uploading' ||
             row.status === 'paused' ||
@@ -232,9 +744,9 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
                   <p className="text-[9.5px] font-bold text-slate-600">
                     {row.fileSizeLabel}
                     {row.classification
-                      ? ` · ${row.classification.subjectName} · ${row.classification.grade} · ${
-                          row.classification.term === 'term1' ? 'ترم 1' : 'ترم 2'
-                        } · ${row.classification.fileType}`
+                      ? ` · ${row.classification.subjectName} · ${row.classification.grade} · ${termLabelArabic(
+                          row.classification.term
+                        )} · ${row.classification.fileType}`
                       : ''}
                   </p>
                 </div>
@@ -263,7 +775,6 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
                 </div>
               </div>
 
-              {/* Strictly only show % progress bar during byte upload / pause / awaiting reselect */}
               {showByteProgress && (
                 <div className="h-1.5 w-full rounded-full bg-white/90 overflow-hidden">
                   <div
@@ -287,6 +798,16 @@ export const UploadSessionListCard: React.FC<UploadControlsProps & { title?: str
                 <p className="text-[9.5px] font-bold text-rose-900 break-words leading-snug">
                   {row.errorReason}
                 </p>
+              )}
+
+              {row.status === 'needs_review' && onOpenLibrary && (
+                <button
+                  type="button"
+                  onClick={onOpenLibrary}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-200 border border-amber-400 text-amber-950 px-2.5 py-1 text-[10px] font-black cursor-pointer"
+                >
+                  <span>فتح للمراجعة والتأكيد في المكتبة</span>
+                </button>
               )}
 
               {/* Per-File Actions */}
@@ -374,6 +895,10 @@ export const StickyUploadStatusBar: React.FC<UploadControlsProps> = ({
   onCancel,
   onReselectFile,
   onClearFinished,
+  pendingReviews = [],
+  onApprovePendingReview,
+  onDeletePendingReview,
+  onReclassifyPendingFromDrive,
   onOpenLibrary,
 }) => {
   const [expanded, setExpanded] = useState(false);
@@ -579,6 +1104,11 @@ export const StickyUploadStatusBar: React.FC<UploadControlsProps> = ({
             onCancel={onCancel}
             onReselectFile={onReselectFile}
             onClearFinished={onClearFinished}
+            pendingReviews={pendingReviews}
+            onApprovePendingReview={onApprovePendingReview}
+            onDeletePendingReview={onDeletePendingReview}
+            onReclassifyPendingFromDrive={onReclassifyPendingFromDrive}
+            onOpenLibrary={onOpenLibrary}
             title="كل ملفات الرفع النشطة والمحفوظة"
           />
         </div>

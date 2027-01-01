@@ -89,6 +89,7 @@ export interface SubjectProgress {
 export type CurriculumFileType =
   | 'كتاب الوزارة'
   | 'كتاب خارجي'
+  | 'ملحق كتاب خارجي'
   | 'مذكرات'
   | 'ملخصات'
   | 'بنك أسئلة'
@@ -138,7 +139,7 @@ export interface PendingReviewLibraryItem {
   grade: EducationGrade;
   subjectId: SubjectId;
   subjectName: string;
-  term: 'term1' | 'term2';
+  term: 'term1' | 'term2' | 'unknown';
   unit: string;
   lesson: string;
   fileType: CurriculumFileType;
@@ -155,6 +156,9 @@ export interface PendingReviewLibraryItem {
   downloadUrl: string;
   scopeTag: LibraryScopeTag;
   reviewReason: string;
+  pageOneSummary?: string;
+  missingFields?: string[];
+  sourceAgreement?: 'high' | 'conflict' | 'incomplete';
   contentText: string;
   ownerId: string;
   createdAt: string;
@@ -208,7 +212,7 @@ export interface UploadSessionClassification {
   grade: EducationGrade;
   subjectId: SubjectId;
   subjectName: string;
-  term: 'term1' | 'term2';
+  term: 'term1' | 'term2' | 'unknown';
   unit: string;
   lesson: string;
   pageRange: string;
@@ -219,6 +223,9 @@ export interface UploadSessionClassification {
   confidence: number;
   needsReview: boolean;
   reviewReason: string;
+  pageOneSummary?: string;
+  missingFields?: string[];
+  sourceAgreement?: 'high' | 'conflict' | 'incomplete';
   contentText?: string;
 }
 
@@ -245,6 +252,7 @@ export interface UploadSessionRecord {
     contentText?: string;
   };
   classification?: UploadSessionClassification;
+  linkedReviewId?: string;
   driveSessionUri?: string;
   driveFolderId?: string;
   driveFolderPath?: string;
@@ -311,7 +319,7 @@ export interface AddCurriculumFileResult {
   detectedStage?: EducationStage;
   detectedGrade?: EducationGrade;
   detectedSubjectId?: SubjectId;
-  detectedTerm?: 'term1' | 'term2';
+  detectedTerm?: 'term1' | 'term2' | 'unknown';
   detectedFileType?: CurriculumFileType;
 }
 

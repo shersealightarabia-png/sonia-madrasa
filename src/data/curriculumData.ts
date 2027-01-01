@@ -51,6 +51,7 @@ export const MARKET_SERIES = [
 export const LIBRARY_FILE_TYPES: CurriculumFileType[] = [
   'كتاب الوزارة',
   'كتاب خارجي',
+  'ملحق كتاب خارجي',
   'مذكرات',
   'ملخصات',
   'بنك أسئلة',
@@ -61,6 +62,7 @@ export const LIBRARY_FILE_TYPES: CurriculumFileType[] = [
 export const FILE_TYPES = [
   'كتاب الوزارة',
   'كتاب خارجي',
+  'ملحق كتاب خارجي',
   'مذكرات',
   'ملخصات',
   'بنك أسئلة',
@@ -70,6 +72,7 @@ export const FILE_TYPES = [
 
 export function normalizeCanonicalFileType(fileType: string): CurriculumFileType {
   const t = (fileType || '').trim();
+  if (t === 'ملحق كتاب خارجي' || (t.includes('ملحق') && !t.includes('وزارة'))) return 'ملحق كتاب خارجي';
   if (t === 'مذكرة شرح' || t === 'مذكرات') return 'مذكرات';
   if (t === 'مراجعة نهائية' || t === 'مراجعات نهائية') return 'مراجعات نهائية';
   if (t === 'نموذج امتحان' || t === 'امتحانات بالإجابات') return 'امتحانات بالإجابات';
@@ -398,9 +401,12 @@ export const COMMERCIAL_SERIES_SET = new Set<string>([
   'الامتحان',
   'المعاصر',
   'الأضواء',
+  'سلاح التلميذ',
+  'قطر الندى',
   'الشاطر',
   'المتفوق',
   'الإنقاذ',
+  'بكار',
 ]);
 
 export function getSlotDedupeKey(slot: {
@@ -416,7 +422,7 @@ export function isSlotFulfilled(
   slot: CurriculumPlanSlot,
   files: Array<{
     subjectId: SubjectId;
-    term: 'term1' | 'term2';
+    term: 'term1' | 'term2' | 'unknown';
     fileType: string;
     series: string;
     grade?: string;
@@ -426,8 +432,10 @@ export function isSlotFulfilled(
   const targetKey = getSlotDedupeKey(slot);
   return files.some((f) => {
     if (f.needsReview) return false;
+    if (f.term !== 'term1' && f.term !== 'term2') return false;
     if (f.grade && f.grade !== 'الصف الثاني الإعدادي') return false;
-    if (getSlotDedupeKey(f) === targetKey) return true;
+    const fChecked = { ...f, term: f.term as 'term1' | 'term2' };
+    if (getSlotDedupeKey(fChecked) === targetKey) return true;
     if (
       !COMMERCIAL_SERIES_SET.has(slot.series.trim()) &&
       !COMMERCIAL_SERIES_SET.has((f.series || '').trim()) &&
@@ -441,7 +449,8 @@ export function isSlotFulfilled(
       COMMERCIAL_SERIES_SET.has(slot.series.trim()) &&
       f.series.trim() === slot.series.trim() &&
       f.subjectId === slot.subjectId &&
-      f.term === slot.term
+      f.term === slot.term &&
+      f.fileType !== 'ملحق كتاب خارجي'
     ) {
       return true;
     }

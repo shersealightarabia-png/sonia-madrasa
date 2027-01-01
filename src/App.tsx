@@ -33,7 +33,7 @@ import {
 } from './data/curriculumData';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { unlockAudioPlayback } from './lib/audioUnlock';
-import { wakeUpSoniaBackend } from './lib/koreVoiceClient';
+import { resolveBackendBaseUrl, wakeUpSoniaBackend } from './lib/koreVoiceClient';
 import { MicAcquireResult, requestMicStreamOnGesture } from './lib/micPermission';
 import { loadOfflineFiles, syncOfflineFiles } from './lib/offlineSearchDB';
 import {
@@ -64,7 +64,7 @@ import { Classroom } from './components/Classroom';
 import { TeacherOffice } from './components/TeacherOffice';
 import { StudentSubjectsDownloads } from './components/StudentSubjectsDownloads';
 import { BottomDock, DockTarget } from './components/BottomDock';
-import { StickyUploadStatusBar } from './components/UploadQueuePanel';
+import { ReclassifyPendingResult, StickyUploadStatusBar } from './components/UploadQueuePanel';
 import {
   auth,
   db,
@@ -105,6 +105,7 @@ import {
   moveDriveFileToFolder,
   deleteDriveFile,
   saveBackupFileToDrive,
+  downloadDriveFileHeadSlice,
   formatBytesArabic,
   DriveAuthExpiredError,
   isUploadPausedError,
@@ -112,19 +113,25 @@ import {
 } from './lib/googleDriveClient';
 import {
   computeFileSha256,
-  extractFirstPagesText,
+  extractCoverImageAndHeadSlice,
+  callServerClassifyFirstPage,
   FileHandleLostError,
   isFileHandleLostError,
   verifyFileReadable,
   isUploadCancelledError,
   UploadCancelledError,
 } from './lib/pdfFirstPages';
-import { classifyCurriculumFile } from './lib/curriculumClassifier';
+import {
+  classifyCurriculumFile,
+  mergeThreeSourceClassification,
+  ServerFirstPageClassificationResponse,
+} from './lib/curriculumClassifier';
 
 const STORAGE_KEYS = {
   profile: 'sonia_v2_profile',
   progress: 'sonia_v2_progress',
   files: 'sonia_v2_files',
+  pendingReviews: 'sonia_v2_pending_reviews',
   quizzes: 'sonia_v2_quizzes',
   homework: 'sonia_v2_homework',
   pronunciation: 'sonia_v2_pron',
@@ -186,7 +193,9 @@ export default function App() {
   const [curriculumFiles, setCurriculumFiles] = useState<CurriculumFileRecord[]>(() =>
     readLocal<CurriculumFileRecord[]>(STORAGE_KEYS.files, [])
   );
-  const [pendingReviews, setPendingReviews] = useState<PendingReviewLibraryItem[]>([]);
+  const [pendingReviews, setPendingReviews] = useState<PendingReviewLibraryItem[]>(() =>
+    readLocal<PendingReviewLibraryItem[]>(STORAGE_KEYS.pendingReviews, [])
+  );
   const [uploadSessions, setUploadSessions] = useState<UploadSessionRecord[]>([]);
   const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(() => {
     const saved = getStoredDriveSessionMeta();
@@ -303,6 +312,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.files, JSON.stringify(curriculumFiles));
     void syncOfflineFiles(curriculumFiles);
+    try {
+      localStorage.setItem(STORAGE_KEYS.pendingReviews, JSON.stringify(pendingReviews));
+    } catch {}
     const map = new Map<string, string>();
     for (const f of curriculumFiles) {
       if (f.fileHash) map.set(f.fileHash, f.title);
@@ -701,10 +713,10 @@ export default function App() {
                   grade,
                   subjectId: subId,
                   subjectName: r.subjectName || getSubjectById(subId).name,
-                  term: r.term === 'term2' ? 'term2' : 'term1',
+                  term: r.term === 'term2' ? 'term2' : r.term === 'term1' ? 'term1' : 'unknown',
                   unit: r.unit || 'الوحدة الأولى',
                   lesson: r.lesson || '',
-                  fileType: (r.fileType as CurriculumFileType) || 'مذكرات',
+                  fileType: normalizeCanonicalFileType((r.fileType as CurriculumFileType) || 'مذكرات'),
                   series: r.series || 'مذكرات المدرسين',
                   year: r.year || '2026/2027',
                   confidence: typeof r.confidence === 'number' ? r.confidence : 50,
@@ -718,6 +730,15 @@ export default function App() {
                   downloadUrl: r.downloadUrl || '#',
                   scopeTag: r.scopeTag || 'عام',
                   reviewReason: r.reviewReason || 'بانتظار تأكيد المالك',
+                  ...(r.pageOneSummary ? { pageOneSummary: String(r.pageOneSummary) } : {}),
+                  ...(Array.isArray(r.missingFields)
+                    ? { missingFields: r.missingFields.map(String) }
+                    : {}),
+                  ...(r.sourceAgreement === 'high' ||
+                  r.sourceAgreement === 'conflict' ||
+                  r.sourceAgreement === 'incomplete'
+                    ? { sourceAgreement: r.sourceAgreement }
+                    : {}),
                   contentText: r.contentText || '',
                   ownerId: r.ownerId || uid,
                   createdAt: r.createdAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
@@ -768,7 +789,7 @@ export default function App() {
                             grade: s.grade as EducationGrade,
                             subjectId: s.subjectId as SubjectId,
                             subjectName: String(s.subjectName || getSubjectById(s.subjectId as SubjectId).name),
-                            term: s.term === 'term2' ? 'term2' : 'term1',
+                            term: s.term === 'term2' ? 'term2' : s.term === 'term1' ? 'term1' : 'unknown',
                             unit: 'الوحدة الأولى',
                             lesson: String(s.title || s.fileName || ''),
                             pageRange: 'ملف PDF',
@@ -1240,7 +1261,7 @@ export default function App() {
           throw new Error(`DUPLICATE_FILE::ملف مكرر بنفس البصمة (${dupTitle}) — تم رفض التكرار فوراً.`);
         }
 
-        // Filename-first classification: if filename already yields high-confidence result, skip waiting for PDF parse
+        // Filename-first fast classification; if ambiguous/missing any field, run server-side first-page & cover OCR
         const fnCheck = ingestOptions?.autoClassify
           ? classifyCurriculumFile({
               fileName: data.fileName || data.title || rawFile.name,
@@ -1250,7 +1271,8 @@ export default function App() {
             })
           : null;
         const canSkipPdfWait =
-          !ingestOptions?.autoClassify || Boolean(fnCheck && !fnCheck.needsReview && fnCheck.confidence >= 80);
+          !ingestOptions?.autoClassify ||
+          Boolean(fnCheck && !fnCheck.needsReview && fnCheck.term !== 'unknown' && fnCheck.confidence >= 90);
 
         if (canSkipPdfWait) {
           ingestOptions?.onProgress?.({
@@ -1262,29 +1284,55 @@ export default function App() {
           ingestOptions?.onProgress?.({
             stage: 'classifying',
             percent: null,
-            stageLabel: 'بيقرأ أول صفحات ويصنف (بحد أقصى 10 ثواني)...',
+            stageLabel: 'بيقرأ الغلاف وأول صفحة على الخادم (OCR عربي)...',
           });
+          let serverRead: ServerFirstPageClassificationResponse | null = null;
           let hardTimer: number | undefined;
-          const firstPages = await Promise.race([
-            extractFirstPagesText(rawFile, rawFile.name, { timeoutMs: 10_000 }),
-            new Promise<Awaited<ReturnType<typeof extractFirstPagesText>>>((resolve) => {
+          const headRes = await Promise.race([
+            extractCoverImageAndHeadSlice(rawFile, rawFile.name, { timeoutMs: 8_000 }),
+            new Promise<Awaited<ReturnType<typeof extractCoverImageAndHeadSlice>>>((resolve) => {
               hardTimer = window.setTimeout(() => {
                 resolve({
-                  text: '',
+                  firstPageText: '',
                   isScannedLikely: true,
-                  timedOut: true,
-                  fallbackNotice: 'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم التصنيف تلقائياً من اسم الملف ومتابعة الرفع.',
+                  fallbackNotice: 'انتهت مهلة تجهيز الغلاف محلياً — تم إكمال التصنيف من اسم الملف.',
                 });
-              }, 10_000);
+              }, 8_000);
             }),
           ]).finally(() => {
             if (hardTimer !== undefined) window.clearTimeout(hardTimer);
           });
-          if (firstPages.text && firstPages.text.trim().length > 0) {
+
+          if (headRes.firstPageText.trim().length > 0) {
             extractedText = extractedText.trim()
-              ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
-              : firstPages.text;
+              ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${headRes.firstPageText}`
+              : headRes.firstPageText;
           }
+
+          if (headRes.coverImageBase64 || headRes.pdfSnippetBase64 || headRes.firstPageText.trim().length > 15) {
+            try {
+              const idToken = await firebaseUser.getIdToken(false);
+              serverRead = await callServerClassifyFirstPage({
+                backendBaseUrl: resolveBackendBaseUrl(),
+                idToken,
+                fileName: data.fileName || data.title || rawFile.name,
+                firstPageText: headRes.firstPageText,
+                coverImageBase64: headRes.coverImageBase64,
+                coverMimeType: headRes.coverMimeType,
+                pdfSnippetBase64: headRes.pdfSnippetBase64,
+                timeoutMs: 14_000,
+              });
+            } catch (ocrErr: any) {
+              serverRead = {
+                ok: false,
+                reasonArabic: ocrErr?.message || 'تعذر الاتصال بخادم فحص الغلاف — تم الاعتماد على اسم الملف.',
+              };
+            }
+          } else if (headRes.fallbackNotice) {
+            serverRead = { ok: false, reasonArabic: headRes.fallbackNotice };
+          }
+
+          (data as any).__serverRead = serverRead;
         }
       } catch (err) {
         if (isFileHandleLostError(err)) {
@@ -1294,16 +1342,23 @@ export default function App() {
       }
     }
 
+    const serverReadPayload = ((data as any).__serverRead || null) as ServerFirstPageClassificationResponse | null;
+    if ((data as any).__serverRead !== undefined) {
+      delete (data as any).__serverRead;
+    }
+
     const classified = ingestOptions?.autoClassify
-      ? classifyCurriculumFile({
+      ? mergeThreeSourceClassification({
           fileName: data.fileName || data.title || rawFile?.name || 'file.pdf',
           extractedText,
+          serverRead: serverReadPayload,
           overrideStage: ingestOptions.overrideStage,
           overrideGrade: ingestOptions.overrideGrade,
         })
-      : classifyCurriculumFile({
+      : mergeThreeSourceClassification({
           fileName: data.fileName || data.title || rawFile?.name || 'file.pdf',
           extractedText,
+          serverRead: serverReadPayload,
           overrideStage: data.stage || (data.grade ? getStageForGrade(data.grade) : 'المرحلة الإعدادية'),
           overrideGrade: data.grade || 'الصف الثاني الإعدادي',
           overrideSubjectId: data.subjectId,
@@ -1319,18 +1374,25 @@ export default function App() {
       ingestOptions?.autoClassify
         ? classified.subjectName
         : data.subjectName || getSubjectById(resolvedSubjectId).name;
-    const resolvedTerm: 'term1' | 'term2' = ingestOptions?.autoClassify ? classified.term : data.term;
+    const resolvedTerm: 'term1' | 'term2' | 'unknown' = ingestOptions?.autoClassify
+      ? classified.term
+      : data.term;
     const resolvedFileType: CurriculumFileType = ingestOptions?.autoClassify
       ? classified.fileType
       : normalizeCanonicalFileType(data.fileType);
     const resolvedSeries = ingestOptions?.autoClassify ? classified.series : data.series || classified.series;
     const resolvedYear = data.year || classified.year || '2026/2027';
+    // NEVER allow unknown term into approved curriculum_files!
     const resolvedNeedsReview =
-      typeof data.needsReview === 'boolean' ? data.needsReview : classified.needsReview;
+      resolvedTerm === 'unknown' ||
+      (typeof data.needsReview === 'boolean' ? data.needsReview : classified.needsReview);
     const resolvedReviewReason = data.reviewReason || classified.reviewReason;
     const resolvedScopeTag = data.scopeTag || classified.scopeTag;
     const resolvedConfidence =
       typeof data.confidence === 'number' ? data.confidence : classified.confidence;
+    const resolvedPageOneSummary = classified.pageOneSummary;
+    const resolvedMissingFields = classified.missingFields;
+    const resolvedSourceAgreement = classified.sourceAgreement;
 
     const cleanTitle = (
       data.title ||
@@ -1343,7 +1405,13 @@ export default function App() {
       data.fileSize || (rawFile ? formatBytesArabic(rawFile.size) : formatBytesArabic(extractedText.length));
     const finalContentText =
       extractedText.trim() ||
-      `[${cleanTitle}]\nالمادة: ${resolvedSubjectName} (${resolvedGrade} — ${resolvedTerm === 'term1' ? 'الترم الأول' : 'الترم الثاني'})\nالنوع: ${resolvedFileType}\nالسنة: ${resolvedYear}`;
+      `[${cleanTitle}]\nالمادة: ${resolvedSubjectName} (${resolvedGrade} — ${
+        resolvedTerm === 'term1'
+          ? 'الترم الأول'
+          : resolvedTerm === 'term2'
+          ? 'الترم الثاني'
+          : 'ترم غير محدد'
+      })\nالنوع: ${resolvedFileType}\nالسنة: ${resolvedYear}`;
 
     let downloadUrl =
       fallbackDownloadUrl && /^https?:\/\//i.test(fallbackDownloadUrl)
@@ -1432,6 +1500,15 @@ export default function App() {
           downloadUrl,
           scopeTag: resolvedScopeTag,
           reviewReason: resolvedReviewReason.slice(0, 400),
+          ...(resolvedPageOneSummary
+            ? { pageOneSummary: resolvedPageOneSummary.slice(0, 950) }
+            : {}),
+          ...(resolvedMissingFields && resolvedMissingFields.length > 0
+            ? { missingFields: resolvedMissingFields.slice(0, 10) }
+            : {}),
+          ...(resolvedSourceAgreement
+            ? { sourceAgreement: resolvedSourceAgreement }
+            : {}),
           contentText: finalContentText.slice(0, 180000),
           ownerId: firebaseUser.uid,
           createdAt: serverTimestamp(),
@@ -1481,6 +1558,11 @@ export default function App() {
         downloadUrl,
         scopeTag: resolvedScopeTag,
         reviewReason: resolvedReviewReason,
+        ...(resolvedPageOneSummary ? { pageOneSummary: resolvedPageOneSummary } : {}),
+        ...(resolvedMissingFields && resolvedMissingFields.length > 0
+          ? { missingFields: resolvedMissingFields }
+          : {}),
+        ...(resolvedSourceAgreement ? { sourceAgreement: resolvedSourceAgreement } : {}),
         contentText: finalContentText.slice(0, 180000),
         ownerId: firebaseUser.uid,
         createdAt: new Date().toISOString(),
@@ -1505,6 +1587,7 @@ export default function App() {
       };
     }
 
+    const approvedTerm: 'term1' | 'term2' = resolvedTerm === 'term2' ? 'term2' : 'term1';
     const cardPath = `curriculum_files/${fileId}`;
     try {
       await setDoc(doc(db, 'curriculum_files', fileId), {
@@ -1513,7 +1596,7 @@ export default function App() {
         grade: resolvedGrade,
         subjectId: resolvedSubjectId,
         subjectName: resolvedSubjectName.slice(0, 80),
-        term: resolvedTerm,
+        term: approvedTerm,
         unit: (data.unit || 'الوحدة الأولى').slice(0, 120),
         lesson: (data.lesson || cleanTitle).slice(0, 160),
         pageRange: (data.pageRange || 'PDF').slice(0, 60),
@@ -1564,7 +1647,7 @@ export default function App() {
       grade: resolvedGrade,
       subjectId: resolvedSubjectId,
       subjectName: resolvedSubjectName,
-      term: resolvedTerm,
+      term: approvedTerm,
       fileType: resolvedFileType,
       series: resolvedSeries,
       year: resolvedYear,
@@ -1598,7 +1681,7 @@ export default function App() {
       detectedStage: resolvedStage,
       detectedGrade: resolvedGrade,
       detectedSubjectId: resolvedSubjectId,
-      detectedTerm: resolvedTerm,
+      detectedTerm: approvedTerm,
       detectedFileType: resolvedFileType,
       storageNote: storageUploaded
         ? `تم الرفع إلى Google Drive (${driveFolderPath}) وحفظ البطاقة والفهرس في Firestore ✓`
@@ -1876,9 +1959,13 @@ export default function App() {
               });
 
           const canClassifyImmediatelyFromName =
-            !autoMode || (!filenameClassified.needsReview && filenameClassified.confidence >= 80);
+            !autoMode ||
+            (!filenameClassified.needsReview &&
+              filenameClassified.term !== 'unknown' &&
+              filenameClassified.confidence >= 90);
 
           let finalClassified = filenameClassified;
+          let serverRead: ServerFirstPageClassificationResponse | null = null;
 
           if (canClassifyImmediatelyFromName) {
             classificationNotice =
@@ -1886,44 +1973,81 @@ export default function App() {
           } else {
             patchUploadSession(sessionId, {
               status: 'classifying',
-              stepLabel: 'اسم الملف غير مكتمل — بيقرأ أول صفحات (بحد أقصى 10 ثواني)...',
+              stepLabel: 'بيقرأ الغلاف وأول صفحة على الخادم (OCR عربي)...',
             });
 
             let hardTimer: number | undefined;
-            const firstPages = await Promise.race([
-              extractFirstPagesText(rawFile, rawFile.name, {
-                timeoutMs: 10_000,
+            const headRes = await Promise.race([
+              extractCoverImageAndHeadSlice(rawFile, rawFile.name, {
+                timeoutMs: 8_000,
                 signal: ctrl.signal,
               }),
-              new Promise<Awaited<ReturnType<typeof extractFirstPagesText>>>((resolve) => {
+              new Promise<Awaited<ReturnType<typeof extractCoverImageAndHeadSlice>>>((resolve) => {
                 hardTimer = window.setTimeout(() => {
                   resolve({
-                    text: '',
+                    firstPageText: '',
                     isScannedLikely: true,
-                    timedOut: true,
                     fallbackNotice:
-                      'انتهت مهلة قراءة أول صفحات (10 ثواني) — تم التصنيف تلقائياً من اسم الملف والبدء في الرفع فوراً.',
+                      'انتهت مهلة تجهيز صورة الغلاف محلياً (8 ثواني) — تم التصنيف من اسم الملف ومتابعة الرفع فوراً.',
                   });
-                }, 10_000);
+                }, 8_000);
               }),
             ]).finally(() => {
               if (hardTimer !== undefined) window.clearTimeout(hardTimer);
             });
 
-            if (firstPages.fallbackNotice) {
-              classificationNotice = firstPages.fallbackNotice;
-            }
-            if (firstPages.text && firstPages.text.trim().length > 0) {
+            if (headRes.firstPageText && headRes.firstPageText.trim().length > 0) {
               extractedText = extractedText.trim()
-                ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${firstPages.text}`
-                : firstPages.text;
-              finalClassified = classifyCurriculumFile({
-                fileName: rawFile.name,
-                extractedText,
-                overrideStage: sSnap.overrideStage,
-                overrideGrade: sSnap.overrideGrade,
-              });
+                ? `${extractedText.trim()}\n\n--- مقتطف الصفحات الأولى ---\n${headRes.firstPageText}`
+                : headRes.firstPageText;
             }
+
+            if (
+              headRes.coverImageBase64 ||
+              headRes.pdfSnippetBase64 ||
+              headRes.firstPageText.trim().length > 15
+            ) {
+              try {
+                const idToken = await firebaseUser.getIdToken(false);
+                serverRead = await callServerClassifyFirstPage({
+                  backendBaseUrl: resolveBackendBaseUrl(),
+                  idToken,
+                  fileName: rawFile.name,
+                  firstPageText: headRes.firstPageText,
+                  coverImageBase64: headRes.coverImageBase64,
+                  coverMimeType: headRes.coverMimeType,
+                  pdfSnippetBase64: headRes.pdfSnippetBase64,
+                  timeoutMs: 14_000,
+                  signal: ctrl.signal,
+                });
+              } catch (ocrErr: any) {
+                if (isUploadCancelledError(ocrErr)) throw ocrErr;
+                serverRead = {
+                  ok: false,
+                  reasonArabic:
+                    ocrErr?.message ||
+                    'تعذر الاتصال بخادم فحص الغلاف — تم التصنيف من اسم الملف ومتابعة الرفع.',
+                };
+              }
+            } else if (headRes.fallbackNotice) {
+              serverRead = { ok: false, reasonArabic: headRes.fallbackNotice };
+            }
+
+            if (serverRead && !serverRead.ok && serverRead.reasonArabic) {
+              classificationNotice = serverRead.reasonArabic;
+            } else if (serverRead?.ok && serverRead.hasVisualRead) {
+              classificationNotice = 'تم فحص الغلاف وأول صفحة على الخادم (OCR عربي) ✓';
+            } else if (headRes.fallbackNotice) {
+              classificationNotice = headRes.fallbackNotice;
+            }
+
+            finalClassified = mergeThreeSourceClassification({
+              fileName: rawFile.name,
+              extractedText,
+              serverRead,
+              overrideStage: sSnap.overrideStage,
+              overrideGrade: sSnap.overrideGrade,
+            });
           }
 
           if (ctrlEntry.pauseRequested) throw new UploadPausedError(getLatest().uploadedBytes, rawFile.size, getLatest().driveSessionUri);
@@ -1941,10 +2065,14 @@ export default function App() {
             : normalizeCanonicalFileType(md.fileType || finalClassified.fileType);
           const resolvedSeries = autoMode ? finalClassified.series : md.series || finalClassified.series;
           const resolvedYear = md.year || finalClassified.year || '2026/2027';
+          const resolvedNeedsReview =
+            resolvedTerm === 'unknown' || finalClassified.needsReview;
           const cleanTitle = (md.title || rawFile.name.replace(/\.[^.]+$/, '')).trim().slice(0, 200);
+          const termStepText =
+            resolvedTerm === 'term1' ? 'ترم 1' : resolvedTerm === 'term2' ? 'ترم 2' : 'ترم غير محدد';
           const finalText =
             extractedText.trim() ||
-            `[${cleanTitle}]\nالمادة: ${resolvedSubjectName} (${resolvedGrade} — ${resolvedTerm === 'term1' ? 'الترم الأول' : 'الترم الثاني'})\nالنوع: ${resolvedFileType}\nالسنة: ${resolvedYear}`;
+            `[${cleanTitle}]\nالمادة: ${resolvedSubjectName} (${resolvedGrade} — ${termStepText})\nالنوع: ${resolvedFileType}\nالسنة: ${resolvedYear}`;
 
           cls = {
             title: cleanTitle,
@@ -1961,8 +2089,15 @@ export default function App() {
             year: resolvedYear,
             scopeTag: finalClassified.scopeTag,
             confidence: finalClassified.confidence,
-            needsReview: finalClassified.needsReview,
+            needsReview: resolvedNeedsReview,
             reviewReason: finalClassified.reviewReason,
+            ...(finalClassified.pageOneSummary
+              ? { pageOneSummary: finalClassified.pageOneSummary }
+              : {}),
+            ...(finalClassified.missingFields.length > 0
+              ? { missingFields: finalClassified.missingFields }
+              : {}),
+            sourceAgreement: finalClassified.sourceAgreement,
             contentText: finalText.slice(0, 180000),
           };
 
@@ -1971,7 +2106,7 @@ export default function App() {
             {
               classification: cls,
               classificationNotice,
-              stepLabel: `تم التصنيف: ${cls.subjectName} · ${cls.grade} (${cls.term === 'term1' ? 'ترم 1' : 'ترم 2'})`,
+              stepLabel: `تم التصنيف: ${cls.subjectName} · ${cls.grade} (${termStepText})`,
             },
             { syncRemote: true }
           );
@@ -2120,7 +2255,7 @@ export default function App() {
           `[${cls.title}]\nالمادة: ${cls.subjectName} (${cls.grade} — ${cls.term === 'term1' ? 'الترم الأول' : 'الترم الثاني'})\nالنوع: ${cls.fileType}\nالسنة: ${cls.year}`
         ).slice(0, 180000);
 
-        if (cls.needsReview) {
+        if (cls.needsReview || cls.term === 'unknown') {
           const reviewPath = `curriculum_pending_review/${cardId}`;
           try {
             await setDoc(doc(db, 'curriculum_pending_review', cardId), {
@@ -2146,6 +2281,13 @@ export default function App() {
               downloadUrl,
               scopeTag: cls.scopeTag,
               reviewReason: (cls.reviewReason || 'بانتظار مراجعة المالك').slice(0, 400),
+              ...(cls.pageOneSummary
+                ? { pageOneSummary: cls.pageOneSummary.slice(0, 950) }
+                : {}),
+              ...(cls.missingFields && cls.missingFields.length > 0
+                ? { missingFields: cls.missingFields.slice(0, 10) }
+                : {}),
+              ...(cls.sourceAgreement ? { sourceAgreement: cls.sourceAgreement } : {}),
               contentText,
               ownerId: firebaseUser.uid,
               createdAt: serverTimestamp(),
@@ -2187,6 +2329,11 @@ export default function App() {
             downloadUrl,
             scopeTag: cls.scopeTag,
             reviewReason: cls.reviewReason,
+            ...(cls.pageOneSummary ? { pageOneSummary: cls.pageOneSummary } : {}),
+            ...(cls.missingFields && cls.missingFields.length > 0
+              ? { missingFields: cls.missingFields }
+              : {}),
+            ...(cls.sourceAgreement ? { sourceAgreement: cls.sourceAgreement } : {}),
             contentText,
             ownerId: firebaseUser.uid,
             createdAt: new Date().toISOString(),
@@ -2196,6 +2343,7 @@ export default function App() {
             sessionId,
             {
               status: 'needs_review',
+              linkedReviewId: cardId,
               percent: 100,
               completedAt: new Date().toISOString(),
               stepLabel: `محتاج تأكيد 🟡 (${cls.reviewReason})`,
@@ -2204,6 +2352,7 @@ export default function App() {
             { removeRemote: true }
           );
         } else {
+          const approvedTerm: 'term1' | 'term2' = cls.term === 'term2' ? 'term2' : 'term1';
           const cardPath = `curriculum_files/${cardId}`;
           try {
             await setDoc(doc(db, 'curriculum_files', cardId), {
@@ -2212,7 +2361,7 @@ export default function App() {
               grade: cls.grade,
               subjectId: cls.subjectId,
               subjectName: cls.subjectName.slice(0, 80),
-              term: cls.term,
+              term: approvedTerm,
               unit: cls.unit,
               lesson: cls.lesson,
               pageRange: cls.pageRange,
@@ -2255,7 +2404,7 @@ export default function App() {
             grade: cls.grade,
             subjectId: cls.subjectId,
             subjectName: cls.subjectName,
-            term: cls.term,
+            term: approvedTerm,
             unit: cls.unit,
             lesson: cls.lesson,
             pageRange: cls.pageRange,
@@ -2617,16 +2766,34 @@ export default function App() {
     if (!isOwner || !firebaseUser) {
       throw new Error(`هذه الميزة متاحة لحساب المالك فقط (${SCHOOL_DRIVE_EMAIL}).`);
     }
-    const token = getDriveAccessToken();
+
+    const termCandidate = edits?.term ?? item.term;
+    if (termCandidate !== 'term1' && termCandidate !== 'term2') {
+      throw new Error('اختاري الترم (الأول أو الثاني) أولاً قبل التأكيد — ممنوع التخمين.');
+    }
+    const term: 'term1' | 'term2' = termCandidate;
+
+    let token = getDriveAccessToken();
+    if (
+      !token &&
+      getStoredDriveSessionMeta()?.connected &&
+      !getStoredDriveSessionMeta()?.manuallyDisconnected
+    ) {
+      const silent = await refreshDriveTokenSilently();
+      if (silent.ok && silent.accessToken) {
+        token = silent.accessToken;
+      }
+    }
     if (!token) {
-      throw new Error(`اربط Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً لنقل الملف من مجلد محتاج تأكيد.`);
+      throw new Error(
+        `اربط أو جدّد اتصال Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً لنقل الملف من مجلد محتاج تأكيد.`
+      );
     }
 
     const grade = edits?.grade || item.grade;
     const stage = edits?.stage || getStageForGrade(grade);
     const subjectId = edits?.subjectId || item.subjectId;
     const subjectName = edits?.subjectName || getSubjectById(subjectId).name;
-    const term = edits?.term || item.term;
     const fileType = normalizeCanonicalFileType(edits?.fileType || item.fileType);
     const series = edits?.series || item.series;
     const year = edits?.year || item.year || '2026/2027';
@@ -2714,12 +2881,44 @@ export default function App() {
 
     setCurriculumFiles((prev) => [approvedRecord, ...prev.filter((f) => f.id !== item.id)]);
     setPendingReviews((prev) => prev.filter((p) => p.id !== item.id));
+
+    // Also update any matching upload session yellow card to 'done'
+    const matchingSess = uploadSessionsRef.current.find(
+      (s) =>
+        s.linkedReviewId === item.id ||
+        (item.fileHash && s.fileHash === item.fileHash) ||
+        (item.fileName && s.fileName === item.fileName && s.status === 'needs_review')
+    );
+    if (matchingSess) {
+      patchUploadSession(
+        matchingSess.sessionId,
+        {
+          status: 'done',
+          percent: 100,
+          completedAt: new Date().toISOString(),
+          driveFolderId: destFolder.folderId,
+          driveFolderPath: destFolder.folderPath,
+          stepLabel: `خلص ✅ (${subjectName} · ${grade} · تم النقل والاعتماد)`,
+          errorReason: undefined,
+        },
+        { removeRemote: true }
+      );
+    }
+
     void refreshDriveQuota();
   };
 
   const handleDeletePendingReview = async (item: PendingReviewLibraryItem) => {
     if (!isOwner) return;
-    const token = getDriveAccessToken();
+    let token = getDriveAccessToken();
+    if (
+      !token &&
+      getStoredDriveSessionMeta()?.connected &&
+      !getStoredDriveSessionMeta()?.manuallyDisconnected
+    ) {
+      const silent = await refreshDriveTokenSilently();
+      if (silent.ok && silent.accessToken) token = silent.accessToken;
+    }
     if (item.driveFileId && token) {
       await deleteDriveFile(token, item.driveFileId);
     }
@@ -2731,7 +2930,187 @@ export default function App() {
         handleFirestoreError(err, OperationType.DELETE, `curriculum_pending_review/${item.id}`);
       }
     }
+
+    const matchingSess = uploadSessionsRef.current.find(
+      (s) =>
+        s.linkedReviewId === item.id ||
+        (item.fileHash && s.fileHash === item.fileHash) ||
+        (item.fileName && s.fileName === item.fileName && s.status === 'needs_review')
+    );
+    if (matchingSess) {
+      patchUploadSession(
+        matchingSess.sessionId,
+        {
+          status: 'cancelled',
+          completedAt: new Date().toISOString(),
+          stepLabel: 'تم الرفض والحذف ⛔',
+          errorReason: 'تم حذف الملف من مجلد «محتاج تأكيد» بواسطة المالك.',
+        },
+        { removeRemote: true }
+      );
+    }
     void refreshDriveQuota();
+  };
+
+  const handleReclassifyPendingFromDrive = async (
+    item: PendingReviewLibraryItem
+  ): Promise<ReclassifyPendingResult> => {
+    if (!isOwner || !firebaseUser) {
+      return {
+        ok: false,
+        messageArabic: `هذه الميزة متاحة لحساب المالك فقط (${SCHOOL_DRIVE_EMAIL}).`,
+      };
+    }
+    if (!item.driveFileId) {
+      return {
+        ok: false,
+        messageArabic: 'لا يوجد معرّف Google Drive لهذا الملف.',
+      };
+    }
+
+    let token = getDriveAccessToken();
+    if (
+      !token &&
+      getStoredDriveSessionMeta()?.connected &&
+      !getStoredDriveSessionMeta()?.manuallyDisconnected
+    ) {
+      const silent = await refreshDriveTokenSilently();
+      if (silent.ok && silent.accessToken) token = silent.accessToken;
+    }
+    if (!token) {
+      return {
+        ok: false,
+        messageArabic: `جدّدي اتصال Google Drive لحساب المدرسة (${SCHOOL_DRIVE_EMAIL}) أولاً لإعادة فحص أول صفحة.`,
+      };
+    }
+
+    let headBlob: Blob;
+    try {
+      headBlob = await downloadDriveFileHeadSlice(token, item.driveFileId, 3 * 1024 * 1024);
+    } catch (err: any) {
+      return {
+        ok: false,
+        messageArabic: err?.message || 'تعذر تنزيل أول شريحة من الملف في Google Drive.',
+      };
+    }
+
+    const headRes = await extractCoverImageAndHeadSlice(
+      headBlob,
+      item.fileName || item.title || 'book.pdf',
+      { timeoutMs: 8_000 }
+    );
+
+    const idToken = await firebaseUser.getIdToken(false);
+    const serverRead = await callServerClassifyFirstPage({
+      backendBaseUrl: resolveBackendBaseUrl(),
+      idToken,
+      fileName: item.fileName || item.title || 'book.pdf',
+      firstPageText: headRes.firstPageText,
+      coverImageBase64: headRes.coverImageBase64,
+      coverMimeType: headRes.coverMimeType,
+      pdfSnippetBase64: headRes.pdfSnippetBase64,
+      timeoutMs: 14_000,
+    });
+
+    const combinedText = [item.contentText || '', headRes.firstPageText || '']
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 12000);
+
+    const merged = mergeThreeSourceClassification({
+      fileName: item.fileName || item.title,
+      extractedText: combinedText,
+      serverRead,
+    });
+
+    // If cover + first page + filename completed every required field cleanly -> auto-approve & move in Drive!
+    if (!merged.needsReview && (merged.term === 'term1' || merged.term === 'term2')) {
+      await handleApprovePendingReview(item, {
+        stage: merged.stage,
+        grade: merged.grade,
+        subjectId: merged.subjectId,
+        subjectName: merged.subjectName,
+        term: merged.term,
+        fileType: merged.fileType,
+        series: merged.series,
+        year: merged.year,
+        scopeTag: merged.scopeTag === 'غير متوافق' ? 'عام' : merged.scopeTag,
+      });
+      return {
+        ok: true,
+        autoApproved: true,
+        messageArabic: `تمت قراءة الغلاف وأول صفحة بنجاح ✓ ونُقل الملف تلقائياً إلى: ${merged.grade} / ${merged.subjectName} / ${
+          merged.term === 'term1' ? 'الترم الأول' : 'الترم الثاني'
+        } / ${merged.fileType}`,
+      };
+    }
+
+    // Otherwise persist what was literally read and what is still missing
+    const updatedContent = headRes.firstPageText
+      ? `${(item.contentText || '').slice(0, 160000)}\n\n--- فحص الغلاف وأول صفحة ---\n${headRes.firstPageText}`.slice(
+          0,
+          180000
+        )
+      : item.contentText;
+    const updatedReviewDoc: Partial<PendingReviewLibraryItem> = {
+      stage: merged.stage,
+      grade: merged.grade,
+      subjectId: merged.subjectId,
+      subjectName: merged.subjectName,
+      term: merged.term,
+      fileType: merged.fileType,
+      series: merged.series,
+      year: merged.year,
+      confidence: merged.confidence,
+      scopeTag: merged.scopeTag,
+      reviewReason: merged.reviewReason.slice(0, 400),
+      ...(merged.pageOneSummary ? { pageOneSummary: merged.pageOneSummary.slice(0, 950) } : {}),
+      ...(merged.missingFields.length > 0
+        ? { missingFields: merged.missingFields.slice(0, 10) }
+        : {}),
+      sourceAgreement: merged.sourceAgreement,
+      contentText: updatedContent,
+    };
+
+    try {
+      await updateDoc(doc(db, 'curriculum_pending_review', item.id), {
+        stage: merged.stage,
+        grade: merged.grade,
+        subjectId: merged.subjectId,
+        subjectName: merged.subjectName.slice(0, 80),
+        term: merged.term,
+        fileType: merged.fileType,
+        series: merged.series.slice(0, 80),
+        year: merged.year.slice(0, 40),
+        confidence: Math.min(100, Math.max(0, Math.round(merged.confidence))),
+        scopeTag: merged.scopeTag,
+        reviewReason: merged.reviewReason.slice(0, 400),
+        ...(merged.pageOneSummary ? { pageOneSummary: merged.pageOneSummary.slice(0, 950) } : {}),
+        ...(merged.missingFields.length > 0
+          ? { missingFields: merged.missingFields.slice(0, 10) }
+          : {}),
+        sourceAgreement: merged.sourceAgreement,
+        contentText: updatedContent,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.warn('Could not persist re-scanned pending review update:', err);
+    }
+
+    setPendingReviews((prev) =>
+      prev.map((p) => (p.id === item.id ? { ...p, ...updatedReviewDoc } : p))
+    );
+
+    const summaryTail = merged.pageOneSummary
+      ? ` — اللي اتقرأ: ${merged.pageOneSummary}`
+      : serverRead.reasonArabic
+      ? ` — (${serverRead.reasonArabic})`
+      : '';
+    return {
+      ok: Boolean(serverRead.ok),
+      autoApproved: false,
+      messageArabic: `لسه محتاج تأكيد (${merged.reviewReason})${summaryTail}`,
+    };
   };
 
   const handleDeleteCurriculumFile = async (file: CurriculumFileRecord) => {
@@ -2860,7 +3239,7 @@ export default function App() {
         grade: p.grade,
         subjectId: p.subjectId,
         subjectName: (p.subjectName || getSubjectById(p.subjectId).name).slice(0, 80),
-        term: p.term === 'term2' ? 'term2' : 'term1',
+        term: p.term === 'term2' ? 'term2' : p.term === 'term1' ? 'term1' : 'unknown',
         unit: (p.unit || 'الوحدة الأولى').slice(0, 120),
         lesson: (p.lesson || '').slice(0, 160),
         fileType: normalizeCanonicalFileType(p.fileType),
@@ -3304,6 +3683,9 @@ export default function App() {
     setDriveError(null);
     setPendingReviews([]);
     try {
+      localStorage.removeItem(STORAGE_KEYS.pendingReviews);
+    } catch {}
+    try {
       if (firebaseUser) await signOut(auth);
     } catch {}
     setFirebaseUser(null);
@@ -3330,6 +3712,10 @@ export default function App() {
           onCancel={handleCancelUploadSession}
           onReselectFile={handleReselectUploadSessionFile}
           onClearFinished={handleClearFinishedUploadSessions}
+          pendingReviews={pendingReviews}
+          onApprovePendingReview={handleApprovePendingReview}
+          onDeletePendingReview={handleDeletePendingReview}
+          onReclassifyPendingFromDrive={handleReclassifyPendingFromDrive}
           onOpenLibrary={() => {
             setOfficeTab('library');
             navigateTo('office');
@@ -3446,6 +3832,7 @@ export default function App() {
             onDisconnectSchoolDrive={handleDisconnectSchoolDrive}
             onApprovePendingReview={handleApprovePendingReview}
             onDeletePendingReview={handleDeletePendingReview}
+            onReclassifyPendingFromDrive={handleReclassifyPendingFromDrive}
             onExportLibraryBackup={handleExportLibraryBackup}
             onRestoreLibraryBackup={handleRestoreLibraryBackup}
             quizzes={quizzes}
